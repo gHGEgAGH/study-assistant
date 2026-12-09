@@ -1,0 +1,163 @@
+-- ============================================================================
+-- 研途智测 · 考研（数学一 / 英语一 / 408）阶段模拟与查漏补缺系统
+-- Supabase PostgreSQL + RLS 多账号隔离 + Storage 初始化脚本
+-- 请在 Supabase Dashboard -> SQL Editor 中粘贴全部内容并点击 Run 执行
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. 教辅文档表 (materials)
+CREATE TABLE IF NOT EXISTS public.materials (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  unit_tag TEXT NOT NULL DEFAULT '通用章节',
+  file_type TEXT NOT NULL,
+  chunk_count INTEGER NOT NULL DEFAULT 0,
+  summary TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. 教辅知识切片表 (material_chunks)
+CREATE TABLE IF NOT EXISTS public.material_chunks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  material_id UUID NOT NULL REFERENCES public.materials(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  unit_tag TEXT NOT NULL DEFAULT '通用章节',
+  filename TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  keywords TEXT[] DEFAULT '{}',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3. 阶段试卷表 (exams)
+CREATE TABLE IF NOT EXISTS public.exams (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  units TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK (mode IN ('单元测验', '错题重练', '查漏验收')),
+  difficulty TEXT NOT NULL DEFAULT '强化',
+  duration_min INTEGER NOT NULL DEFAULT 90,
+  knowledge_checklist JSONB NOT NULL DEFAULT '[]'::jsonb,
+  web_sources JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 4. 结构化题目表 (questions)
+CREATE TABLE IF NOT EXISTS public.questions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  exam_id UUID NOT NULL REFERENCES public.exams(id) ON DELETE CASCADE,
+  q_num INTEGER NOT NULL,
+  q_type TEXT NOT NULL,
+  knowledge_point TEXT NOT NULL,
+  difficulty TEXT NOT NULL DEFAULT '强化',
+  score_points NUMERIC(5,1) NOT NULL DEFAULT 10,
+  stem TEXT NOT NULL,
+  options_json JSONB DEFAULT NULL,
+  answer TEXT NOT NULL,
+  analysis TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 5. 错题本记录表 (wrong_questions)
+CREATE TABLE IF NOT EXISTS public.wrong_questions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  question_id UUID NOT NULL REFERENCES public.questions(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  unit_tag TEXT DEFAULT '',
+  user_image_path TEXT DEFAULT '',
+  score NUMERIC(5,1) NOT NULL DEFAULT 0,
+  max_score NUMERIC(5,1) NOT NULL DEFAULT 10,
+  ai_feedback TEXT NOT NULL,
+  error_reason TEXT NOT NULL DEFAULT '概念理解偏差',
+  mastery_status TEXT NOT NULL DEFAULT '待巩固' CHECK (mastery_status IN ('待巩固', '已重练', '已掌握')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6. 分科薄弱知识点长期记忆表 (weak_points)
+CREATE TABLE IF NOT EXISTS public.weak_points (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  sub_module TEXT NOT NULL DEFAULT '核心模块',
+  knowledge_point TEXT NOT NULL,
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  ai_summary TEXT NOT NULL DEFAULT '',
+  mastery_score INTEGER NOT NULL DEFAULT 30 CHECK (mastery_score >= 0 AND mastery_score <= 100),
+  last_reviewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(user_id, subject, knowledge_point)
+);
+
+-- 索引优化
+CREATE INDEX IF NOT EXISTS idx_materials_user_subject ON public.materials(user_id, subject);
+CREATE INDEX IF NOT EXISTS idx_chunks_user_subject ON public.material_chunks(user_id, subject);
+CREATE INDEX IF NOT EXISTS idx_exams_user_created ON public.exams(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_questions_exam_num ON public.questions(exam_id, q_num);
+CREATE INDEX IF NOT EXISTS idx_wrong_user_status ON public.wrong_questions(user_id, subject, mastery_status);
+CREATE INDEX IF NOT EXISTS idx_weak_user_subject ON public.weak_points(user_id, subject, mastery_score);
+
+-- 启用行级安全策略 (Row Level Security) 确保多账号严格隔离
+ALTER TABLE public.materials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.material_chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.exams ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.questions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wrong_questions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.weak_points ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "materials_user_isolation" ON public.materials;
+CREATE POLICY "materials_user_isolation" ON public.materials
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "chunks_user_isolation" ON public.material_chunks;
+CREATE POLICY "chunks_user_isolation" ON public.material_chunks
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "exams_user_isolation" ON public.exams;
+CREATE POLICY "exams_user_isolation" ON public.exams
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "questions_user_isolation" ON public.questions;
+CREATE POLICY "questions_user_isolation" ON public.questions
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "wrong_questions_user_isolation" ON public.wrong_questions;
+CREATE POLICY "wrong_questions_user_isolation" ON public.wrong_questions
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "weak_points_user_isolation" ON public.weak_points;
+CREATE POLICY "weak_points_user_isolation" ON public.weak_points
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 7. 私有 Storage 存储桶（存放手写答题卡照片与难题截图）
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'kaoyan-uploads',
+  'kaoyan-uploads',
+  false,
+  10485760,
+  ARRAY['image/jpeg', 'image/png', 'image/webp']
+)
+ON CONFLICT (id) DO NOTHING;
+
+DROP POLICY IF EXISTS "kaoyan_storage_select" ON storage.objects;
+CREATE POLICY "kaoyan_storage_select" ON storage.objects
+  FOR SELECT TO authenticated
+  USING (bucket_id = 'kaoyan-uploads' AND (storage.foldername(name))[1] = auth.uid()::text);
+
+DROP POLICY IF EXISTS "kaoyan_storage_insert" ON storage.objects;
+CREATE POLICY "kaoyan_storage_insert" ON storage.objects
+  FOR INSERT TO authenticated
+  WITH CHECK (bucket_id = 'kaoyan-uploads' AND (storage.foldername(name))[1] = auth.uid()::text);
+
+DROP POLICY IF EXISTS "kaoyan_storage_delete" ON storage.objects;
+CREATE POLICY "kaoyan_storage_delete" ON storage.objects
+  FOR DELETE TO authenticated
+  USING (bucket_id = 'kaoyan-uploads' AND (storage.foldername(name))[1] = auth.uid()::text);

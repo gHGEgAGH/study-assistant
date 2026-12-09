@@ -1,0 +1,93 @@
+export type Subject = '数学一' | '英语一' | '408';
+export type ExamMode = '单元测验' | '错题重练' | '查漏验收';
+export type ExamDifficulty = '基础' | '强化' | '真题';
+export type MasteryStatus = '待巩固' | '已重练' | '已掌握';
+export type ProviderChoice = 'auto' | 'gemini' | 'openai_compatible';
+
+export interface PublicConfig {
+  supabaseConfigured: boolean;
+  supabaseClientConfigured: boolean;
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+  schemaReady: boolean;
+  schemaCheckError: string;
+  llm: {
+    geminiReady: boolean;
+    customReady: boolean;
+    customTextModel: string;
+    defaultProvider: 'gemini' | 'openai_compatible';
+  };
+}
+
+export interface StudyMaterial {
+  id: string;
+  filename: string;
+  subject: Subject;
+  unit_tag: string;
+  file_type: string;
+  chunk_count: number;
+  summary: string;
+  created_at: string;
+}
+
+export interface WebSource {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
+export interface ExamRecord {
+  id: string;
+  title: string;
+  subject: Subject;
+  units: string;
+  mode: ExamMode;
+  difficulty: ExamDifficulty;
+  duration_min: number;
+  knowledge_checklist: Array<{ topic: string; requirement: string }>;
+  web_sources: WebSource[];
+  created_at: string;
+}
+
+export interface QuestionRecord {
+  id: string;
+  exam_id: string;
+  q_num: number;
+  q_type: string;
+  knowledge_point: string;
+  difficulty: string;
+  score_points: number;
+  stem: string;
+  options_json: string[] | null;
+  answer: string;
+  analysis: string;
+  created_at: string;
+}
+
+export interface WrongQuestionRecord {
+  id: string;
+  question_id: string;
+  subject: Subject;
+  unit_tag: string;
+  user_image_path: string;
+  signed_image_url?: string;
+  score: number;
+  max_score: number;
+  ai_feedback: string;
+  error_reason: string;
+  mastery_status: MasteryStatus;
+  created_at: string;
+  questions?: QuestionRecord;
+}
+
+export interface WeakPointRecord {
+  id: string;
+  subject: Subject;
+  sub_module: string;
+  knowledge_point: string;
+  hit_count: number;
+  ai_summary: string;
+  mastery_score: number;
+  last_reviewed_at: string;
+  created_at: string;
+}

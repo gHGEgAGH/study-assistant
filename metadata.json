@@ -1,0 +1,6 @@
+{
+  "name": "研途智测 · 考研模拟与查漏补缺系统",
+  "description": "面向数学一、英语一与408的智能阶段出卷、多模态拍照批改、错题归档与分科薄弱知识点查漏补缺系统。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
