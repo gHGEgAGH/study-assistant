@@ -1,17 +1,43 @@
 import React, { useState } from 'react';
 import { SupabaseClient } from '@supabase/supabase-js';
-import { Check, Copy, Database, KeyRound, RefreshCw, UserCheck } from 'lucide-react';
+import {
+  BookmarkCheck,
+  Check,
+  Copy,
+  Database,
+  KeyRound,
+  Loader2,
+  Moon,
+  RefreshCw,
+  Sun,
+  UserCheck,
+} from 'lucide-react';
 import { PublicConfig } from '../types';
+import { ThemeMode } from '../lib/theme';
 
 interface AuthGateProps {
   config: PublicConfig;
   supabase: SupabaseClient | null;
+  theme: ThemeMode;
+  onThemeChange: (mode: ThemeMode) => void;
   onRefreshConfig: () => Promise<void>;
 }
+
+const THEME_OPTIONS: Array<{
+  id: ThemeMode;
+  label: string;
+  Icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'light', label: '浅色', Icon: Sun },
+  { id: 'sepia', label: '米黄', Icon: BookmarkCheck },
+  { id: 'dark', label: '深色', Icon: Moon },
+];
 
 export const AuthGate: React.FC<AuthGateProps> = ({
   config,
   supabase,
+  theme,
+  onThemeChange,
   onRefreshConfig,
 }) => {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
@@ -85,26 +111,53 @@ export const AuthGate: React.FC<AuthGateProps> = ({
   const needsSetup = !config.supabaseConfigured || !config.schemaReady;
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-10 px-4 sm:px-6">
-      <div className="max-w-3xl w-full mx-auto space-y-6">
-        <div className="text-center space-y-2">
-          <h1 className="text-3xl font-bold tracking-tight text-slate-900">
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col justify-center py-10 px-4 sm:px-6 relative">
+      <div className="fixed top-4 right-4 z-20">
+        <div
+          className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-xs"
+          role="group"
+          aria-label="界面主题切换"
+        >
+          {THEME_OPTIONS.map(({ id, label, Icon }) => {
+            const active = theme === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onThemeChange(id)}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="max-w-3xl w-full mx-auto space-y-7">
+        <div className="text-center space-y-2.5">
+          <h1 className="text-3xl font-bold tracking-tight text-[var(--text-primary)]">
             研途智测
           </h1>
-          <p className="text-sm text-slate-600 max-w-xl mx-auto">
-            面向数学一、英语一与 408 的阶段模拟、手写拍照批改与分科查漏补缺云端工作台
+          <p className="text-sm text-[var(--text-secondary)] max-w-xl mx-auto leading-relaxed">
+            面向数学一、英语一与 408 的阶段模拟、手写拍照批改与分科查漏补缺学术工作台
           </p>
         </div>
 
         {needsSetup ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
-            <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
+          <div className="academic-card rounded-2xl p-6 sm:p-8 space-y-6">
+            <div className="flex items-start justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
               <div className="space-y-1">
-                <h2 className="text-lg font-semibold text-slate-900 flex items-center gap-2">
-                  <Database className="w-5 h-5 text-blue-700" />
+                <h2 className="text-lg font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                  <Database className="w-5 h-5 text-[var(--accent)]" />
                   首次使用 · 云端环境初始化检查
                 </h2>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-[var(--text-muted)]">
                   请按以下两步完成 Supabase 连接与建表，完成后即可多账号隔离并支持手机与电脑实时同步
                 </p>
               </div>
@@ -112,7 +165,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                 type="button"
                 onClick={handleRecheck}
                 disabled={checking}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] whitespace-nowrap shrink-0"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} />
                 重新检测
@@ -120,52 +173,65 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             </div>
 
             <div className="space-y-4">
-              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+              <div className="p-4 rounded-xl academic-subtle space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-semibold text-slate-900">
+                  <span className="text-sm font-semibold text-[var(--text-primary)]">
                     步骤 1：在 AI Studio Settings → Secrets 中配置环境变量
                   </span>
-                  <span className={`text-xs font-medium ${config.supabaseConfigured ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  <span
+                    className={`text-xs font-medium ${
+                      config.supabaseConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
                     {config.supabaseConfigured ? '已检测到环境变量' : '待配置'}
                   </span>
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                   打开工作区顶部或左侧的 <strong>Settings → Secrets</strong>，添加以下变量并保存：
                 </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-xs text-slate-800">
-                  <div className="bg-white border border-slate-200 rounded px-2.5 py-1.5">SUPABASE_URL</div>
-                  <div className="bg-white border border-slate-200 rounded px-2.5 py-1.5">SUPABASE_ANON_KEY</div>
-                  <div className="bg-white border border-slate-200 rounded px-2.5 py-1.5">SUPABASE_SERVICE_ROLE_KEY</div>
-                  <div className="bg-white border border-slate-200 rounded px-2.5 py-1.5">LLM_API_KEY (已配置 DeepSeek)</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-xs text-[var(--text-primary)]">
+                  <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg px-3 py-2">
+                    SUPABASE_URL
+                  </div>
+                  <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg px-3 py-2">
+                    SUPABASE_ANON_KEY
+                  </div>
+                  <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg px-3 py-2">
+                    SUPABASE_SERVICE_ROLE_KEY
+                  </div>
+                  <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg px-3 py-2">
+                    LLM_API_KEY
+                  </div>
                 </div>
-                <p className="text-xs text-slate-500">
-                  若需调整 DeepSeek 文本推理模型，只需配置 <code className="font-mono">LLM_PROVIDER=openai_compatible</code>、<code className="font-mono">LLM_BASE_URL=https://api.deepseek.com/v1</code> 与 <code className="font-mono">LLM_TEXT_MODEL=deepseek-chat</code> 即可。
-                </p>
               </div>
 
-              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="p-4 rounded-xl academic-subtle space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900">
+                  <span className="text-sm font-semibold text-[var(--text-primary)]">
                     步骤 2：在 Supabase SQL Editor 执行建表与 RLS 隔离脚本
                   </span>
-                  <span className={`text-xs font-medium whitespace-nowrap ${config.schemaReady ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  <span
+                    className={`text-xs font-medium whitespace-nowrap ${
+                      config.schemaReady ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
                     {config.schemaReady ? '数据表已就绪' : '待执行 SQL'}
                   </span>
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                   登录 Supabase 后台进入 <strong>SQL Editor → New query</strong>，点击下方按钮复制完整脚本并点击 <strong>Run</strong>：
                 </p>
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
                     onClick={loadAndCopySql}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-700 text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors whitespace-nowrap"
                   >
                     {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     {copiedSql ? '已复制建表 SQL' : '一键复制 supabase_schema.sql'}
                   </button>
                   {config.schemaCheckError && config.supabaseConfigured && (
-                    <span className="text-xs text-slate-500">
+                    <span className="text-xs text-[var(--text-muted)]">
                       检测反馈：{config.schemaCheckError}
                     </span>
                   )}
@@ -174,18 +240,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             </div>
           </div>
         ) : (
-          <div className="max-w-md mx-auto bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <div className="max-w-md mx-auto academic-card rounded-2xl p-6 sm:p-8 space-y-6">
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
               <button
                 type="button"
                 onClick={() => {
                   setMode('login');
                   setError('');
                 }}
-                className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`flex-1 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                   mode === 'login'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 账号登录
@@ -196,10 +262,10 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   setMode('signup');
                   setError('');
                 }}
-                className={`flex-1 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
+                className={`flex-1 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                   mode === 'signup'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                 }`}
               >
                 注册新账号
@@ -208,7 +274,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
             <form onSubmit={handleSubmit} className="space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
                   电子邮箱
                 </label>
                 <input
@@ -217,12 +283,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@example.com"
-                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-700"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-xl academic-input"
                 />
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
+                <label className="block text-xs font-medium text-[var(--text-secondary)]">
                   登录密码
                 </label>
                 <input
@@ -232,18 +298,18 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="至少 6 位字符"
-                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-700"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-xl academic-input"
                 />
               </div>
 
               {error && (
-                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
                   {error}
                 </div>
               )}
 
               {notice && (
-                <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-700">
+                <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-400">
                   {notice}
                 </div>
               )}
@@ -251,22 +317,28 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2"
+                className="w-full py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2"
               >
-                {mode === 'login' ? (
-                  <KeyRound className="w-4 h-4" />
+                {loading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    处理中...
+                  </>
+                ) : mode === 'login' ? (
+                  <>
+                    <KeyRound className="w-4 h-4" />
+                    登录并同步云端数据
+                  </>
                 ) : (
-                  <UserCheck className="w-4 h-4" />
+                  <>
+                    <UserCheck className="w-4 h-4" />
+                    创建独立考研账号
+                  </>
                 )}
-                {loading
-                  ? '处理中...'
-                  : mode === 'login'
-                  ? '登录并同步云端数据'
-                  : '创建独立考研账号'}
               </button>
             </form>
 
-            <div className="pt-3 border-t border-slate-100 text-xs text-slate-500 flex items-center justify-between">
+            <div className="pt-3 border-t border-[var(--border-subtle)] text-xs text-[var(--text-muted)] flex items-center justify-between">
               <span>已启用 Supabase 行级多账号隔离</span>
               <span>手机 · 电脑通用</span>
             </div>

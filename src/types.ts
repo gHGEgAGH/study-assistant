@@ -1,5 +1,6 @@
 export type Subject = '数学一' | '英语一' | '408';
-export type ExamMode = '单元测验' | '错题重练' | '查漏验收';
+export type ExamMode = '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
+export type ReviewStrategy = 'original' | 'variant';
 export type ExamDifficulty = '基础' | '强化' | '真题';
 export type MasteryStatus = '待巩固' | '已重练' | '已掌握';
 export type ProviderChoice = 'auto' | 'gemini' | 'openai_compatible';
@@ -10,11 +11,13 @@ export interface PublicConfig {
   supabaseUrl: string;
   supabaseAnonKey: string;
   schemaReady: boolean;
+  materialColsReady: boolean;
   schemaCheckError: string;
   llm: {
     geminiReady: boolean;
     customReady: boolean;
     customTextModel: string;
+    customVisionModel?: string;
     defaultProvider: 'gemini' | 'openai_compatible';
   };
 }
@@ -22,12 +25,27 @@ export interface PublicConfig {
 export interface StudyMaterial {
   id: string;
   filename: string;
+  book_name?: string;
   subject: Subject;
   unit_tag: string;
   file_type: string;
   chunk_count: number;
+  char_count?: number;
   summary: string;
   created_at: string;
+}
+
+export interface MaterialChapterChunk {
+  id: string;
+  chunk_index: number;
+  content: string;
+}
+
+export interface MaterialChapterDetail {
+  chapter: string;
+  chunkCount: number;
+  charCount: number;
+  chunks: MaterialChapterChunk[];
 }
 
 export interface WebSource {

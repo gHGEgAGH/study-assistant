@@ -2,6 +2,14 @@ import { getAdminSupabase } from './supabase.ts';
 import { generateJson, ProviderChoice } from './llm.ts';
 import { rankRelevantChunks, ChunkRow } from './rag.ts';
 import { searchKaoyanRefs, WebReferenceItem } from './webSearch.ts';
+import {
+  FULL_BOOK_SCOPE_DESC,
+  SUBJECT_QUESTION_SPECS,
+  QuestionTypeSpec,
+  clampQuestionCounts,
+  computeSmartQuestionCounts,
+  sumQuestionCounts,
+} from '../src/lib/examBlueprint.ts';
 
 export interface GeneratedQuestionItem {
   q_num: number;
@@ -24,6 +32,131 @@ export interface GeneratedExamPayload {
   questions: GeneratedQuestionItem[];
 }
 
+interface TypeAllocationTask {
+  spec: QuestionTypeSpec;
+  count: number;
+}
+
+function buildGenerationBatches(
+  subject: '数学一' | '英语一' | '408',
+  tasks: TypeAllocationTask[]
+): TypeAllocationTask[][] {
+  const batches: TypeAllocationTask[][] = [];
+  const maxBatchItems = subject === '英语一' ? 2 : 10;
+
+  let currentBatch: TypeAllocationTask[] = [];
+  let currentCount = 0;
+
+  for (const task of tasks) {
+    let remaining = task.count;
+    while (remaining > 0) {
+      const space = maxBatchItems - currentCount;
+      if (space <= 0) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentCount = 0;
+        continue;
+      }
+      const take = Math.min(remaining, space);
+      currentBatch.push({ spec: task.spec, count: take });
+      currentCount += take;
+      remaining -= take;
+      if (currentCount >= maxBatchItems) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentCount = 0;
+      }
+    }
+  }
+
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
+  }
+  return batches;
+}
+
+function mapQuestionTypeKey(subject: '数学一' | '英语一' | '408', qTypeRaw: string): string {
+  const t = (qTypeRaw || '').toLowerCase();
+  if (subject === '数学一') {
+    if (t.includes('选择')) return 'choice';
+    if (t.includes('填空')) return 'fill';
+    return 'essay';
+  }
+  if (subject === '408') {
+    if (t.includes('选择') || t.includes('单选')) return 'choice';
+    return 'essay';
+  }
+  if (t.includes('完形') || t.includes('完型')) return 'cloze';
+  if (t.includes('阅读')) return 'reading';
+  if (t.includes('新题型')) return 'new_type';
+  if (t.includes('翻译') || t.includes('英译汉')) return 'translation';
+  if (t.includes('小作文') || t.includes('应用文')) return 'small_writing';
+  if (t.includes('大作文') || t.includes('图画')) return 'large_writing';
+  return 'reading';
+}
+
+function sampleDiverseBookChunks(rows: ChunkRow[], maxChunks = 16): ChunkRow[] {
+  if (rows.length <= maxChunks) return rows;
+  const byChapter = new Map<string, ChunkRow[]>();
+  for (const row of rows) {
+    const key = `${row.filename || ''}::${row.chapter || row.unit_tag || '默认'}`;
+    if (!byChapter.has(key)) byChapter.set(key, []);
+    byChapter.get(key)!.push(row);
+  }
+  const buckets = Array.from(byChapter.values());
+  const picked: ChunkRow[] = [];
+  let round = 0;
+  while (picked.length < maxChunks) {
+    let addedInRound = false;
+    for (const bucket of buckets) {
+      if (round < bucket.length) {
+        picked.push(bucket[round]);
+        addedInRound = true;
+        if (picked.length >= maxChunks) break;
+      }
+    }
+    if (!addedInRound) break;
+    round += 1;
+  }
+  return picked;
+}
+
+async function insertExamRowWithFallback(
+  admin: ReturnType<typeof getAdminSupabase>,
+  payload: {
+    user_id: string;
+    title: string;
+    subject: '数学一' | '英语一' | '408';
+    units: string;
+    mode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
+    difficulty: string;
+    duration_min: number;
+    knowledge_checklist: Array<{ topic: string; requirement: string }>;
+    web_sources: WebReferenceItem[];
+  }
+) {
+  let res = await admin.from('exams').insert(payload).select().single();
+  if (res.error && /check|mode/i.test(res.error.message)) {
+    const fallbackMode =
+      payload.mode === '错题回顾'
+        ? '错题重练'
+        : payload.mode === '全书考核'
+        ? '查漏验收'
+        : payload.mode;
+    if (fallbackMode !== payload.mode) {
+      res = await admin
+        .from('exams')
+        .insert({ ...payload, mode: fallbackMode })
+        .select()
+        .single();
+    }
+  }
+  if (res.error || !res.data) {
+    throw new Error(`保存试卷失败：${res.error?.message || '未知数据库错误'}`);
+  }
+  return res.data;
+}
+
 export async function generateExamWorkflow(params: {
   userId: string;
   subject: '数学一' | '英语一' | '408';
@@ -31,18 +164,225 @@ export async function generateExamWorkflow(params: {
   materialIds?: string[];
   durationMin: number;
   difficulty: '基础' | '强化' | '真题';
-  questionCount: number;
+  questionCount?: number;
+  allocationMode?: 'auto' | 'custom';
+  questionCounts?: Record<string, number>;
   useWeb: boolean;
-  mode: '单元测验' | '错题重练' | '查漏验收';
+  mode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
+  reviewStrategy?: 'original' | 'variant';
+  wrongQuestionIds?: string[];
   providerChoice?: ProviderChoice;
   extraGuidance?: string;
 }) {
   const admin = getAdminSupabase();
+  const effectiveDifficulty: '基础' | '强化' | '真题' =
+    params.mode === '全书考核' ? '真题' : params.difficulty;
 
-  // 1. Fetch user's material chunks scoped to user_id and subject
+  // ---------------------------------------------------------------------------
+  // Resolve per-type counts (auto smart allocation vs custom per-type counts)
+  // ---------------------------------------------------------------------------
+  let effectiveCounts: Record<string, number>;
+  if (params.allocationMode === 'custom' && params.questionCounts) {
+    effectiveCounts = clampQuestionCounts(params.subject, params.questionCounts);
+    if (sumQuestionCounts(effectiveCounts) <= 0) {
+      throw new Error('自定义题型时请至少保留 1 道题（或切换为智能生成题量）。');
+    }
+  } else if (params.questionCounts && sumQuestionCounts(params.questionCounts) > 0) {
+    effectiveCounts = clampQuestionCounts(params.subject, params.questionCounts);
+  } else {
+    effectiveCounts = computeSmartQuestionCounts({
+      subject: params.subject,
+      durationMin: params.durationMin,
+      mode: params.mode,
+      units: params.units,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Special path: 错题回顾 (Review & Re-do Historical Wrong Questions)
+  // ---------------------------------------------------------------------------
+  let reviewGuidance = params.extraGuidance || '';
+  let resolvedUnits =
+    params.mode === '全书考核'
+      ? FULL_BOOK_SCOPE_DESC[params.subject]
+      : params.units;
+
+  if (params.mode === '全书考核') {
+    const fullBookSpec =
+      params.subject === '数学一'
+        ? '【全书考核 · 真题对标要求】请覆盖高等数学（约60%）、线性代数（约20%）、概率论与数理统计（约20%）全书重点章节，严格对标历年考研数学一真题的命题深度、计算量与压轴综合度，注重复合函数、积分/微分方程、中值定理、矩阵特征值/二次型与数理统计综合应用。'
+        : params.subject === '408'
+        ? '【全书考核 · 真题对标要求】请均匀覆盖数据结构（约30%）、计算机组成原理（约30%）、操作系统（约23%）、计算机网络（约17%）整本教材核心章节，严格对标 408 统考真题难度，重点考查算法最优复杂度设计、指令流水线/Cache映射/虚存转换、PV同步与页面置换、TCP拥塞控制与路由协议等硬核真题风格考点。'
+        : '【全书考核 · 真题对标要求】严格对标近年考研英语一真题学术阅读难度、长难句密度、干扰项逻辑与图画作文命题立意，全面检验词汇语法、篇章逻辑与写作输出能力。';
+    reviewGuidance = `${reviewGuidance ? `${reviewGuidance}\n\n` : ''}${fullBookSpec}`;
+  }
+
+  if (params.mode === '错题回顾') {
+    let wqQuery = admin
+      .from('wrong_questions')
+      .select('*, questions(id, q_num, q_type, knowledge_point, difficulty, score_points, stem, options_json, answer, analysis)')
+      .eq('user_id', params.userId)
+      .eq('subject', params.subject)
+      .order('created_at', { ascending: false });
+
+    if (params.wrongQuestionIds && params.wrongQuestionIds.length > 0) {
+      wqQuery = wqQuery.in('id', params.wrongQuestionIds);
+    }
+
+    const { data: wrongRows, error: wqErr } = await wqQuery;
+    if (wqErr) {
+      throw new Error(`读取历史错题失败：${wqErr.message}`);
+    }
+
+    const validRows = (wrongRows || []).filter((r) => Boolean(r.questions));
+    if (validRows.length === 0) {
+      throw new Error(`当前科目「${params.subject}」暂无历史错题记录，请先完成批改归档错题后再使用错题回顾模式。`);
+    }
+
+    // Prioritize 待巩固 > 已重练 > 已掌握
+    const statusOrder: Record<string, number> = { 待巩固: 0, 已重练: 1, 已掌握: 2 };
+    validRows.sort(
+      (a, b) => (statusOrder[a.mastery_status] ?? 9) - (statusOrder[b.mastery_status] ?? 9)
+    );
+
+    // Deduplicate by original question_id while preserving order
+    const seenQIds = new Set<string>();
+    const uniqueRows = validRows.filter((row) => {
+      const q = row.questions as { id?: string } | null;
+      const qid = q?.id || row.question_id;
+      if (seenQIds.has(qid)) return false;
+      seenQIds.add(qid);
+      return true;
+    });
+
+    const strategy = params.reviewStrategy || 'original';
+
+    if (strategy === 'original') {
+      let pickedRows = uniqueRows;
+
+      // If user did NOT manually select specific wrong-question checkboxes, apply per-type or smart caps
+      if (!params.wrongQuestionIds || params.wrongQuestionIds.length === 0) {
+        if (params.allocationMode === 'custom') {
+          const remainingByKey = { ...effectiveCounts };
+          const typeMatched: typeof uniqueRows = [];
+          for (const row of uniqueRows) {
+            const q = row.questions as { q_type?: string };
+            const key = mapQuestionTypeKey(params.subject, q?.q_type || '');
+            if ((remainingByKey[key] || 0) > 0) {
+              typeMatched.push(row);
+              remainingByKey[key] -= 1;
+            }
+          }
+          // If type filters left 0 matches (e.g. user only had解答题 in history), keep total cap fallback
+          const totalCap = Math.max(1, sumQuestionCounts(effectiveCounts));
+          pickedRows = typeMatched.length > 0 ? typeMatched : uniqueRows.slice(0, totalCap);
+        } else {
+          const autoCap = Math.min(uniqueRows.length, Math.max(3, sumQuestionCounts(effectiveCounts)));
+          pickedRows = uniqueRows.slice(0, autoCap);
+        }
+      }
+
+      const checklistMap = new Map<string, string>();
+      const clonedQuestions = pickedRows.map((row, idx) => {
+        const q = row.questions as {
+          q_type: string;
+          knowledge_point: string;
+          difficulty: string;
+          score_points: number;
+          stem: string;
+          options_json: string[] | null;
+          answer: string;
+          analysis: string;
+        };
+        const kp = q.knowledge_point || row.unit_tag || '历史错题';
+        if (!checklistMap.has(kp)) {
+          checklistMap.set(kp, `错题回顾 · 原错因：${row.error_reason || '重点巩固'}`);
+        }
+        return {
+          user_id: params.userId,
+          q_num: idx + 1,
+          q_type: q.q_type || '综合题',
+          knowledge_point: kp,
+          difficulty: q.difficulty || params.difficulty,
+          score_points: Number(q.score_points) || 10,
+          stem: q.stem || '',
+          options_json: Array.isArray(q.options_json) ? q.options_json : null,
+          answer: q.answer || '',
+          analysis: `${q.analysis || ''}\n\n【历史错因提醒】${row.error_reason || '注意审题与规范步骤'}（上次得分 ${row.score}/${row.max_score}）`,
+        };
+      });
+
+      const unitSummary = Array.from(checklistMap.keys()).slice(0, 4).join('、') || resolvedUnits;
+      const examRow = await insertExamRowWithFallback(admin, {
+        user_id: params.userId,
+        title: `【错题回顾 · 原题重做】${params.subject} 历史错题专项卷（共 ${clonedQuestions.length} 题）`,
+        subject: params.subject,
+        units: unitSummary,
+        mode: '错题回顾',
+        difficulty: params.difficulty,
+        duration_min: params.durationMin,
+        knowledge_checklist: Array.from(checklistMap.entries()).map(([topic, requirement]) => ({
+          topic,
+          requirement,
+        })),
+        web_sources: [],
+      });
+
+      const { data: questionRows, error: qError } = await admin
+        .from('questions')
+        .insert(clonedQuestions.map((q) => ({ ...q, exam_id: examRow.id })))
+        .select()
+        .order('q_num', { ascending: true });
+
+      if (qError) {
+        throw new Error(`保存错题回顾题目失败：${qError.message}`);
+      }
+
+      return {
+        exam: examRow,
+        questions: questionRows || [],
+        usedProvider: '历史错题库原题直调',
+        ragChunkCount: 0,
+        effectiveCounts,
+      };
+    }
+
+    // Variant strategy inside 错题回顾: synthesize targeted extraGuidance from wrong questions
+    const selectedForVariant =
+      params.wrongQuestionIds && params.wrongQuestionIds.length > 0
+        ? uniqueRows
+        : uniqueRows.slice(0, Math.min(8, uniqueRows.length));
+
+    const points = Array.from(
+      new Set(
+        selectedForVariant.map(
+          (r) =>
+            (r.questions as { knowledge_point?: string } | null)?.knowledge_point ||
+            r.unit_tag ||
+            '高频错题'
+        )
+      )
+    );
+    if (!resolvedUnits || resolvedUnits === '历史错题回顾') {
+      resolvedUnits = points.slice(0, 5).join('、') || '历史错题变式回顾';
+    }
+
+    const snippetText = selectedForVariant
+      .map((r, i) => {
+        const q = r.questions as { knowledge_point?: string; q_type?: string; stem?: string } | null;
+        return `错题 ${i + 1} [${q?.q_type || '题型'} · 考点：${q?.knowledge_point || r.unit_tag} · 错因：${r.error_reason}]：\n原题摘要：${(q?.stem || '').slice(0, 240)}`;
+      })
+      .join('\n\n');
+
+    reviewGuidance = `${reviewGuidance ? `${reviewGuidance}\n\n` : ''}请围绕以下学生历史错题与暴露错因，命制“错题回顾同源变式题”，重点改变条件、设问或陷阱角度以检验是否真正攻克：\n${snippetText}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Standard / Variant / Targeted Exam Generation (with Per-Type Allocation)
+  // ---------------------------------------------------------------------------
   let chunkQuery = admin
     .from('material_chunks')
-    .select('id, filename, unit_tag, content, keywords')
+    .select('id, filename, unit_tag, chapter, content, keywords')
     .eq('user_id', params.userId)
     .eq('subject', params.subject)
     .limit(400);
@@ -52,38 +392,44 @@ export async function generateExamWorkflow(params: {
   }
 
   const { data: chunkRows } = await chunkQuery;
-  const unitTags = params.units
+  const unitTags = resolvedUnits
     .split(/[,，、;\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const relevantChunks = rankRelevantChunks(
-    (chunkRows || []) as ChunkRow[],
-    `${params.subject} ${params.units} ${params.extraGuidance || ''}`,
-    unitTags,
-    10
-  );
+  const rawChunks = (chunkRows || []) as ChunkRow[];
+  const relevantChunks =
+    params.mode === '全书考核'
+      ? sampleDiverseBookChunks(rawChunks, 16)
+      : rankRelevantChunks(
+          rawChunks,
+          `${params.subject} ${resolvedUnits} ${reviewGuidance}`,
+          unitTags,
+          10
+        );
 
   const ragContext =
     relevantChunks.length > 0
       ? relevantChunks
           .map(
             (c, i) =>
-              `[讲义片段 ${i + 1} | 来源: ${c.filename} | 单元: ${c.unit_tag}]\n${c.content}`
+              `[讲义片段 ${i + 1} | 书名: ${c.filename} | 章节: ${c.chapter || c.unit_tag}]\n${c.content}`
           )
           .join('\n\n')
       : '（用户暂未上传该单元本地教辅，请严格依据最新考研大纲命题。）';
 
-  // 2. Optional web calibration
   let webSummary = '';
   let webSources: WebReferenceItem[] = [];
   if (params.useWeb) {
-    const webRes = await searchKaoyanRefs(params.subject, params.units, 'exam_style');
+    const webQueryTopic =
+      params.mode === '全书考核'
+        ? `${params.subject} 考研真题 命题规律 考点分值分布`
+        : resolvedUnits;
+    const webRes = await searchKaoyanRefs(params.subject, webQueryTopic, 'exam_style');
     webSummary = webRes.summary;
     webSources = webRes.sources;
   }
 
-  // 3. Generate structured exam JSON
   const subjectRules =
     params.subject === '数学一'
       ? '数学一涵盖高等数学、线性代数、概率论与数理统计。所有数学符号、上下标、积分、极限、矩阵请严格使用 LaTeX（行内 $...$，独立公式 $$...$$）。务必确保题设严谨、极限存在条件成立、计算结果精确无误。'
@@ -91,9 +437,20 @@ export async function generateExamWorkflow(params: {
       ? '408涵盖数据结构、计算机组成原理、操作系统、计算机网络。涉及算法设计或代码跟踪时，使用标准 C/C++ 代码块（```cpp ... ```），并给出时间复杂度与空间复杂度分析；涉及二进制/地址转换/PV操作/TCP状态时请确保数值精确。'
       : '英语一涵盖完形填空、阅读理解、新题型、翻译与大小作文。阅读与新题型需给出贴合考研英语一风格的学术短文与长难句剖析，解析中需逐项分析干扰项设置逻辑。';
 
+  const specs = SUBJECT_QUESTION_SPECS[params.subject];
+  const tasks: TypeAllocationTask[] = specs
+    .map((spec) => ({ spec, count: effectiveCounts[spec.key] || 0 }))
+    .filter((t) => t.count > 0);
+
+  const batches = buildGenerationBatches(params.subject, tasks);
+  const allQuestions: GeneratedQuestionItem[] = [];
+  let examTitle = '';
+  let checklist: Array<{ topic: string; requirement: string }> = [];
+  let usedProviderName = '';
+
   const systemInstruction = `你是中国研究生招生考试（考研）资深命题专家，擅长【${params.subject}】命题与阶段测评设计。
 要求：
-1. 严格遵循考研大纲，绝不超纲；题型贴合真实考研风格（如单选、填空、解答/综合应用/阅读等），鼓励“同源考点原创变式”，不要直接照搬讲义原题。
+1. 严格遵循考研大纲，绝不超纲；严格按照用户指定的【各题型数量与分值】出题，一题不增、一题不减。
 2. ${subjectRules}
 3. 每道题必须给出明确考点标签（knowledge_point）、分值（score_points）、详细采分步骤（analysis）与易错点提示。
 4. 必须严格输出合法 JSON，格式如下：
@@ -105,7 +462,7 @@ export async function generateExamWorkflow(params: {
   "questions": [
     {
       "q_num": 1,
-      "q_type": "单选题",
+      "q_type": "选择题",
       "knowledge_point": "考点标签",
       "difficulty": "强化",
       "score_points": 5,
@@ -116,77 +473,116 @@ export async function generateExamWorkflow(params: {
     }
   ]
 }
-非选择题的 options 设为 null。`;
+非选择题（如填空题、解答题、综合应用题、英语各大题型）的 options 必须设为 null。`;
 
-  const prompt = `请命制一份考研【${params.subject}】阶段模拟试卷：
+  for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+    const batch = batches[bIdx];
+    const batchTotal = batch.reduce((s, item) => s + item.count, 0);
+    const startNum = allQuestions.length + 1;
+    const typeBreakdownDesc = batch
+      .map(
+        (item) =>
+          `- ${item.spec.label}：严格出 ${item.count} ${item.spec.unit}（参考分值每${item.spec.unit} ${item.spec.defaultPoints} 分；格式要求：${item.spec.promptHint}）`
+      )
+      .join('\n');
+
+    const coveredHint =
+      allQuestions.length > 0
+        ? `\n- 避免重复提示：前序批次已考查考点 [${Array.from(
+            new Set(allQuestions.map((q) => q.knowledge_point))
+          )
+            .slice(0, 12)
+            .join('、')}]，本批请优先覆盖其他未重复的细节或题型切入点。`
+        : '';
+
+    const prompt = `请命制考研【${params.subject}】阶段模拟试卷${
+      batches.length > 1 ? `（第 ${bIdx + 1}/${batches.length} 批，本批题号从第 ${startNum} 题开始）` : ''
+    }：
 - 出卷模式：${params.mode}
-- 考查单元/范围：${params.units}
+- 考查单元/范围：${resolvedUnits}
 - 建议时长：${params.durationMin} 分钟
-- 难度梯度：${params.difficulty}
-- 题目数量：共 ${params.questionCount} 题（合理分配客观题与主观综合题）
-${params.extraGuidance ? `- 专项重点要求：\n${params.extraGuidance}\n` : ''}
+- 难度梯度：${effectiveDifficulty}
+- 本批题型与数量（共 ${batchTotal} 项，严格按数量输出 questions 数组）：
+${typeBreakdownDesc}${coveredHint}
+${reviewGuidance ? `\n- 专项重点要求：\n${reviewGuidance}\n` : ''}
 【本地教辅检索片段】：
 ${ragContext}
 
 ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}`;
 
-  const generated = await generateJson<GeneratedExamPayload>({
-    systemInstruction,
-    prompt,
-    provider: params.providerChoice,
-  });
+    const generated = await generateJson<GeneratedExamPayload>({
+      systemInstruction,
+      prompt,
+      provider: params.providerChoice,
+    });
 
-  let finalExam = generated.data;
+    if (!usedProviderName) usedProviderName = generated.usedProvider;
+    let batchPayload = generated.data;
 
-  // 4. Self-verification pass for Math 1 & 408 to avoid arithmetic/code/option mismatches
-  if (
-    (params.subject === '数学一' || params.subject === '408') &&
-    Array.isArray(finalExam.questions) &&
-    finalExam.questions.length > 0
-  ) {
-    try {
-      const verified = await generateJson<GeneratedExamPayload>({
-        systemInstruction:
-          '你是严谨的考研试卷审题与验算专家。请逐题验算数学推导、边界条件、C/C++代码指针逻辑与选择题选项唯一性。若发现某题计算错误、多解或选项与答案不一致，请直接修正该题并保持 JSON 结构完全不变；若无误则原样返回 JSON。',
-        prompt: `请审题并验算以下试卷 JSON（科目：${params.subject}）：\n${JSON.stringify(finalExam)}`,
-        provider: params.providerChoice,
-      });
-      if (verified.data && Array.isArray(verified.data.questions) && verified.data.questions.length > 0) {
-        finalExam = verified.data;
+    if (
+      (params.subject === '数学一' || params.subject === '408') &&
+      Array.isArray(batchPayload.questions) &&
+      batchPayload.questions.length > 0
+    ) {
+      try {
+        const verified = await generateJson<GeneratedExamPayload>({
+          systemInstruction:
+            '你是严谨的考研试卷审题与验算专家。请逐题验算数学推导、边界条件、C/C++代码指针逻辑与选择题选项唯一性。若发现某题计算错误、多解或选项与答案不一致，请直接修正该题并保持 JSON 结构与题目数量完全不变；若无误则原样返回 JSON。',
+          prompt: `请审题并验算以下试卷批次 JSON（科目：${params.subject}）：\n${JSON.stringify(batchPayload)}`,
+          provider: params.providerChoice,
+        });
+        if (
+          verified.data &&
+          Array.isArray(verified.data.questions) &&
+          verified.data.questions.length > 0
+        ) {
+          batchPayload = verified.data;
+        }
+      } catch {
+        // Keep original generated batch if verification pass fails
       }
-    } catch {
-      // Keep original generated exam if verification pass fails
+    }
+
+    if (bIdx === 0) {
+      examTitle = batchPayload.title || '';
+      checklist = Array.isArray(batchPayload.knowledge_checklist)
+        ? batchPayload.knowledge_checklist
+        : [];
+    }
+
+    if (Array.isArray(batchPayload.questions)) {
+      for (const q of batchPayload.questions) {
+        allQuestions.push({
+          ...q,
+          q_num: allQuestions.length + 1,
+        });
+      }
     }
   }
 
-  // 5. Persist exam & questions in Supabase
-  const { data: examRow, error: examError } = await admin
-    .from('exams')
-    .insert({
-      user_id: params.userId,
-      title: finalExam.title || `${params.subject} · ${params.units} ${params.mode}`,
-      subject: params.subject,
-      units: params.units,
-      mode: params.mode,
-      difficulty: params.difficulty,
-      duration_min: params.durationMin,
-      knowledge_checklist: finalExam.knowledge_checklist || [],
-      web_sources: webSources,
-    })
-    .select()
-    .single();
+  const examRow = await insertExamRowWithFallback(admin, {
+    user_id: params.userId,
+    title:
+      examTitle ||
+      (params.mode === '全书考核'
+        ? `【全书考核 · 真题对标】${params.subject} 全真模拟试卷`
+        : `${params.subject} · ${resolvedUnits} ${params.mode}`),
+    subject: params.subject,
+    units: resolvedUnits,
+    mode: params.mode,
+    difficulty: effectiveDifficulty,
+    duration_min: params.durationMin,
+    knowledge_checklist: checklist,
+    web_sources: webSources,
+  });
 
-  if (examError || !examRow) {
-    throw new Error(`保存试卷失败：${examError?.message || '未知数据库错误'}`);
-  }
-
-  const questionInserts = (finalExam.questions || []).map((q, idx) => ({
+  const questionInserts = allQuestions.map((q, idx) => ({
     user_id: params.userId,
     exam_id: examRow.id,
-    q_num: q.q_num || idx + 1,
+    q_num: idx + 1,
     q_type: q.q_type || '综合题',
-    knowledge_point: q.knowledge_point || params.units,
-    difficulty: q.difficulty || params.difficulty,
+    knowledge_point: q.knowledge_point || resolvedUnits,
+    difficulty: q.difficulty || effectiveDifficulty,
     score_points: Number(q.score_points) || 10,
     stem: q.stem || '',
     options_json: Array.isArray(q.options) ? q.options : null,
@@ -207,7 +603,8 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
   return {
     exam: examRow,
     questions: questionRows || [],
-    usedProvider: generated.usedProvider,
+    usedProvider: usedProviderName,
     ragChunkCount: relevantChunks.length,
+    effectiveCounts,
   };
 }

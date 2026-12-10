@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   BrainCircuit,
   Camera,
+  Check,
   CheckCircle2,
   Loader2,
   Search,
@@ -59,6 +60,7 @@ interface TargetedReviewResult {
 }
 
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
+const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   token,
@@ -74,6 +76,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [imagePreview, setImagePreview] = useState('');
   const [imageBase64, setImageBase64] = useState('');
   const [imageMime, setImageMime] = useState('image/jpeg');
+  const [compressingImage, setCompressingImage] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState('');
   const [analysisResult, setAnalysisResult] = useState<ProblemAnalysisResult | null>(null);
@@ -83,6 +86,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [reviewing, setReviewing] = useState(false);
   const [reviewError, setReviewError] = useState('');
   const [reviewResult, setReviewResult] = useState<TargetedReviewResult | null>(null);
+  const [selectedQuizOptions, setSelectedQuizOptions] = useState<Record<number, number>>({});
   const [showQuizAnswers, setShowQuizAnswers] = useState(false);
   const [passingQuiz, setPassingQuiz] = useState(false);
   const [passNotice, setPassNotice] = useState('');
@@ -93,6 +97,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setAnalyzeError('');
+    setCompressingImage(true);
     try {
       const compressed = await compressImageToBase64(file);
       setImagePreview(compressed.dataUrl);
@@ -101,6 +106,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     } catch (err) {
       setAnalyzeError(err instanceof Error ? err.message : '图片处理失败');
     } finally {
+      setCompressingImage(false);
       e.target.value = '';
     }
   };
@@ -146,11 +152,23 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     );
   };
 
+  const toggleQuizOption = (qNum: number, idx: number) => {
+    setSelectedQuizOptions((prev) => {
+      if (prev[qNum] === idx) {
+        const next = { ...prev };
+        delete next[qNum];
+        return next;
+      }
+      return { ...prev, [qNum]: idx };
+    });
+  };
+
   const handleGenerateTargetedReview = async () => {
     if (selectedWeakIds.length === 0) return;
     setReviewing(true);
     setReviewError('');
     setReviewResult(null);
+    setSelectedQuizOptions({});
     setShowQuizAnswers(false);
     setPassNotice('');
 
@@ -196,8 +214,8 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   return (
     <div className="space-y-6">
       {/* Subject Top Switcher */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+      <div className="academic-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
           {SUBJECTS.map((s) => (
             <button
               key={s}
@@ -207,11 +225,12 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                 setSelectedWeakIds([]);
                 setReviewResult(null);
                 setAnalysisResult(null);
+                setSelectedQuizOptions({});
               }}
-              className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              className={`px-4 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
                 subject === s
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               {s}
@@ -219,10 +238,10 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-slate-500">
+        <div className="flex items-center gap-3 text-xs text-[var(--text-muted)]">
           <span>
             「{subject}」已记录{' '}
-            <strong className="font-mono tabular-nums text-slate-900">
+            <strong className="font-mono tabular-nums text-[var(--text-primary)]">
               {subjectWeakPoints.length}
             </strong>{' '}
             个核心薄弱点
@@ -231,7 +250,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
             <select
               value={providerChoice}
               onChange={(e) => setProviderChoice(e.target.value as ProviderChoice)}
-              className="px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none"
+              className="px-3 py-1.5 text-xs academic-input rounded-xl"
             >
               <option value="auto">默认推理引擎</option>
               <option value="openai_compatible">{config.llm.customTextModel}</option>
@@ -242,14 +261,14 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       </div>
 
       {/* Two-column Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
         {/* Left: External Problem Dissection */}
-        <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-5">
-          <div className="border-b border-slate-100 pb-3">
-            <h2 className="text-base font-semibold text-slate-900">
+        <section className="lg:col-span-6 academic-card rounded-2xl p-6 sm:p-7 space-y-5">
+          <div className="border-b border-[var(--border-subtle)] pb-4">
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">
               01. 外部难题联合剖析（本地教辅 + 联网）
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
               遇到 1000 题 / 王道习题 / 真题疑难点随时粘贴或拍照，AI 自动翻书联网讲解并记住弱点
             </p>
           </div>
@@ -260,35 +279,53 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               value={problemText}
               onChange={(e) => setProblemText(e.target.value)}
               placeholder={`在此粘贴【${subject}】外部难题题干或卡壳思路（也可直接下方拍照/上传习题截图）...`}
-              className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+              className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7]"
             />
 
             <div className="grid grid-cols-2 gap-3">
-              <label className="flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer transition-colors">
-                <Camera className="w-4 h-4 text-blue-700" />
-                拍题上传
+              <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+                {compressingImage ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-text)]" />
+                ) : (
+                  <Camera className="w-4 h-4 text-[var(--accent-text)]" />
+                )}
+                {compressingImage ? '压缩处理中...' : '拍题上传'}
                 <input
                   type="file"
                   accept="image/*"
                   capture="environment"
+                  disabled={compressingImage || analyzing}
                   onChange={handleImagePick}
                   className="hidden"
                 />
               </label>
-              <label className="flex items-center justify-center gap-2 py-2 px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700 cursor-pointer transition-colors">
-                <Upload className="w-4 h-4 text-blue-700" />
+              <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+                <Upload className="w-4 h-4 text-[var(--accent-text)]" />
                 上传习题截图
                 <input
                   type="file"
                   accept="image/*"
+                  disabled={compressingImage || analyzing}
                   onChange={handleImagePick}
                   className="hidden"
                 />
               </label>
             </div>
+            <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+              手机端部署在 HTTPS 网址时可直接调用后置相机拍题并自动压缩上传；当前识图引擎：
+              <span className="font-medium text-[var(--text-secondary)]">
+                {providerChoice === 'gemini'
+                  ? 'Gemini Vision'
+                  : providerChoice === 'openai_compatible'
+                  ? config.llm.customVisionModel || config.llm.customTextModel
+                  : config.llm.defaultProvider === 'openai_compatible'
+                  ? `${config.llm.customVisionModel || config.llm.customTextModel}（不支持视觉时自动回退 Gemini）`
+                  : 'Gemini Vision'}
+              </span>
+            </p>
 
             {imagePreview && (
-              <div className="relative border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
+              <div className="relative border border-[var(--border-subtle)] rounded-xl overflow-hidden bg-[var(--bg-subtle)]">
                 <img
                   src={imagePreview}
                   alt="外部难题截图"
@@ -300,7 +337,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                     setImagePreview('');
                     setImageBase64('');
                   }}
-                  className="absolute top-2 right-2 px-2 py-1 text-xs bg-white/90 border border-slate-200 rounded text-slate-700 hover:bg-white"
+                  className="absolute top-2 right-2 px-2.5 py-1 text-xs bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   清除截图
                 </button>
@@ -308,7 +345,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
             )}
 
             {analyzeError && (
-              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
                 {analyzeError}
               </div>
             )}
@@ -316,7 +353,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
             <button
               type="submit"
               disabled={analyzing}
-              className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2"
+              className="w-full py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
             >
               {analyzing ? (
                 <>
@@ -333,21 +370,21 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           </form>
 
           {analysisResult && (
-            <div className="pt-4 border-t border-slate-200 space-y-4">
-              <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-slate-900">
+            <div className="pt-5 border-t border-[var(--border-subtle)] space-y-4 max-w-3xl">
+              <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
                   {analysisResult.analysis.sub_module}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span className="text-blue-700 font-medium">
+                <span className="text-[var(--accent-text)] font-medium">
                   考点：{analysisResult.analysis.knowledge_point}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>匹配本地讲义 {analysisResult.localRefsCount} 段</span>
               </div>
 
-              <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
-                <div className="text-xs font-semibold text-slate-700">题目还原</div>
+              <div className="p-4 rounded-xl academic-subtle space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--text-secondary)]">题目还原</div>
                 <MathText
                   content={analysisResult.analysis.transcribed_problem}
                   className="text-sm"
@@ -355,32 +392,39 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <div className="text-xs font-semibold text-slate-700">分步拆解与思路切入</div>
+                <div className="text-xs font-semibold text-[var(--text-secondary)]">
+                  分步拆解与思路切入
+                </div>
                 <MathText
                   content={analysisResult.analysis.solution_steps}
                   className="text-sm"
                 />
               </div>
 
-              <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 space-y-1">
-                <div className="text-xs font-semibold text-amber-900">
+              <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-1.5">
+                <div className="text-xs font-semibold text-amber-800 dark:text-amber-300">
                   已记忆避坑笔记
                 </div>
                 <MathText
                   content={analysisResult.analysis.pitfall_note}
-                  className="text-xs text-amber-900"
+                  className="text-xs text-amber-900 dark:text-amber-200"
                 />
               </div>
 
               {analysisResult.webSources.length > 0 && (
-                <div className="space-y-1 text-xs text-slate-500">
-                  <div className="font-semibold text-slate-600">联网参考来源</div>
-                  <ul className="space-y-1 text-blue-700">
+                <div className="space-y-1.5 text-xs text-[var(--text-muted)]">
+                  <div className="font-semibold text-[var(--text-secondary)]">联网参考来源</div>
+                  <ul className="space-y-1 text-[var(--accent-text)]">
                     {analysisResult.webSources
                       .filter((s) => /^https?:\/\//i.test(s.url || ''))
                       .map((s, idx) => (
                         <li key={idx} className="truncate">
-                          <a href={s.url} target="_blank" rel="noopener noreferrer" className="hover:underline">
+                          <a
+                            href={s.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="hover:underline"
+                          >
                             {s.title || s.url}
                           </a>
                         </li>
@@ -393,13 +437,13 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
         </section>
 
         {/* Right: Weak Points Memory Dashboard & Targeted Verification */}
-        <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-5">
-          <div className="border-b border-slate-100 pb-3 flex items-center justify-between gap-3">
+        <section className="lg:col-span-6 academic-card rounded-2xl p-6 sm:p-7 space-y-5">
+          <div className="border-b border-[var(--border-subtle)] pb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">
                 02. 分科薄弱点画像与验收闭环
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-[var(--text-muted)] mt-1">
                 按掌握度由低到高排序；勾选薄弱点一键生成“专题串讲 + 验收微测验”
               </p>
             </div>
@@ -407,7 +451,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               type="button"
               disabled={selectedWeakIds.length === 0 || reviewing}
               onClick={handleGenerateTargetedReview}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
             >
               {reviewing ? (
                 <>
@@ -424,26 +468,30 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           </div>
 
           {reviewError && (
-            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+            <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
               {reviewError}
             </div>
           )}
           {passNotice && (
-            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-700 flex items-center gap-2">
+            <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               {passNotice}
             </div>
           )}
 
           {subjectWeakPoints.length === 0 ? (
-            <div className="py-12 text-center space-y-2">
-              <BrainCircuit className="w-8 h-8 text-slate-300 mx-auto" />
-              <p className="text-sm font-medium text-slate-700">
-                「{subject}」暂无记录的薄弱点
-              </p>
-              <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                通过「拍照批改」失分记录或左侧「外部难题剖析」，系统会自动持续沉淀并归纳你的高频漏洞。
-              </p>
+            <div className="py-12 px-4 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
+                <BrainCircuit className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5 max-w-sm mx-auto">
+                <p className="text-sm font-semibold text-[var(--text-primary)]">
+                  「{subject}」暂无记录的薄弱点
+                </p>
+                <p className="text-xs text-[var(--text-muted)] leading-[1.75]">
+                  在左侧粘贴或拍题剖析一道难题，或在「作答批改」归档失分题后，系统会自动汇总高频漏洞并按掌握度排序。
+                </p>
+              </div>
             </div>
           ) : (
             <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
@@ -451,17 +499,23 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                 const checked = selectedWeakIds.includes(wp.id);
                 const masteryColor =
                   wp.mastery_score >= 75
-                    ? 'text-emerald-700'
+                    ? 'text-emerald-600 dark:text-emerald-400'
                     : wp.mastery_score >= 45
-                    ? 'text-amber-700'
-                    : 'text-red-700';
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-red-600 dark:text-red-400';
+                const masteryBarColor =
+                  wp.mastery_score >= 75
+                    ? 'bg-emerald-500'
+                    : wp.mastery_score >= 45
+                    ? 'bg-amber-500'
+                    : 'bg-red-500';
                 return (
                   <label
                     key={wp.id}
-                    className={`block p-3.5 rounded-lg border cursor-pointer transition-colors ${
+                    className={`block p-4 rounded-xl border cursor-pointer transition-all ${
                       checked
-                        ? 'border-blue-700 bg-blue-50/40'
-                        : 'border-slate-200 hover:bg-slate-50'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/25'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
                     }`}
                   >
                     <div className="flex items-start gap-3">
@@ -469,25 +523,33 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                         type="checkbox"
                         checked={checked}
                         onChange={() => toggleWeakId(wp.id)}
-                        className="mt-1 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                        className="mt-1 rounded border-[var(--border-strong)] accent-[var(--accent)]"
                       />
-                      <div className="flex-1 min-w-0 space-y-1.5">
+                      <div className="flex-1 min-w-0 space-y-2">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-semibold text-slate-900 truncate">
+                          <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
                             {wp.knowledge_point}
                           </span>
-                          <span className={`text-xs font-mono tabular-nums font-semibold shrink-0 ${masteryColor}`}>
+                          <span
+                            className={`text-xs font-mono tabular-nums font-semibold shrink-0 ${masteryColor}`}
+                          >
                             掌握度 {wp.mastery_score}/100
                           </span>
                         </div>
-                        <div className="text-xs text-slate-500 flex items-center gap-2">
+                        <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${masteryBarColor}`}
+                            style={{ width: `${Math.max(6, Math.min(100, wp.mastery_score))}%` }}
+                          />
+                        </div>
+                        <div className="text-xs text-[var(--text-muted)] flex items-center gap-2">
                           <span>{wp.sub_module}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
                             暴露 {wp.hit_count} 次
                           </span>
                         </div>
-                        <p className="text-xs text-slate-700 whitespace-pre-line leading-relaxed">
+                        <p className="text-xs text-[var(--text-secondary)] whitespace-pre-line leading-[1.7]">
                           {wp.ai_summary}
                         </p>
                       </div>
@@ -500,72 +562,114 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
 
           {/* Targeted Review Lecture + Verification Micro-Quiz */}
           {reviewResult && (
-            <div className="pt-4 border-t border-slate-200 space-y-4">
+            <div className="pt-5 border-t border-[var(--border-subtle)] space-y-5 max-w-3xl">
               <div className="space-y-1">
-                <h3 className="text-base font-bold text-slate-900">
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
                   {reviewResult.review.review_title}
                 </h3>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-[var(--text-muted)]">
                   专属漏洞串讲笔记与定点验收微测验（{reviewResult.usedProvider}）
                 </p>
               </div>
 
-              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
+              <div className="p-5 rounded-xl academic-subtle">
                 <MathText
                   content={reviewResult.review.lecture_markdown}
                   className="text-sm"
                 />
               </div>
 
-              <div className="space-y-3">
+              <div className="space-y-4">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-sm font-semibold text-slate-900">
+                  <h4 className="text-sm font-semibold text-[var(--text-primary)]">
                     验收微测验（{reviewResult.review.verification_quiz.length} 题）
                   </h4>
                   <button
                     type="button"
                     onClick={() => setShowQuizAnswers((v) => !v)}
-                    className="text-xs font-medium text-blue-700 hover:underline"
+                    className="text-xs font-medium text-[var(--accent-text)] hover:underline"
                   >
                     {showQuizAnswers ? '收起答案与解析' : '核对答案与解析'}
                   </button>
                 </div>
 
-                {reviewResult.review.verification_quiz.map((q) => (
-                  <div
-                    key={q.q_num}
-                    className="p-3.5 rounded-lg border border-slate-200 space-y-2"
-                  >
-                    <div className="text-xs text-slate-500">
-                      验收第 {q.q_num} 题 · {q.knowledge_point}
-                    </div>
-                    <MathText content={q.stem} className="text-sm" />
-                    {Array.isArray(q.options) && q.options.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs text-slate-700">
-                        {q.options.map((o, idx) => (
-                          <MathText key={idx} content={o} className="text-xs" />
-                        ))}
+                {reviewResult.review.verification_quiz.map((q) => {
+                  const selectedIdx = selectedQuizOptions[q.q_num];
+                  return (
+                    <div
+                      key={q.q_num}
+                      className="p-4 sm:p-5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3"
+                    >
+                      <div className="text-xs text-[var(--text-muted)]">
+                        验收第 {q.q_num} 题 · {q.knowledge_point}
                       </div>
-                    )}
-                    {showQuizAnswers && (
-                      <div className="mt-2 pt-2 border-t border-slate-100 space-y-1 text-xs">
-                        <div className="font-semibold text-emerald-700">
-                          答案：<MathText content={q.answer} className="inline text-xs" />
+                      <MathText content={q.stem} className="text-[15px]" />
+                      {Array.isArray(q.options) && q.options.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                          {q.options.map((o, idx) => {
+                            const isSelected = selectedIdx === idx;
+                            const letter = OPTION_LETTERS[idx] || String(idx + 1);
+                            return (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => toggleQuizOption(q.q_num, idx)}
+                                aria-pressed={isSelected}
+                                className={`group text-left p-3 rounded-xl border transition-all flex items-start gap-2.5 ${
+                                  isSelected
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30 shadow-xs'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)]'
+                                }`}
+                              >
+                                <span
+                                  className={`w-5 h-5 rounded-md text-[11px] font-mono font-semibold flex items-center justify-center shrink-0 mt-0.5 transition-colors ${
+                                    isSelected
+                                      ? 'bg-[var(--accent)] text-white'
+                                      : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] group-hover:text-[var(--accent-text)]'
+                                  }`}
+                                >
+                                  {isSelected ? <Check className="w-3 h-3" /> : letter}
+                                </span>
+                                <div className="flex-1 min-w-0">
+                                  <MathText content={o} className="text-xs" />
+                                </div>
+                              </button>
+                            );
+                          })}
                         </div>
-                        <MathText content={q.analysis} className="text-xs text-slate-600" />
-                      </div>
-                    )}
-                  </div>
-                ))}
+                      )}
+                      {showQuizAnswers && (
+                        <div className="mt-2 pt-3 border-t border-[var(--border-subtle)] space-y-1.5 text-xs">
+                          <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                            答案：<MathText content={q.answer} className="inline text-xs" />
+                          </div>
+                          <MathText
+                            content={q.analysis}
+                            className="text-xs text-[var(--text-secondary)]"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
 
                 <button
                   type="button"
                   disabled={passingQuiz}
                   onClick={handlePassVerification}
-                  className="w-full py-2.5 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2"
+                  className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
                 >
-                  <CheckCircle2 className="w-4 h-4" />
-                  {passingQuiz ? '更新掌握度中...' : '确认已完成验收并上调掌握度'}
+                  {passingQuiz ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      更新掌握度中...
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4" />
+                      确认已完成验收并上调掌握度
+                    </>
+                  )}
                 </button>
               </div>
             </div>

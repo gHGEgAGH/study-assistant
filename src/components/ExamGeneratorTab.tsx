@@ -1,15 +1,19 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   BookOpen,
+  Check,
   Eye,
   EyeOff,
   FileText,
   Globe,
+  Library,
   Loader2,
+  Minus,
+  PenLine,
+  Plus,
   Printer,
   Sparkles,
   Trash2,
-  Upload,
 } from 'lucide-react';
 import {
   ExamDifficulty,
@@ -18,51 +22,146 @@ import {
   ProviderChoice,
   PublicConfig,
   QuestionRecord,
+  ReviewStrategy,
   StudyMaterial,
   Subject,
+  WrongQuestionRecord,
 } from '../types';
 import { apiFetch } from '../lib/api';
 import {
-  extractDocumentInBrowser,
-  splitTextIntoUploadBatches,
-} from '../lib/docParser';
+  FULL_BOOK_SCOPE_DESC,
+  SUBJECT_QUESTION_SPECS,
+  clampQuestionCounts,
+  computeSmartQuestionCounts,
+  getRealExamFullCounts,
+  sumQuestionCounts,
+} from '../lib/examBlueprint';
 import { MathText } from './MathText';
 
 interface ExamGeneratorTabProps {
   token: string;
   config: PublicConfig;
   materials: StudyMaterial[];
+  wrongQuestions: WrongQuestionRecord[];
   exams: ExamRecord[];
   activeExam: ExamRecord | null;
   activeQuestions: QuestionRecord[];
-  onMaterialsChanged: () => Promise<void>;
+  onOpenMaterialsTab?: () => void;
   onSelectExam: (examId: string) => Promise<void>;
   onExamCreated: (exam: ExamRecord, questions: QuestionRecord[]) => void;
   onDeleteExam: (examId: string) => Promise<void>;
 }
 
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
+const EXAM_MODES: Array<{ id: ExamMode; label: string }> = [
+  { id: '单元测验', label: '单元测验' },
+  { id: '错题回顾', label: '错题回顾' },
+  { id: '全书考核', label: '全书考核' },
+];
+
+const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+const CN_SECTION_NUMS = ['一', '二', '三', '四', '五', '六', '七', '八'];
+
+interface ExamSection {
+  sectionIndex: number;
+  qType: string;
+  questions: QuestionRecord[];
+  totalPoints: number;
+  headerText: string;
+  subNote?: string;
+}
+
+function stripOptionPrefix(opt: string): string {
+  return opt.trim().replace(/^\(?[A-F]\)?[\.\s、:：)）]+\s*/i, '');
+}
+
+function getWorkbookSpaceClass(qType: string, hasOptions: boolean): string {
+  if (hasOptions) {
+    return 'min-h-[88px] print:min-h-[115px]';
+  }
+  if (/填空/.test(qType)) {
+    return 'min-h-[96px] print:min-h-[125px]';
+  }
+  if (/小作文/.test(qType)) {
+    return 'min-h-[400px] print:min-h-[480px]';
+  }
+  if (/大作文|写作/.test(qType)) {
+    return 'min-h-[540px] print:min-h-[640px]';
+  }
+  return 'min-h-[420px] print:min-h-[520px]';
+}
+
+function getSectionSubNote(qType: string): string | undefined {
+  if (/解答|证明|计算|分析|综合应用/.test(qType)) {
+    return '解答应写出必要的文字说明、证明过程或演算步骤。';
+  }
+  if (/填空/.test(qType)) {
+    return '请将最终结果填在对应题目的空白处。';
+  }
+  if (/作文|写作/.test(qType)) {
+    return '请按题目要求规范作答，注意卷面整洁与字数要求。';
+  }
+  return undefined;
+}
+
+function groupQuestionsIntoSections(questions: QuestionRecord[]): ExamSection[] {
+  if (questions.length === 0) return [];
+
+  const grouped = new Map<string, QuestionRecord[]>();
+  for (const q of questions) {
+    const typeKey = (q.q_type || '综合题').trim();
+    if (!grouped.has(typeKey)) {
+      grouped.set(typeKey, []);
+    }
+    grouped.get(typeKey)!.push(q);
+  }
+
+  const sections: ExamSection[] = [];
+  let idx = 0;
+  for (const [qType, list] of grouped.entries()) {
+    const cnNum = CN_SECTION_NUMS[idx] || String(idx + 1);
+    const totalPoints = list.reduce((sum, item) => sum + (item.score_points || 0), 0);
+    const firstNum = list[0].q_num;
+    const lastNum = list[list.length - 1].q_num;
+    const firstPts = list[0].score_points || 0;
+    const isUniformPoints = list.every((item) => (item.score_points || 0) === firstPts);
+
+    let headerText = '';
+    if (list.length === 1) {
+      headerText = `${cnNum}、${qType}（第 ${firstNum} 题，共 ${totalPoints} 分）`;
+    } else if (isUniformPoints) {
+      headerText = `${cnNum}、${qType}：${firstNum}～${lastNum} 小题，每小题 ${firstPts} 分，共 ${totalPoints} 分。`;
+    } else {
+      headerText = `${cnNum}、${qType}：${firstNum}～${lastNum} 小题，共 ${totalPoints} 分。`;
+    }
+
+    sections.push({
+      sectionIndex: idx,
+      qType,
+      questions: list,
+      totalPoints,
+      headerText,
+      subNote: getSectionSubNote(qType),
+    });
+    idx += 1;
+  }
+
+  return sections;
+}
 
 export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   token,
   config,
   materials,
+  wrongQuestions,
   exams,
   activeExam,
   activeQuestions,
-  onMaterialsChanged,
+  onOpenMaterialsTab,
   onSelectExam,
   onExamCreated,
   onDeleteExam,
 }) => {
-  // Material Upload States
-  const [uploadSubject, setUploadSubject] = useState<Subject>('数学一');
-  const [uploadUnitTag, setUploadUnitTag] = useState('第2章 一元函数微分学');
-  const [uploading, setUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState('');
-  const [uploadNotice, setUploadNotice] = useState('');
-  const [uploadError, setUploadError] = useState('');
-
   // Exam Generation States
   const [subject, setSubject] = useState<Subject>('数学一');
   const [units, setUnits] = useState('导数概念、中值定理与泰勒公式');
@@ -70,141 +169,52 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [mode, setMode] = useState<ExamMode>('单元测验');
   const [difficulty, setDifficulty] = useState<ExamDifficulty>('强化');
   const [durationMin, setDurationMin] = useState(90);
-  const [questionCount, setQuestionCount] = useState(6);
+  const [allocationMode, setAllocationMode] = useState<'auto' | 'custom'>('auto');
+  const [customCounts, setCustomCounts] = useState<Record<string, number>>(() =>
+    computeSmartQuestionCounts({ subject: '数学一', durationMin: 90, mode: '单元测验' })
+  );
+  const [reviewStrategy, setReviewStrategy] = useState<ReviewStrategy>('original');
+  const [selectedWrongIds, setSelectedWrongIds] = useState<string[]>([]);
   const [useWeb, setUseWeb] = useState(true);
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [generating, setGenerating] = useState(false);
+  const [deletingExam, setDeletingExam] = useState(false);
   const [genError, setGenError] = useState('');
   const [genMeta, setGenMeta] = useState('');
 
-  // Paper View States
-  const [showAnswers, setShowAnswers] = useState(true);
+  // Paper View & Interactive Practice States (answers & focus hidden by default for pure exam feel)
+  const [showAnswers, setShowAnswers] = useState(false);
+  const [workbookSpacing, setWorkbookSpacing] = useState(true);
+  const [selectedPracticeOptions, setSelectedPracticeOptions] = useState<Record<string, number>>(
+    {}
+  );
 
   const subjectMaterials = materials.filter((m) => m.subject === subject);
+  const subjectWrongQuestions = wrongQuestions.filter((w) => w.subject === subject);
+  const typeSpecs = SUBJECT_QUESTION_SPECS[subject];
+  const effectiveDifficulty: ExamDifficulty = mode === '全书考核' ? '真题' : difficulty;
+  const smartCounts = computeSmartQuestionCounts({
+    subject,
+    durationMin,
+    mode,
+    units,
+  });
+  const activeCounts =
+    allocationMode === 'custom' ? clampQuestionCounts(subject, customCounts) : smartCounts;
+  const totalSelectedCount = sumQuestionCounts(activeCounts);
+  const estimatedPoints = typeSpecs.reduce(
+    (sum, spec) => sum + (activeCounts[spec.key] || 0) * spec.defaultPoints,
+    0
+  );
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setUploadError('');
-    setUploadNotice('');
-    setUploadProgress('');
-
-    if (file.size > 150 * 1024 * 1024) {
-      setUploadError('文件超过 150MB 上限，请拆分为单本或单章后再上传。');
-      e.target.value = '';
-      return;
-    }
-
-    setUploading(true);
-    let createdMaterialId = '';
-
-    try {
-      const parsed = await extractDocumentInBrowser(file, (msg) => {
-        setUploadProgress(msg);
-      });
-
-      if (parsed.needsServerVisionFallback) {
-        setUploadProgress('正在通过服务端识图提取内容...');
-        const formData = new FormData();
-        formData.append('file', file);
-        formData.append('subject', uploadSubject);
-        formData.append('unitTag', uploadUnitTag.trim() || '通用章节');
-
-        const res = await apiFetch<{ material: StudyMaterial; usedVisionOcr: boolean }>(
-          '/api/materials/upload',
-          token,
-          {
-            method: 'POST',
-            body: formData,
-          }
-        );
-
-        setUploadNotice(
-          `已入库「${res.material.filename}」· 共 ${res.material.chunk_count} 个知识切片${
-            res.usedVisionOcr ? '（已启用扫描识图）' : ''
-          }`
-        );
-        await onMaterialsChanged();
-        return;
-      }
-
-      if (!parsed.text || parsed.text.length < 20) {
-        throw new Error('未能从文件中提取到有效文字内容，请检查文件是否为空或加密。');
-      }
-
-      const batches = splitTextIntoUploadBatches(parsed.text);
-      setUploadProgress('正在创建云端教辅索引...');
-
-      const { materialId } = await apiFetch<{ materialId: string }>(
-        '/api/materials/ingest-init',
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            filename: file.name,
-            subject: uploadSubject,
-            unitTag: uploadUnitTag.trim() || '通用章节',
-            fileType: parsed.fileType,
-            summary: parsed.text.slice(0, 180),
-          }),
-        }
-      );
-      createdMaterialId = materialId;
-
-      let nextIndex = 0;
-      for (let i = 0; i < batches.length; i++) {
-        setUploadProgress(`正在同步知识切片（第 ${i + 1} / ${batches.length} 批）...`);
-        const batchRes = await apiFetch<{ insertedCount: number; nextIndex: number }>(
-          '/api/materials/ingest-batch',
-          token,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              materialId,
-              textSegment: batches[i],
-              startIndex: nextIndex,
-            }),
-          }
-        );
-        nextIndex = batchRes.nextIndex;
-      }
-
-      const finalRes = await apiFetch<{ material: StudyMaterial }>(
-        '/api/materials/ingest-finalize',
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({ materialId }),
-        }
-      );
-
-      setUploadNotice(
-        `已入库「${finalRes.material.filename}」· 共 ${finalRes.material.chunk_count} 个知识切片`
-      );
-      await onMaterialsChanged();
-    } catch (err) {
-      if (createdMaterialId) {
-        await apiFetch(`/api/materials/${createdMaterialId}`, token, {
-          method: 'DELETE',
-        }).catch(() => {});
-      }
-      setUploadError(err instanceof Error ? err.message : '教辅上传解析失败');
-    } finally {
-      setUploading(false);
-      setUploadProgress('');
-      e.target.value = '';
-    }
-  };
-
-  const handleDeleteMaterial = async (id: string) => {
-    try {
-      await apiFetch(`/api/materials/${id}`, token, { method: 'DELETE' });
-      setSelectedMaterialIds((prev) => prev.filter((item) => item !== id));
-      await onMaterialsChanged();
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : '删除教辅失败');
-    }
-  };
+  const examSections = useMemo(
+    () => groupQuestionsIntoSections(activeQuestions),
+    [activeQuestions]
+  );
+  const totalPaperPoints = useMemo(
+    () => activeQuestions.reduce((sum, q) => sum + (q.score_points || 0), 0),
+    [activeQuestions]
+  );
 
   const toggleMaterial = (id: string) => {
     setSelectedMaterialIds((prev) =>
@@ -212,11 +222,104 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     );
   };
 
-  const handleGenerateExam = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setGenerating(true);
+  const handleSubjectSwitch = (nextSubject: Subject) => {
+    setSubject(nextSubject);
+    setSelectedMaterialIds([]);
+    setSelectedWrongIds([]);
+    setCustomCounts(
+      computeSmartQuestionCounts({
+        subject: nextSubject,
+        durationMin,
+        mode,
+        units,
+      })
+    );
+  };
+
+  const handleModeSwitch = (nextMode: ExamMode) => {
+    setMode(nextMode);
+    if (nextMode === '全书考核') {
+      setDifficulty('真题');
+      setDurationMin(180);
+      setCustomCounts(
+        computeSmartQuestionCounts({
+          subject,
+          durationMin: 180,
+          mode: '全书考核',
+        })
+      );
+    } else {
+      const nextDur = durationMin === 180 ? 90 : durationMin;
+      if (durationMin === 180) setDurationMin(90);
+      setCustomCounts(
+        computeSmartQuestionCounts({
+          subject,
+          durationMin: nextDur,
+          mode: nextMode,
+          units,
+        })
+      );
+    }
+  };
+
+  const handleCountChange = (key: string, nextVal: number, max: number) => {
+    const safeVal = Number.isFinite(nextVal) ? Math.max(0, Math.min(max, Math.round(nextVal))) : 0;
+    setCustomCounts((prev) => ({
+      ...prev,
+      [key]: safeVal,
+    }));
+  };
+
+  const toggleWrongSelection = (id: string) => {
+    setSelectedWrongIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const selectUnmasteredWrongs = () => {
+    const unmastered = subjectWrongQuestions
+      .filter((w) => w.mastery_status !== '已掌握')
+      .map((w) => w.id);
+    setSelectedWrongIds(
+      unmastered.length > 0 ? unmastered : subjectWrongQuestions.map((w) => w.id)
+    );
+  };
+
+  const handleToggleOption = (questionId: string, idx: number) => {
+    setSelectedPracticeOptions((prev) => {
+      if (prev[questionId] === idx) {
+        const next = { ...prev };
+        delete next[questionId];
+        return next;
+      }
+      return { ...prev, [questionId]: idx };
+    });
+  };
+
+  const runGenerateExam = async () => {
     setGenError('');
     setGenMeta('');
+
+    if (mode === '错题回顾' && subjectWrongQuestions.length === 0) {
+      setGenError(`当前科目「${subject}」暂无历史错题记录，请先在「作答批改」归档错题后再回顾。`);
+      return;
+    }
+
+    if (
+      allocationMode === 'custom' &&
+      totalSelectedCount <= 0 &&
+      !(mode === '错题回顾' && reviewStrategy === 'original' && selectedWrongIds.length > 0)
+    ) {
+      setGenError('请至少将一种题型的数量设为 1 以上，或切换为智能生成题量。');
+      return;
+    }
+
+    setGenerating(true);
+
+    const payloadUnits =
+      mode === '全书考核'
+        ? FULL_BOOK_SCOPE_DESC[subject]
+        : units.trim() || (mode === '错题回顾' ? '历史错题回顾' : '');
 
     try {
       const res = await apiFetch<{
@@ -228,20 +331,32 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
         method: 'POST',
         body: JSON.stringify({
           subject,
-          units,
+          units: payloadUnits,
           materialIds: selectedMaterialIds.length > 0 ? selectedMaterialIds : undefined,
           durationMin,
-          difficulty,
-          questionCount,
-          useWeb,
+          difficulty: effectiveDifficulty,
+          allocationMode,
+          questionCounts: activeCounts,
+          useWeb: mode === '错题回顾' && reviewStrategy === 'original' ? false : useWeb,
           mode,
+          reviewStrategy: mode === '错题回顾' ? reviewStrategy : undefined,
+          wrongQuestionIds:
+            mode === '错题回顾' && selectedWrongIds.length > 0 ? selectedWrongIds : undefined,
           providerChoice,
         }),
       });
 
-      setGenMeta(
-        `命题完成（引擎：${res.usedProvider} · 检索本地讲义 ${res.ragChunkCount} 段）`
-      );
+      setSelectedPracticeOptions({});
+      setShowAnswers(false);
+      if (mode === '错题回顾') {
+        setGenMeta(
+          `错题回顾卷已生成（${res.usedProvider} · 共 ${res.questions.length} 题，答案与考点已隐藏方便重做与打印）`
+        );
+      } else {
+        setGenMeta(
+          `命题完成（引擎：${res.usedProvider} · 检索本地讲义 ${res.ragChunkCount} 段 · 共 ${res.questions.length} 题，答案与考查重点可在右侧一键展开）`
+        );
+      }
       onExamCreated(res.exam, res.questions);
     } catch (err) {
       setGenError(err instanceof Error ? err.message : '智能出卷失败');
@@ -250,167 +365,66 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     }
   };
 
+  const handleGenerateExam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runGenerateExam();
+  };
+
+  const handleDeleteCurrentExam = async (examId: string) => {
+    setDeletingExam(true);
+    try {
+      await onDeleteExam(examId);
+    } finally {
+      setDeletingExam(false);
+    }
+  };
+
   const handlePrintPdf = () => {
-    setShowAnswers(true);
+    // Respect current showAnswers visibility so hiding answers & focus points excludes them from print
     setTimeout(() => {
       window.print();
-    }, 120);
+    }, 60);
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Left Column: Material Ingestion + Exam Parameters */}
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
+      {/* Left Column: Exam Parameters */}
       <div className="lg:col-span-5 space-y-6 no-print">
-        {/* Section 1: Local Study Materials RAG */}
-        <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                01. 电子教辅知识库
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                支持 PDF / Word(.docx) / TXT / 扫描件截图自动切片入库
-              </p>
-            </div>
-            <span className="text-xs font-mono tabular-nums text-slate-500">
-              {materials.length} 份资料
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-slate-700">资料科目</label>
-              <select
-                value={uploadSubject}
-                onChange={(e) => setUploadSubject(e.target.value as Subject)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-              >
-                {SUBJECTS.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-slate-700">单元 / 章节标签</label>
-              <input
-                type="text"
-                value={uploadUnitTag}
-                onChange={(e) => setUploadUnitTag(e.target.value)}
-                placeholder="例如：数据结构第2章线性表"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-              />
-            </div>
-          </div>
-
-          <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 text-sm font-medium text-slate-700 cursor-pointer transition-colors">
-            {uploading ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin text-blue-700 shrink-0" />
-                <span className="truncate">{uploadProgress || '正在解析并建立知识切片...'}</span>
-              </>
-            ) : (
-              <>
-                <Upload className="w-4 h-4 text-blue-700 shrink-0" />
-                <span>点击上传教辅文件（支持最大 150MB）</span>
-              </>
-            )}
-            <input
-              type="file"
-              accept=".pdf,.docx,.txt,.md,image/*"
-              onChange={handleFileUpload}
-              disabled={uploading}
-              className="hidden"
-            />
-          </label>
-
-          {uploadNotice && (
-            <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
-              {uploadNotice}
-            </p>
-          )}
-          {uploadError && (
-            <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
-              {uploadError}
-            </p>
-          )}
-
-          {subjectMaterials.length > 0 ? (
-            <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
-              <div className="text-xs text-slate-500">
-                勾选作为「{subject}」出卷检索范围（不勾默认检索本科全部资料）：
+        <section className="academic-card rounded-2xl p-6 sm:p-7">
+          <form onSubmit={handleGenerateExam} className="space-y-5">
+            <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                  阶段模拟卷定制
+                </h2>
+                <p className="text-xs text-[var(--text-muted)] mt-1">
+                  自动结合资料库检索命题 + 数学/408 审题验算
+                </p>
               </div>
-              {subjectMaterials.map((mat) => {
-                const checked = selectedMaterialIds.includes(mat.id);
-                return (
-                  <div
-                    key={mat.id}
-                    className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition-colors"
-                  >
-                    <label className="flex items-start gap-2.5 cursor-pointer flex-1 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleMaterial(mat.id)}
-                        className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-medium text-slate-900 truncate">
-                          {mat.filename}
-                        </div>
-                        <div className="text-xs text-slate-500 flex items-center gap-1.5 mt-0.5">
-                          <span className="truncate">{mat.unit_tag}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums shrink-0">
-                            {mat.chunk_count} 段
-                          </span>
-                        </div>
-                      </div>
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteMaterial(mat.id)}
-                      title="删除教辅"
-                      className="p-1.5 text-slate-400 hover:text-red-600 rounded transition-colors shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="text-xs text-slate-500 py-1">
-              当前科目「{subject}」暂无本地资料，也可直接基于考纲联网出卷。
-            </p>
-          )}
-        </section>
-
-        {/* Section 2: Stage Exam Generator Form */}
-        <section className="bg-white border border-slate-200 rounded-xl p-5">
-          <form onSubmit={handleGenerateExam} className="space-y-4">
-            <div className="border-b border-slate-100 pb-3">
-              <h2 className="text-base font-semibold text-slate-900">
-                02. 阶段模拟卷定制
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                结构化 JSON 落库 + 数学/408 自动审题验算
-              </p>
+              {onOpenMaterialsTab && (
+                <button
+                  type="button"
+                  onClick={onOpenMaterialsTab}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-text)] hover:underline whitespace-nowrap shrink-0"
+                >
+                  <Library className="w-3.5 h-3.5" />
+                  资料库 ({materials.length})
+                </button>
+              )}
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-700">目标科目</label>
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-[var(--text-secondary)]">目标科目</label>
+              <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
                 {SUBJECTS.map((s) => (
                   <button
                     key={s}
                     type="button"
-                    onClick={() => setSubject(s)}
-                    className={`flex-1 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    onClick={() => handleSubjectSwitch(s)}
+                    className={`flex-1 py-2 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
                       subject === s
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     {s}
@@ -419,62 +433,235 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-700">
-                考查单元与核心考点范围
-              </label>
-              <input
-                type="text"
-                required
-                value={units}
-                onChange={(e) => setUnits(e.target.value)}
-                placeholder="例如：线性表与栈队列 / 中值定理与积分 / 阅读主旨与推理题"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-700">难度梯度</label>
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as ExamDifficulty)}
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-                >
-                  <option value="基础">基础巩固</option>
-                  <option value="强化">强化综合</option>
-                  <option value="真题">真题模拟</option>
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-700">测验模式</label>
-                <select
-                  value={mode}
-                  onChange={(e) => setMode(e.target.value as ExamMode)}
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
-                >
-                  <option value="单元测验">单元测验</option>
-                  <option value="查漏验收">查漏验收</option>
-                </select>
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-[var(--text-secondary)]">测验模式</label>
+              <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
+                {EXAM_MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => handleModeSwitch(m.id)}
+                    className={`flex-1 py-2 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                      mode === m.id
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-700">
-                  题量（<span className="font-mono tabular-nums">{questionCount}</span> 题）
+            {/* Full-Book Real-Exam Calibration Notice */}
+            {mode === '全书考核' && (
+              <div className="p-4 rounded-xl academic-subtle space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--accent-text)]">
+                  全书考核 · 对标考研真题标准
+                </div>
+                <p className="text-xs text-[var(--text-secondary)] leading-[1.7]">
+                  {FULL_BOOK_SCOPE_DESC[subject]}。无需手动填写局部范围，系统将跨章节抽取全书知识体系并锁定「真题模拟」难度出题。
+                </p>
+              </div>
+            )}
+
+            {/* Wrong-Question Review Mode Controls */}
+            {mode === '错题回顾' && (
+              <div className="p-4 rounded-xl academic-subtle space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    错题回顾配置（{subject} · 共{' '}
+                    <span className="font-mono tabular-nums">
+                      {subjectWrongQuestions.length}
+                    </span>{' '}
+                    道历史错题）
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 p-1 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setReviewStrategy('original')}
+                    className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      reviewStrategy === 'original'
+                        ? 'bg-[var(--accent)] text-white shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    原题重做（历史原题）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReviewStrategy('variant')}
+                    className={`flex-1 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      reviewStrategy === 'variant'
+                        ? 'bg-[var(--accent)] text-white shadow-xs'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    同源变式重做
+                  </button>
+                </div>
+
+                {subjectWrongQuestions.length === 0 ? (
+                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                    当前科目「{subject}」暂无历史错题记录。请先在「作答批改」中完成一次作答批改，未满分题目会自动归档到这里供回顾重做。
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-[var(--text-muted)]">
+                        勾选指定错题（不选则按下方题量优先抽取待巩固错题）
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={selectUnmasteredWrongs}
+                          className="text-[var(--accent-text)] hover:underline font-medium"
+                        >
+                          全选待巩固
+                        </button>
+                        {selectedWrongIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedWrongIds([])}
+                            className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            清空
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                      {subjectWrongQuestions.map((wq) => {
+                        const checked = selectedWrongIds.includes(wq.id);
+                        return (
+                          <label
+                            key={wq.id}
+                            className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                              checked
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleWrongSelection(wq.id)}
+                              className="mt-0.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                                {wq.questions?.knowledge_point || wq.unit_tag || '错题记录'}
+                              </div>
+                              <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <span>{wq.questions?.q_type || '综合题'}</span>
+                                <span aria-hidden="true">·</span>
+                                <span>{wq.mastery_status}</span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  {wq.score}/{wq.max_score} 分
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="truncate">{wq.error_reason}</span>
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {mode !== '全书考核' && (
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  考查单元与核心考点范围{mode === '错题回顾' ? '（选填）' : ''}
                 </label>
                 <input
-                  type="range"
-                  min={3}
-                  max={12}
-                  value={questionCount}
-                  onChange={(e) => setQuestionCount(Number(e.target.value))}
-                  className="w-full accent-blue-700"
+                  type="text"
+                  required={mode !== '错题回顾'}
+                  value={units}
+                  onChange={(e) => setUnits(e.target.value)}
+                  placeholder={
+                    mode === '错题回顾'
+                      ? '可选：留空则覆盖所选历史错题考点'
+                      : '例如：线性表与栈队列 / 中值定理与积分 / 阅读主旨与推理题'
+                  }
+                  className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
                 />
               </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-700">
+            )}
+
+            {/* Compact Reference Book Scope Picker (managed in 资料库管理) */}
+            {subjectMaterials.length > 0 && !(mode === '错题回顾' && reviewStrategy === 'original') && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[var(--text-secondary)]">
+                    指定参考教辅书目（选填，不勾默认检索本科全部）
+                  </span>
+                  {selectedMaterialIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMaterialIds([])}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      恢复全选
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-32 overflow-y-auto border border-[var(--border-subtle)] rounded-xl divide-y divide-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+                  {subjectMaterials.map((mat) => {
+                    const checked = selectedMaterialIds.includes(mat.id);
+                    const title = mat?.book_name || mat?.filename || '未命名资料';
+                    return (
+                      <label
+                        key={mat.id}
+                        className="flex items-center justify-between gap-2 px-3.5 py-2.5 cursor-pointer hover:bg-[var(--bg-surface)] transition-colors"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMaterial(mat.id)}
+                            className="rounded border-[var(--border-strong)] accent-[var(--accent)] shrink-0"
+                          />
+                          <span className="text-xs text-[var(--text-primary)] truncate">{title}</span>
+                        </div>
+                        <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                          {mat.chunk_count} 块
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3.5">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">难度梯度</label>
+                {mode === '全书考核' ? (
+                  <div className="px-3.5 py-2.5 text-sm academic-subtle rounded-xl text-[var(--text-primary)] font-medium">
+                    真题模拟（固定对标）
+                  </div>
+                ) : (
+                  <select
+                    value={difficulty}
+                    onChange={(e) => setDifficulty(e.target.value as ExamDifficulty)}
+                    className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
+                  >
+                    <option value="基础">基础巩固</option>
+                    <option value="强化">强化综合</option>
+                    <option value="真题">真题模拟</option>
+                  </select>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
                   作答时长（<span className="font-mono tabular-nums">{durationMin}</span> 分钟）
                 </label>
                 <input
@@ -484,18 +671,174 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   step={15}
                   value={durationMin}
                   onChange={(e) => setDurationMin(Number(e.target.value))}
-                  className="w-full accent-blue-700"
+                  className="w-full accent-[var(--accent)] mt-2.5"
                 />
               </div>
             </div>
 
-            {config.llm.customReady && (
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-700">命题推理引擎</label>
+            {/* Per-Type Real Exam Question Allocation */}
+            <div className="space-y-3 pt-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  分题型题量设置（对齐真题上限）
+                </label>
+                <span className="text-xs font-mono tabular-nums text-[var(--text-muted)]">
+                  共 {totalSelectedCount} 项 · 约 {estimatedPoints} 分
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setAllocationMode('auto')}
+                  className={`flex-1 py-2 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                    allocationMode === 'auto'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  智能生成适合题量
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomCounts(activeCounts);
+                    setAllocationMode('custom');
+                  }}
+                  className={`flex-1 py-2 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                    allocationMode === 'custom'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  自定义各题型数量
+                </button>
+              </div>
+
+              {allocationMode === 'auto' ? (
+                <div className="p-3.5 rounded-xl academic-subtle space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-[var(--text-secondary)]">
+                      已按 <span className="font-mono tabular-nums">{durationMin}</span> 分钟与真题比例智能配比：
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomCounts(smartCounts);
+                        setAllocationMode('custom');
+                      }}
+                      className="text-[var(--accent-text)] hover:underline font-medium shrink-0"
+                    >
+                      微调题量
+                    </button>
+                  </div>
+                  <div className="text-xs text-[var(--text-primary)] font-mono tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
+                    {typeSpecs.map((spec, idx) => (
+                      <React.Fragment key={spec.key}>
+                        {idx > 0 && (
+                          <span aria-hidden="true" className="text-[var(--text-muted)]">
+                            ·
+                          </span>
+                        )}
+                        <span>
+                          {spec.label} {smartCounts[spec.key] || 0} {spec.unit}
+                        </span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-xl academic-subtle space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      各项上限与最新考研「{subject}」真题完全一致
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setCustomCounts(smartCounts)}
+                        className="text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                      >
+                        智能推荐
+                      </button>
+                      <span aria-hidden="true" className="text-[var(--border-strong)]">
+                        |
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCustomCounts(getRealExamFullCounts(subject))}
+                        className="text-[11px] font-medium text-[var(--text-primary)] hover:underline"
+                      >
+                        真题全卷上限
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {typeSpecs.map((spec) => {
+                      const val = activeCounts[spec.key] || 0;
+                      return (
+                        <div
+                          key={spec.key}
+                          className="flex items-center justify-between gap-3 bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-[var(--text-primary)]">
+                              {spec.label}
+                            </div>
+                            <div className="text-[11px] text-[var(--text-muted)] truncate">
+                              {spec.realExamNote}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleCountChange(spec.key, val - 1, spec.max)}
+                              disabled={val <= 0}
+                              className="w-7 h-7 flex items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
+                              aria-label={`减少${spec.label}`}
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="number"
+                              min={0}
+                              max={spec.max}
+                              value={val}
+                              onChange={(e) =>
+                                handleCountChange(spec.key, Number(e.target.value), spec.max)
+                              }
+                              className="w-12 py-1 text-center text-xs font-mono tabular-nums academic-input rounded-lg"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleCountChange(spec.key, val + 1, spec.max)}
+                              disabled={val >= spec.max}
+                              className="w-7 h-7 flex items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
+                              aria-label={`增加${spec.label}`}
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                            <span className="text-xs text-[var(--text-muted)] w-5 text-right">
+                              {spec.unit}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {config.llm.customReady && !(mode === '错题回顾' && reviewStrategy === 'original') && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">命题推理引擎</label>
                 <select
                   value={providerChoice}
                   onChange={(e) => setProviderChoice(e.target.value as ProviderChoice)}
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+                  className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
                 >
                   <option value="auto">
                     自动优选（当前：{config.llm.defaultProvider === 'openai_compatible' ? config.llm.customTextModel : 'Gemini'}）
@@ -508,50 +851,60 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               </div>
             )}
 
-            <label className="flex items-center justify-between gap-3 p-3 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer">
-              <div className="flex items-center gap-2">
-                <Globe className="w-4 h-4 text-blue-700 shrink-0" />
-                <div>
-                  <div className="text-xs font-medium text-slate-900">开启联网考纲与真题校准</div>
-                  <div className="text-xs text-slate-500">
-                    结合最新考试大纲与近年命题风向
+            {!(mode === '错题回顾' && reviewStrategy === 'original') && (
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl academic-subtle cursor-pointer hover:border-[var(--border-strong)] transition-colors">
+                <div className="flex items-center gap-2.5">
+                  <Globe className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                  <div>
+                    <div className="text-xs font-medium text-[var(--text-primary)]">
+                      开启联网考纲与真题校准
+                    </div>
+                    <div className="text-xs text-[var(--text-muted)]">
+                      结合最新考试大纲与近年命题风向
+                    </div>
                   </div>
                 </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={useWeb}
-                onChange={(e) => setUseWeb(e.target.checked)}
-                className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-              />
-            </label>
+                <input
+                  type="checkbox"
+                  checked={useWeb}
+                  onChange={(e) => setUseWeb(e.target.checked)}
+                  className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                />
+              </label>
+            )}
 
             {genError && (
-              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
                 {genError}
               </div>
             )}
 
             {genMeta && (
-              <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-700">
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300">
                 {genMeta}
               </div>
             )}
 
             <button
               type="submit"
-              disabled={generating}
-              className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2"
+              disabled={generating || (mode === '错题回顾' && subjectWrongQuestions.length === 0)}
+              className="w-full py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-sm font-medium transition-all inline-flex items-center justify-center gap-2 shadow-xs"
             >
               {generating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  正在检索教辅、命题并验算中...
+                  {mode === '错题回顾' && reviewStrategy === 'original'
+                    ? '正在调取历史错题组卷...'
+                    : '正在按题型配比命题并验算中...'}
                 </>
               ) : (
                 <>
                   <Sparkles className="w-4 h-4" />
-                  生成阶段模拟试卷
+                  {mode === '错题回顾'
+                    ? reviewStrategy === 'original'
+                      ? '生成错题回顾重做卷'
+                      : '生成错题同源变式卷'
+                    : '生成阶段模拟试卷'}
                 </>
               )}
             </button>
@@ -559,16 +912,16 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
         </section>
       </div>
 
-      {/* Right Column: Live Exam Paper Preview & Print Export */}
-      <div className="lg:col-span-7 space-y-4">
+      {/* Right Column: Authentic Kaoyan Exam Paper Preview & Print Export */}
+      <div className="lg:col-span-7 space-y-5">
         {/* Paper Toolbar */}
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 no-print">
-          <div className="flex items-center gap-2 flex-1 min-w-[200px]">
-            <FileText className="w-4 h-4 text-slate-500 shrink-0" />
+        <div className="academic-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3 no-print">
+          <div className="flex items-center gap-2.5 flex-1 min-w-[200px]">
+            <FileText className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
             <select
               value={activeExam?.id || ''}
               onChange={(e) => e.target.value && onSelectExam(e.target.value)}
-              className="w-full px-3 py-1.5 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
+              className="w-full px-3.5 py-2 text-sm academic-input rounded-xl"
             >
               <option value="" disabled>
                 选择历史阶段试卷（共 {exams.length} 份）
@@ -582,203 +935,383 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
           </div>
 
           {activeExam && (
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setWorkbookSpacing((v) => !v)}
+                title="开启后在每题下方保留做题本式留白区，方便手写演算或打印刷题"
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                  workbookSpacing
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PenLine className="w-3.5 h-3.5" />
+                {workbookSpacing ? '做题本留白：开' : '做题本留白：关'}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShowAnswers((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                  showAnswers
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
               >
                 {showAnswers ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {showAnswers ? '隐藏答案' : '显示答案'}
+                {showAnswers ? '隐藏答案与考点' : '显示答案与考点'}
               </button>
 
               <button
                 type="button"
                 onClick={handlePrintPdf}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5" />
-                打印 / 导出 PDF
+                {showAnswers ? '打印含答案 (PDF)' : '打印纯试卷 (PDF)'}
               </button>
 
               <button
                 type="button"
-                onClick={() => onDeleteExam(activeExam.id)}
+                disabled={deletingExam}
+                onClick={() => handleDeleteCurrentExam(activeExam.id)}
                 title="删除当前试卷"
-                className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg border border-slate-200 hover:border-red-200 transition-colors"
+                className="p-2 text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors"
               >
-                <Trash2 className="w-4 h-4" />
+                {deletingExam ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Trash2 className="w-4 h-4" />
+                )}
               </button>
             </div>
           )}
         </div>
 
-        {/* Paper Canvas */}
+        {/* Paper Canvas: Real Kaoyan Exam Typesetting */}
         {activeExam ? (
-          <article className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6 print:border-none print:p-0">
-            {/* Exam Header */}
-            <header className="border-b border-slate-200 pb-5 space-y-2 text-center">
-              <div className="text-xs text-slate-500 flex items-center justify-center gap-2">
-                <span>{activeExam.subject}</span>
-                <span aria-hidden="true">·</span>
-                <span>{activeExam.mode}</span>
-                <span aria-hidden="true">·</span>
-                <span>{activeExam.difficulty}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums">{activeExam.duration_min} 分钟</span>
-              </div>
-              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-                {activeExam.title}
-              </h1>
-              <p className="text-xs text-slate-500">
-                考查范围：{activeExam.units}
-              </p>
-            </header>
-
-            {/* Knowledge Self-Assessment Checklist */}
-            {Array.isArray(activeExam.knowledge_checklist) &&
-              activeExam.knowledge_checklist.length > 0 && (
-                <section className="print-avoid-break space-y-2">
-                  <h3 className="text-xs font-semibold text-slate-700">
-                    卷首 · 单元知识点自评表
-                  </h3>
-                  <div className="overflow-x-auto border border-slate-200 rounded-lg">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                        <tr>
-                          <th className="py-2 px-3 font-medium">核心考点</th>
-                          <th className="py-2 px-3 font-medium">考纲要求</th>
-                          <th className="py-2 px-3 font-medium text-right">自评情况</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {activeExam.knowledge_checklist.map((item, idx) => (
-                          <tr key={idx}>
-                            <td className="py-2 px-3 text-slate-800 font-medium">{item.topic}</td>
-                            <td className="py-2 px-3 text-slate-600">{item.requirement}</td>
-                            <td className="py-2 px-3 text-right text-slate-400 font-mono">
-                              [ ] 熟练 [ ] 待巩固
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+          <article className="academic-card rounded-2xl p-6 sm:p-10 md:px-12 print:border-none print:p-0 print:shadow-none">
+            <div className="max-w-3xl mx-auto space-y-7">
+              {/* Formal Kaoyan Exam Masthead (Zero spoilers / zero knowledge points on front paper) */}
+              <header className="space-y-4 pb-5 border-b-2 border-[var(--text-primary)] print:border-slate-900">
+                <div className="text-center space-y-2">
+                  <div className="text-xs tracking-[0.2em] text-[var(--text-muted)] font-medium">
+                    全国硕士研究生招生考试 · 阶段模拟试题
                   </div>
+                  <h1 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)] tracking-wide leading-snug font-serif">
+                    {activeExam.title}
+                  </h1>
+                  <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-0.5">
+                    <span>科目：{activeExam.subject}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">考试时间：{activeExam.duration_min} 分钟</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">满分：{totalPaperPoints} 分</span>
+                  </div>
+                </div>
+
+                {/* Candidate Strip & Instructions */}
+                <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 font-serif">
+                    <span>考生姓名：______________</span>
+                    <span>准考证号：____________________</span>
+                  </div>
+                  <span className="text-[11px] text-[var(--text-muted)] print:text-slate-600">
+                    共 {activeQuestions.length} 题 · 请保持卷面整洁
+                  </span>
+                </div>
+              </header>
+
+              {/* Sectioned Real-Exam Questions (Grouped by Question Type, NO knowledge_point leaked) */}
+              <section className="space-y-8">
+                {examSections.map((sec) => (
+                  <div key={sec.qType} className="space-y-5">
+                    {/* Formal Section Header */}
+                    <div className="print-avoid-break pb-2 border-b border-[var(--border-subtle)] space-y-0.5">
+                      <h2 className="text-[15px] font-bold text-[var(--text-primary)] font-serif tracking-wide">
+                        {sec.headerText}
+                      </h2>
+                      {sec.subNote && (
+                        <p className="text-xs text-[var(--text-muted)]">{sec.subNote}</p>
+                      )}
+                    </div>
+
+                    <div className="space-y-6">
+                      {sec.questions.map((q) => {
+                        const selectedIdx = selectedPracticeOptions[q.id];
+                        const hasOptions =
+                          Array.isArray(q.options_json) && q.options_json.length > 0;
+                        const isFillBlank = /填空/.test(q.q_type || '');
+
+                        return (
+                          <div
+                            key={q.id}
+                            className="print-avoid-break space-y-3 pb-4 border-b border-[var(--border-subtle)]/50 last:border-b-0 print:border-b-0 print:pb-2"
+                          >
+                            {/* Question Number + Stem (Real-exam clean format) */}
+                            <div className="flex items-start gap-2.5">
+                              <div className="shrink-0 pt-[2px] flex items-baseline gap-1 font-serif">
+                                <span className="text-[15px] font-bold text-[var(--text-primary)] tabular-nums">
+                                  {q.q_num}.
+                                </span>
+                                <span className="text-[11px] text-[var(--text-muted)] font-sans tabular-nums">
+                                  ({q.score_points}分)
+                                </span>
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <MathText content={q.stem} className="text-[15px]" />
+                              </div>
+                            </div>
+
+                            {/* Options: Clickable cards on screen, clean plain choices on print */}
+                            {hasOptions && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-6 print:gap-y-1.5 print:gap-x-6 print:pt-0.5">
+                                {q.options_json!.map((opt, idx) => {
+                                  const isSelected = selectedIdx === idx;
+                                  const letter = OPTION_LETTERS[idx] || String(idx + 1);
+                                  const cleanOpt = stripOptionPrefix(opt);
+                                  return (
+                                    <button
+                                      key={idx}
+                                      type="button"
+                                      onClick={() => handleToggleOption(q.id, idx)}
+                                      aria-pressed={isSelected}
+                                      className={`group text-left px-3.5 py-2.5 rounded-xl border transition-all flex items-start gap-2.5 print:border-0 print:bg-transparent print:p-0 print:ring-0 print:shadow-none print:rounded-none print:gap-1.5 ${
+                                        isSelected
+                                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30 shadow-xs'
+                                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)]'
+                                      }`}
+                                    >
+                                      {/* Screen interactive badge */}
+                                      <span
+                                        className={`no-print w-5 h-5 rounded-md text-[11px] font-mono font-semibold flex items-center justify-center shrink-0 mt-0.5 transition-colors ${
+                                          isSelected
+                                            ? 'bg-[var(--accent)] text-white'
+                                            : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] group-hover:text-[var(--accent-text)]'
+                                        }`}
+                                      >
+                                        {isSelected ? <Check className="w-3 h-3" /> : letter}
+                                      </span>
+                                      {/* Print authentic option letter */}
+                                      <span className="hidden print:inline font-serif text-sm font-medium text-slate-900 shrink-0">
+                                        ({letter})
+                                      </span>
+                                      <div className="flex-1 min-w-0">
+                                        <MathText content={cleanOpt} className="text-sm" />
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            {/* Workbook-style Blank Answer Area (visible on screen & clean pure paper space on print) */}
+                            {workbookSpacing ? (
+                              <div
+                                className={`ml-6 mt-3 rounded-xl border border-dashed border-[var(--border-subtle)]/90 bg-[var(--bg-canvas)]/45 p-3 flex flex-col justify-between print:border-0 print:bg-transparent print:p-0 print:rounded-none ${getWorkbookSpaceClass(
+                                  q.q_type || '',
+                                  hasOptions
+                                )}`}
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="print:hidden no-print text-[11px] text-[var(--text-muted)]/60 select-none"
+                                >
+                                  {hasOptions
+                                    ? '演算 / 草稿留白区'
+                                    : isFillBlank
+                                    ? '填空作答与草稿留白区'
+                                    : '解答与演算留白区'}
+                                </span>
+                                {isFillBlank && (
+                                  <div className="hidden print:block pt-2">
+                                    <span className="text-xs text-slate-500 mr-2">答：</span>
+                                    <span className="inline-block w-60 border-b border-slate-400 h-4" />
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              !hasOptions &&
+                              (isFillBlank ? (
+                                <div className="hidden print:block pl-6 pt-1">
+                                  <span className="inline-block w-56 border-b border-slate-400 h-5" />
+                                </div>
+                              ) : (
+                                <div className="hidden print:block h-24" />
+                              ))
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </section>
+
+              {/* Formal Paper End Marker */}
+              <div className="pt-4 text-center text-xs tracking-[0.25em] text-[var(--text-muted)] font-serif">
+                — 试题部分到此结束 —
+              </div>
+
+              {/* Answer, Knowledge Focus & Rubric Section (Completely hidden & excluded from print when showAnswers is false) */}
+              {showAnswers && activeQuestions.length > 0 && (
+                <section className="print-page-break pt-7 border-t-2 border-[var(--border-subtle)] space-y-6">
+                  <div className="space-y-1.5">
+                    <h2 className="text-lg font-bold text-[var(--text-primary)] font-serif">
+                      参考答案、考查重点与采分点解析
+                    </h2>
+                    <p className="text-xs text-[var(--text-muted)]">
+                      {activeExam.title} · {activeExam.subject} · {activeExam.difficulty}难度（点击顶部「隐藏答案与考点」后打印将不包含本页）
+                    </p>
+                  </div>
+
+                  {/* Moved Here: Exam Scope & Knowledge Self-Assessment Checklist */}
+                  <div className="print-avoid-break academic-subtle rounded-xl p-4 sm:p-5 space-y-3.5">
+                    <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                      <span className="font-semibold text-[var(--text-primary)]">考查重点范围：</span>
+                      {activeExam.units}
+                    </div>
+
+                    {Array.isArray(activeExam.knowledge_checklist) &&
+                      activeExam.knowledge_checklist.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="text-xs font-semibold text-[var(--text-primary)]">
+                            单元知识点与考纲自评表
+                          </div>
+                          <div className="overflow-x-auto border border-[var(--border-subtle)] rounded-xl bg-[var(--bg-surface)]">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                                <tr>
+                                  <th className="py-2 px-3 font-medium">核心考查重点</th>
+                                  <th className="py-2 px-3 font-medium">考纲要求</th>
+                                  <th className="py-2 px-3 font-medium text-right">掌握自评</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[var(--border-subtle)]">
+                                {activeExam.knowledge_checklist.map((item, idx) => (
+                                  <tr key={idx}>
+                                    <td className="py-2 px-3 text-[var(--text-primary)] font-medium">
+                                      {item.topic}
+                                    </td>
+                                    <td className="py-2 px-3 text-[var(--text-secondary)]">
+                                      {item.requirement}
+                                    </td>
+                                    <td className="py-2 px-3 text-right text-[var(--text-muted)] font-mono">
+                                      [ ] 熟练 [ ] 待巩固
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                  </div>
+
+                  {/* Per-question Answers, Knowledge Point & Rubric */}
+                  <div className="space-y-6">
+                    {activeQuestions.map((q) => (
+                      <div
+                        key={`ans-${q.id}`}
+                        className="print-avoid-break pb-5 border-b border-[var(--border-subtle)] last:border-b-0 space-y-3"
+                      >
+                        <div className="text-xs font-semibold text-[var(--text-primary)] flex flex-wrap items-center gap-2">
+                          <span className="font-mono tabular-nums">第 {q.q_num} 题</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-[var(--text-secondary)] font-normal">{q.q_type}</span>
+                          {q.knowledge_point && (
+                            <span className="px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium">
+                              考查重点：{q.knowledge_point}
+                            </span>
+                          )}
+                        </div>
+                        <div className="academic-subtle rounded-xl p-4 space-y-1.5 text-sm">
+                          <div className="text-xs font-semibold text-[var(--accent-text)]">
+                            参考答案
+                          </div>
+                          <MathText content={q.answer} className="text-sm" />
+                        </div>
+                        <div className="text-sm text-[var(--text-secondary)] pl-1 space-y-1.5">
+                          <div className="text-xs font-semibold text-[var(--text-secondary)]">
+                            详细解析与采分点
+                          </div>
+                          <MathText content={q.analysis} className="text-sm" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {Array.isArray(activeExam.web_sources) && activeExam.web_sources.length > 0 && (
+                    <div className="no-print pt-4 border-t border-[var(--border-subtle)] space-y-1.5">
+                      <div className="text-xs font-semibold text-[var(--text-secondary)]">
+                        联网考纲校准参考来源
+                      </div>
+                      <ul className="space-y-1 text-xs text-[var(--accent-text)]">
+                        {activeExam.web_sources
+                          .filter((src) => /^https?:\/\//i.test(src.url || ''))
+                          .map((src, idx) => (
+                            <li key={idx} className="truncate">
+                              <a
+                                href={src.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="hover:underline"
+                              >
+                                {src.title || src.url}
+                              </a>
+                            </li>
+                          ))}
+                      </ul>
+                    </div>
+                  )}
                 </section>
               )}
-
-            {/* Questions Section (Front Paper) */}
-            <section className="space-y-6">
-              {activeQuestions.map((q) => (
-                <div
-                  key={q.id}
-                  className="print-avoid-break pb-5 border-b border-slate-100 last:border-b-0 space-y-3"
-                >
-                  <div className="flex items-baseline justify-between gap-3">
-                    <div className="text-xs text-slate-500 flex items-center gap-2">
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        第 {q.q_num} 题
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{q.q_type}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{q.knowledge_point}</span>
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-600 shrink-0">
-                      ({q.score_points} 分)
-                    </span>
-                  </div>
-
-                  <MathText content={q.stem} className="text-sm" />
-
-                  {Array.isArray(q.options_json) && q.options_json.length > 0 && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 pl-1">
-                      {q.options_json.map((opt, idx) => (
-                        <div key={idx} className="text-sm text-slate-800">
-                          <MathText content={opt} className="text-sm" />
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Space for written answers when printing */}
-                  {!Array.isArray(q.options_json) && (
-                    <div className="hidden print:block h-28 border border-dashed border-slate-200 rounded" />
-                  )}
-                </div>
-              ))}
-            </section>
-
-            {/* Answer & Rubric Section (Isolated on new page in print mode) */}
-            {showAnswers && activeQuestions.length > 0 && (
-              <section className="print-page-break pt-6 border-t-2 border-slate-200 space-y-5">
-                <div className="space-y-1">
-                  <h2 className="text-lg font-bold text-slate-900">
-                    参考答案与采分点解析
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    {activeExam.title} · 答案解析独立分页区
-                  </p>
-                </div>
-
-                <div className="space-y-5">
-                  {activeQuestions.map((q) => (
-                    <div
-                      key={`ans-${q.id}`}
-                      className="print-avoid-break pb-4 border-b border-slate-100 last:border-b-0 space-y-2"
-                    >
-                      <div className="text-xs font-semibold text-slate-900 flex items-center gap-2">
-                        <span className="font-mono tabular-nums">第 {q.q_num} 题</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-slate-600 font-normal">{q.knowledge_point}</span>
-                      </div>
-                      <div className="bg-slate-50 rounded-lg p-3 space-y-2 text-sm">
-                        <div className="text-xs font-semibold text-blue-800">参考答案</div>
-                        <MathText content={q.answer} className="text-sm" />
-                      </div>
-                      <div className="text-sm text-slate-700 pl-1">
-                        <div className="text-xs font-semibold text-slate-600 mb-1">
-                          详细解析与采分点
-                        </div>
-                        <MathText content={q.analysis} className="text-sm text-slate-700" />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {Array.isArray(activeExam.web_sources) && activeExam.web_sources.length > 0 && (
-                  <div className="no-print pt-4 border-t border-slate-100 space-y-1.5">
-                    <div className="text-xs font-semibold text-slate-600">
-                      联网考纲校准参考来源
-                    </div>
-                    <ul className="space-y-1 text-xs text-blue-700">
-                      {activeExam.web_sources
-                        .filter((src) => /^https?:\/\//i.test(src.url || ''))
-                        .map((src, idx) => (
-                          <li key={idx} className="truncate">
-                            <a
-                              href={src.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="hover:underline"
-                            >
-                              {src.title || src.url}
-                            </a>
-                          </li>
-                        ))}
-                    </ul>
-                  </div>
-                )}
-              </section>
-            )}
+            </div>
           </article>
         ) : (
-          <div className="bg-white border border-slate-200 rounded-xl p-12 text-center space-y-3">
-            <BookOpen className="w-8 h-8 text-slate-300 mx-auto" />
-            <h3 className="text-base font-semibold text-slate-900">尚未生成或选择试卷</h3>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
-              在左侧上传你的电子教辅（可选），设定科目、单元范围与难度后点击「生成阶段模拟试卷」，即可在此处实时预览并导出打印版 PDF。
-            </p>
+          <div className="academic-card rounded-2xl p-10 sm:p-14 text-center space-y-5">
+            <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
+              <BookOpen className="w-6 h-6" />
+            </div>
+            <div className="space-y-2 max-w-md mx-auto">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                尚未生成或选择模拟试卷
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)] leading-[1.75]">
+                在左侧选择目标科目、测验模式与真题对标题量配比，即可生成真实考卷排版的模拟试题，并支持隐藏答案与考查重点后直接打印纯试卷 PDF。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+              <button
+                type="button"
+                disabled={generating || (mode === '错题回顾' && subjectWrongQuestions.length === 0)}
+                onClick={runGenerateExam}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors"
+              >
+                {generating ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    正在智能出卷...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    按当前配置立即生成试卷
+                  </>
+                )}
+              </button>
+              {onOpenMaterialsTab && (
+                <button
+                  type="button"
+                  onClick={onOpenMaterialsTab}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  <Library className="w-3.5 h-3.5" />
+                  管理本地教辅资料库
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

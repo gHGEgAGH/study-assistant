@@ -11,10 +11,12 @@ CREATE TABLE IF NOT EXISTS public.materials (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   filename TEXT NOT NULL,
+  book_name TEXT NOT NULL DEFAULT '',
   subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
   unit_tag TEXT NOT NULL DEFAULT '通用章节',
   file_type TEXT NOT NULL,
   chunk_count INTEGER NOT NULL DEFAULT 0,
+  char_count INTEGER NOT NULL DEFAULT 0,
   summary TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -26,12 +28,20 @@ CREATE TABLE IF NOT EXISTS public.material_chunks (
   material_id UUID NOT NULL REFERENCES public.materials(id) ON DELETE CASCADE,
   subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
   unit_tag TEXT NOT NULL DEFAULT '通用章节',
+  chapter TEXT NOT NULL DEFAULT '未分章节',
   filename TEXT NOT NULL,
   chunk_index INTEGER NOT NULL,
   content TEXT NOT NULL,
   keywords TEXT[] DEFAULT '{}',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 兼容旧版表结构增量迁移（已建表用户重复运行安全无副作用）
+ALTER TABLE public.materials ADD COLUMN IF NOT EXISTS book_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.materials ADD COLUMN IF NOT EXISTS char_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.material_chunks ADD COLUMN IF NOT EXISTS chapter TEXT NOT NULL DEFAULT '未分章节';
+UPDATE public.materials SET book_name = filename WHERE book_name = '';
+UPDATE public.material_chunks SET chapter = unit_tag WHERE chapter = '未分章节' AND unit_tag <> '';
 
 -- 3. 阶段试卷表 (exams)
 CREATE TABLE IF NOT EXISTS public.exams (
@@ -40,7 +50,7 @@ CREATE TABLE IF NOT EXISTS public.exams (
   title TEXT NOT NULL,
   subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
   units TEXT NOT NULL,
-  mode TEXT NOT NULL CHECK (mode IN ('单元测验', '错题重练', '查漏验收')),
+  mode TEXT NOT NULL CHECK (mode IN ('单元测验', '错题回顾', '错题重练', '全书考核', '查漏验收')),
   difficulty TEXT NOT NULL DEFAULT '强化',
   duration_min INTEGER NOT NULL DEFAULT 90,
   knowledge_checklist JSONB NOT NULL DEFAULT '[]'::jsonb,

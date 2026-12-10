@@ -42,5 +42,9 @@ export async function apiFetch<T>(
     throw new Error(`请求失败 (${res.status})`);
   }
 
+  if (payload === null && rawText.trim().length > 0) {
+    throw new Error('服务器返回了非 JSON 响应（可能正在重启或登录态已过期），请刷新页面后重试。');
+  }
+
   return (payload || {}) as T;
 }

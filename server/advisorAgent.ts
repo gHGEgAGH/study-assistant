@@ -33,6 +33,7 @@ export async function analyzeExternalProblemWorkflow(params: {
       prompt: `请完整转录这张考研【${params.subject}】习题截图内容：${combinedProblemText ? `\n用户附注：${combinedProblemText}` : ''}`,
       base64Data: params.imageBase64,
       mimeType: params.mimeType,
+      provider: params.providerChoice,
     });
     combinedProblemText = combinedProblemText
       ? `${combinedProblemText}\n\n[题目截图识别内容]\n${ocr.text}`
@@ -47,7 +48,7 @@ export async function analyzeExternalProblemWorkflow(params: {
   const [{ data: chunkRows }, webRes] = await Promise.all([
     admin
       .from('material_chunks')
-      .select('id, filename, unit_tag, content, keywords')
+      .select('id, filename, unit_tag, chapter, content, keywords')
       .eq('user_id', params.userId)
       .eq('subject', params.subject)
       .limit(300),
@@ -64,7 +65,7 @@ export async function analyzeExternalProblemWorkflow(params: {
   const ragContext =
     relevantChunks.length > 0
       ? relevantChunks
-          .map((c, i) => `[本地教辅 ${i + 1} · ${c.filename} (${c.unit_tag})]\n${c.content}`)
+          .map((c, i) => `[本地教辅 ${i + 1} · ${c.filename} (${c.chapter || c.unit_tag})]\n${c.content}`)
           .join('\n\n')
       : '（暂无匹配的本地教辅片段）';
 

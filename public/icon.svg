@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#4F46E5" />
+  <rect x="24" y="24" width="464" height="464" rx="96" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="6" />
+  <!-- Open Academic Book + Checkmark Nib -->
+  <path d="M132 164C132 146.327 146.327 132 164 132H238C247.941 132 256 140.059 256 150V364C256 355.163 248.837 348 240 348H156C142.745 348 132 337.255 132 324V164Z" fill="#FFFFFF" fill-opacity="0.96" />
+  <path d="M380 164C380 146.327 365.673 132 348 132H274C264.059 132 256 140.059 256 150V364C256 355.163 263.163 348 272 348H356C369.255 348 380 337.255 380 324V164Z" fill="#E0E7FF" />
+  <!-- Subtle lines on book pages -->
+  <rect x="160" y="182" width="66" height="14" rx="7" fill="#4F46E5" fill-opacity="0.75" />
+  <rect x="160" y="216" width="54" height="12" rx="6" fill="#4F46E5" fill-opacity="0.45" />
+  <rect x="160" y="248" width="62" height="12" rx="6" fill="#4F46E5" fill-opacity="0.45" />
+  <rect x="286" y="182" width="66" height="14" rx="7" fill="#4F46E5" fill-opacity="0.75" />
+  <rect x="286" y="216" width="56" height="12" rx="6" fill="#4F46E5" fill-opacity="0.45" />
+  <!-- Bottom Ribbon Check -->
+  <circle cx="348" cy="340" r="54" fill="#10B981" stroke="#4F46E5" stroke-width="10" />
+  <path d="M326 340L341 355L372 324" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

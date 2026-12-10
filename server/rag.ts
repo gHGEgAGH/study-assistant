@@ -1,126 +1,96 @@
-import { PDFParse } from 'pdf-parse';
-import mammoth from 'mammoth';
-import { generateWithVision } from './llm.ts';
+import { generateWithVision, parseJsonSafely, ProviderChoice } from './llm.ts';
 
-export interface ParsedDocument {
-  text: string;
-  fileType: string;
-  usedVisionOcr: boolean;
+export async function ocrPdfPageImage(params: {
+  base64Image: string;
+  mimeType: string;
+  bookName: string;
+  pageNum: number;
+  provider?: ProviderChoice;
+}): Promise<string> {
+  const res = await generateWithVision({
+    systemInstruction:
+      '你是专业的考研教辅公式与正文转录助手。请将图片中的考研教材/讲义页面精准提取为精简、干净的 Markdown 文本。所有数学公式、上下标、极限、积分、矩阵必须使用标准 LaTeX（行内 $...$，独立公式 $$...$$）；代码题使用 ```cpp 代码块；忽略页眉页脚和水印，只输出提取后的 Markdown 正文。',
+    prompt: `请提取《${params.bookName}》第 ${params.pageNum} 页的完整文字、公式与例题内容：`,
+    base64Data: params.base64Image,
+    mimeType: params.mimeType,
+    provider: params.provider,
+    fastMode: true,
+  });
+  return res.text.replace(/\u0000/g, '').trim();
 }
 
-export async function parseUploadedDocument(
-  buffer: Buffer,
-  filename: string,
-  mimetype: string
-): Promise<ParsedDocument> {
-  const lower = filename.toLowerCase();
-
-  if (lower.endsWith('.txt') || lower.endsWith('.md') || mimetype.startsWith('text/')) {
-    return {
-      text: buffer.toString('utf-8').trim(),
-      fileType: lower.endsWith('.md') ? 'markdown' : 'text',
-      usedVisionOcr: false,
-    };
-  }
-
-  if (
-    lower.endsWith('.docx') ||
-    mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-  ) {
-    const result = await mammoth.extractRawText({ buffer });
-    return {
-      text: (result.value || '').trim(),
-      fileType: 'docx',
-      usedVisionOcr: false,
-    };
-  }
-
-  if (lower.endsWith('.pdf') || mimetype === 'application/pdf') {
-    let extractedText = '';
-    let numPages = 1;
-    const parser = new PDFParse({ data: buffer });
-    try {
-      const parsed = await parser.getText();
-      extractedText = (parsed.text || '').trim();
-      numPages = parsed.total || 1;
-    } catch {
-      extractedText = '';
-    } finally {
-      await parser.destroy().catch(() => {});
-    }
-
-    // Strip null bytes which PostgreSQL text columns reject
-    extractedText = extractedText.replace(/\u0000/g, '');
-
-    // If text layer is sparse (likely scanned PDF), allow vision OCR only for <= 3MB files
-    const charsPerPage = extractedText.length / Math.max(1, numPages);
-    if (extractedText.length < 100 || charsPerPage < 40) {
-      if (buffer.length <= 3 * 1024 * 1024) {
-        try {
-          const ocr = await generateWithVision({
-            systemInstruction:
-              '你是专业的考研教辅扫描件文字与公式提取助手。请准确转录文档中的文字、数学公式（使用标准 LaTeX $...$ 和 $$...$$ 表示）以及代码/算法步骤，保持原有章节逻辑，不要凭空编造。',
-            prompt: `请完整提取这份考研教辅 PDF（${filename}）中的知识点、定义、例题与公式内容：`,
-            base64Data: buffer.toString('base64'),
-            mimeType: 'application/pdf',
-          });
-          return {
-            text: ocr.text.replace(/\u0000/g, ''),
-            fileType: 'pdf_scanned',
-            usedVisionOcr: true,
-          };
-        } catch {
-          if (extractedText.length >= 40) {
-            return {
-              text: extractedText,
-              fileType: 'pdf',
-              usedVisionOcr: false,
-            };
-          }
-          throw new Error(
-            '该 PDF 为纯扫描图片版且当前识图失败，请改用带可复制文字层的 PDF、Word(.docx) 或 TXT/MD 文件。'
-          );
-        }
-      }
-      if (extractedText.length < 40) {
-        throw new Error(
-          '检测到该 PDF 为纯扫描图片版（无文字层），请按单章拆分至 3MB 以内，或使用带文字层的 PDF / Word(.docx) / TXT 文件上传。'
-        );
-      }
-    }
-
-    return {
-      text: extractedText,
-      fileType: 'pdf',
-      usedVisionOcr: false,
-    };
-  }
-
-  if (
-    mimetype.startsWith('image/') ||
-    /\.(png|jpe?g|webp)$/i.test(lower)
-  ) {
-    const safeMime = mimetype.startsWith('image/') ? mimetype : 'image/jpeg';
-    const ocr = await generateWithVision({
-      systemInstruction:
-        '你是专业的考研笔记与讲义识图助手。请提取图片中的所有文字、数学公式（用 LaTeX $...$ 表示）以及数据结构/计算机组成原理图表说明。',
-      prompt: `请完整识别并整理这张考研笔记/讲义图片（${filename}）中的核心内容：`,
-      base64Data: buffer.toString('base64'),
-      mimeType: safeMime,
+export async function ocrPdfPageBatch(params: {
+  pages: Array<{ pageNum: number; base64Image: string; mimeType: string }>;
+  bookName: string;
+  provider?: ProviderChoice;
+}): Promise<Record<number, string>> {
+  if (params.pages.length === 0) return {};
+  if (params.pages.length === 1) {
+    const single = params.pages[0];
+    const md = await ocrPdfPageImage({
+      base64Image: single.base64Image,
+      mimeType: single.mimeType,
+      bookName: params.bookName,
+      pageNum: single.pageNum,
+      provider: params.provider,
     });
-    return {
-      text: ocr.text.replace(/\u0000/g, ''),
-      fileType: 'image',
-      usedVisionOcr: true,
-    };
+    return { [single.pageNum]: md };
   }
 
-  throw new Error(`暂不支持的文件格式：${filename}（支持 PDF、Word .docx、TXT/MD 及 PNG/JPG 图片）`);
+  const pageNumsList = params.pages.map((p) => p.pageNum).join('、');
+  const results: Record<number, string> = {};
+
+  try {
+    const res = await generateWithVision({
+      systemInstruction:
+        '你是专业的考研教辅公式与正文转录助手。你将一次收到多张教材/讲义页面图片（按顺序对应指定页码）。请精准提取每一页的文字、例题与公式为精简 Markdown，数学公式使用 LaTeX（$...$ / $$...$$），代码用 ```cpp。必须严格输出 JSON 对象：{"pages":[{"pageNum":页码整数,"markdown":"该页提取的Markdown文本"}]}',
+      prompt: `请按图片顺序依次提取《${params.bookName}》第 ${pageNumsList} 页的内容，返回严格 JSON（pages 数组长度必须与输入页数一致，pageNum 分别为 ${pageNumsList}）：`,
+      images: params.pages.map((p) => ({
+        base64Data: p.base64Image,
+        mimeType: p.mimeType,
+      })),
+      provider: params.provider,
+      jsonMode: true,
+      fastMode: true,
+    });
+
+    const parsed = parseJsonSafely<{
+      pages?: Array<{ pageNum?: number; markdown?: string }>;
+    }>(res.text);
+
+    if (Array.isArray(parsed?.pages)) {
+      parsed.pages.forEach((item, idx) => {
+        const num = Number(item?.pageNum) || params.pages[idx]?.pageNum;
+        if (num && typeof item?.markdown === 'string') {
+          results[num] = item.markdown.replace(/\u0000/g, '').trim();
+        }
+      });
+    }
+  } catch {
+    // Fall back gracefully to individual pages below
+  }
+
+  // Fallback for any missing page in the batch
+  const missing = params.pages.filter((p) => !(p.pageNum in results));
+  if (missing.length > 0) {
+    await Promise.all(
+      missing.map(async (p) => {
+        results[p.pageNum] = await ocrPdfPageImage({
+          base64Image: p.base64Image,
+          mimeType: p.mimeType,
+          bookName: params.bookName,
+          pageNum: p.pageNum,
+          provider: params.provider,
+        });
+      })
+    );
+  }
+
+  return results;
 }
 
 function extractKeywords(text: string): string[] {
   const tokens = new Set<string>();
-  // Extract English/code words & Chinese 2-4 char chunks
   const englishMatches = text.match(/[A-Za-z][A-Za-z0-9_+-]{1,24}/g) || [];
   for (const w of englishMatches) {
     tokens.add(w.toLowerCase());
@@ -137,9 +107,13 @@ function extractKeywords(text: string): string[] {
   return Array.from(tokens).slice(0, 80);
 }
 
+/**
+ * Large-block chunking (1200-1500 chars per chunk) to preserve Supabase 500MB quota
+ * and avoid excessive index fragmentation.
+ */
 export function chunkDocument(
   rawText: string,
-  maxChars = 750,
+  maxChars = 1400,
   overlap = 120
 ): Array<{ index: number; content: string; keywords: string[] }> {
   const normalized = rawText
@@ -190,6 +164,7 @@ export interface ChunkRow {
   id: string;
   filename: string;
   unit_tag: string;
+  chapter?: string;
   content: string;
   keywords: string[] | null;
 }
@@ -207,11 +182,11 @@ export function rankRelevantChunks(
   const scored = chunks.map((chunk) => {
     let score = 0;
     const lowerContent = chunk.content.toLowerCase();
-    const lowerUnit = (chunk.unit_tag || '').toLowerCase();
+    const lowerChapter = (chunk.chapter || chunk.unit_tag || '').toLowerCase();
 
     if (unitSet.size > 0) {
       for (const u of unitSet) {
-        if (lowerUnit.includes(u) || lowerContent.includes(u)) {
+        if (lowerChapter.includes(u) || lowerContent.includes(u)) {
           score += 6;
         }
       }

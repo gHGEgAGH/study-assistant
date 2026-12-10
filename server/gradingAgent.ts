@@ -146,6 +146,7 @@ ${params.answerText ? params.answerText : '（详见上传的手写答题照片�
       prompt,
       base64Data: params.imageBase64,
       mimeType: params.mimeType,
+      provider: params.providerChoice,
       jsonMode: true,
     });
     graded = parseJsonSafely<GradingPayload>(visionRes.text);
