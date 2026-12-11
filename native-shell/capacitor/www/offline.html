@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>day in and day out · 网络连接中断</title>
+    <style>
+      :root {
+        --bg: #faf9f6;
+        --card: #ffffff;
+        --text: #111827;
+        --muted: #6b7280;
+        --accent: #4f46e5;
+        --border: #e5e7eb;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f141e;
+          --card: #171f2e;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --accent: #6366f1;
+          --border: #273449;
+        }
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      .card {
+        width: 100%;
+        max-width: 380px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 28px 24px;
+        text-align: center;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 18px;
+      }
+      p {
+        margin: 0 0 18px;
+        font-size: 13px;
+        line-height: 1.65;
+        color: var(--muted);
+      }
+      button {
+        width: 100%;
+        min-height: 44px;
+        border: none;
+        border-radius: 12px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <h1>暂时无法连接云端工作台</h1>
+      <p id="msg">
+        可能是当前设备未联网，或 Render 免费实例正在冷启动唤醒中（通常 30–50 秒）。请确认网络正常后点击下方按钮重新唤醒并进入。
+      </p>
+      <button id="reloadBtn" type="button">重新唤醒并进入 App</button>
+    </main>
+
+    <script>
+      const REMOTE_URL = 'https://REPLACE_WITH_YOUR_RENDER_APP.onrender.com';
+      const btn = document.getElementById('reloadBtn');
+      const msg = document.getElementById('msg');
+
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '正在尝试唤醒服务...';
+        try {
+          const res = await fetch(REMOTE_URL + '/api/public-config', { cache: 'no-store' });
+          if (res.ok) {
+            window.location.replace(REMOTE_URL);
+            return;
+          }
+        } catch (err) {
+          // Keep user on offline page if unreachable
+        }
+        btn.disabled = false;
+        btn.textContent = '重新唤醒并进入 App';
+        msg.textContent = '云端服务仍在唤醒或网络未恢复，请稍候 10 秒再点一次重试。';
+      });
+    </script>
+  </body>
+</html>

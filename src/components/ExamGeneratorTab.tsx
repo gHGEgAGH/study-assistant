@@ -3,6 +3,7 @@ import {
   BookmarkPlus,
   BookOpen,
   Check,
+  CheckCircle2,
   Download,
   Eye,
   EyeOff,
@@ -14,14 +15,18 @@ import {
   PenLine,
   Plus,
   Printer,
+  RotateCcw,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   ExamDifficulty,
+  ExamGenPayload,
   ExamMode,
   ExamRecord,
+  GlobalExamGenTask,
+  GlobalPdfExportTask,
   ProviderChoice,
   PublicConfig,
   QuestionRecord,
@@ -39,7 +44,6 @@ import {
   getRealExamFullCounts,
   sumQuestionCounts,
 } from '../lib/examBlueprint';
-import { exportExamElementToPdf } from '../lib/pdfExport';
 import { MathText } from './MathText';
 
 interface ExamGeneratorTabProps {
@@ -50,9 +54,18 @@ interface ExamGeneratorTabProps {
   exams: ExamRecord[];
   activeExam: ExamRecord | null;
   activeQuestions: QuestionRecord[];
+  examGenTask: GlobalExamGenTask | null;
+  pdfExportTask: GlobalPdfExportTask | null;
   onOpenMaterialsTab?: () => void;
   onSelectExam: (examId: string) => Promise<void>;
-  onExamCreated: (exam: ExamRecord, questions: QuestionRecord[]) => void;
+  onStartGenerateExam: (payload: ExamGenPayload) => Promise<void>;
+  onCancelGenerateExam: () => void;
+  onRetryGenerateExam: () => void;
+  onStartPdfExport: (
+    element: HTMLElement,
+    options: { examId: string; filename: string }
+  ) => Promise<void>;
+  onDismissPdfExport?: () => void;
   onDeleteExam: (examId: string) => Promise<void>;
   onMarkedWrongQuestions?: () => Promise<void>;
   onGoToGrader?: () => void;
@@ -163,9 +176,15 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   exams,
   activeExam,
   activeQuestions,
+  examGenTask,
+  pdfExportTask,
   onOpenMaterialsTab,
   onSelectExam,
-  onExamCreated,
+  onStartGenerateExam,
+  onCancelGenerateExam,
+  onRetryGenerateExam,
+  onStartPdfExport,
+  onDismissPdfExport,
   onDeleteExam,
   onMarkedWrongQuestions,
   onGoToGrader,
@@ -187,10 +206,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [selectedWrongIds, setSelectedWrongIds] = useState<string[]>([]);
   const [useWeb, setUseWeb] = useState(true);
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
-  const [generating, setGenerating] = useState(false);
   const [deletingExam, setDeletingExam] = useState(false);
   const [genError, setGenError] = useState('');
-  const [genMeta, setGenMeta] = useState('');
 
   // Paper View, PDF Export & Bulk Wrong-Book Marking States
   const [showAnswers, setShowAnswers] = useState(false);
@@ -203,9 +220,9 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [quickMarkingId, setQuickMarkingId] = useState<string | null>(null);
   const [markNotice, setMarkNotice] = useState('');
   const [markError, setMarkError] = useState('');
-  const [exportingPdf, setExportingPdf] = useState(false);
-  const [pdfProgress, setPdfProgress] = useState('');
-  const [pdfError, setPdfError] = useState('');
+
+  const generating = examGenTask?.status === 'running';
+  const exportingPdf = pdfExportTask?.status === 'running';
 
   const subjectMaterials = materials.filter((m) => m.subject === subject);
   const subjectWrongQuestions = wrongQuestions.filter((w) => w.subject === subject);
@@ -316,7 +333,6 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
   const runGenerateExam = async () => {
     setGenError('');
-    setGenMeta('');
 
     if (mode === '错题回顾' && subjectWrongQuestions.length === 0) {
       setGenError(`当前科目「${subject}」暂无历史错题记录，请先在「作答批改」归档错题后再回顾。`);
@@ -332,55 +348,29 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       return;
     }
 
-    setGenerating(true);
-
     const payloadUnits =
       mode === '全书考核'
         ? FULL_BOOK_SCOPE_DESC[subject]
         : units.trim() || (mode === '错题回顾' ? '历史错题回顾' : '');
 
-    try {
-      const res = await apiFetch<{
-        exam: ExamRecord;
-        questions: QuestionRecord[];
-        usedProvider: string;
-        ragChunkCount: number;
-      }>('/api/exams/generate', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          subject,
-          units: payloadUnits,
-          materialIds: selectedMaterialIds.length > 0 ? selectedMaterialIds : undefined,
-          durationMin,
-          difficulty: effectiveDifficulty,
-          allocationMode,
-          questionCounts: activeCounts,
-          useWeb: mode === '错题回顾' && reviewStrategy === 'original' ? false : useWeb,
-          mode,
-          reviewStrategy: mode === '错题回顾' ? reviewStrategy : undefined,
-          wrongQuestionIds:
-            mode === '错题回顾' && selectedWrongIds.length > 0 ? selectedWrongIds : undefined,
-          providerChoice,
-        }),
-      });
+    setSelectedPracticeOptions({});
+    setShowAnswers(false);
 
-      setSelectedPracticeOptions({});
-      setShowAnswers(false);
-      if (mode === '错题回顾') {
-        setGenMeta(
-          `错题回顾卷已生成（${res.usedProvider} · 共 ${res.questions.length} 题，答案与考点已隐藏方便重做与打印）`
-        );
-      } else {
-        setGenMeta(
-          `命题完成（引擎：${res.usedProvider} · 检索本地讲义 ${res.ragChunkCount} 段 · 共 ${res.questions.length} 题，答案与考查重点可在右侧一键展开）`
-        );
-      }
-      onExamCreated(res.exam, res.questions);
-    } catch (err) {
-      setGenError(err instanceof Error ? err.message : '智能出卷失败');
-    } finally {
-      setGenerating(false);
-    }
+    await onStartGenerateExam({
+      subject,
+      units: payloadUnits,
+      materialIds: selectedMaterialIds.length > 0 ? selectedMaterialIds : undefined,
+      durationMin,
+      difficulty: effectiveDifficulty,
+      allocationMode,
+      questionCounts: activeCounts,
+      useWeb: mode === '错题回顾' && reviewStrategy === 'original' ? false : useWeb,
+      mode,
+      reviewStrategy: mode === '错题回顾' ? reviewStrategy : undefined,
+      wrongQuestionIds:
+        mode === '错题回顾' && selectedWrongIds.length > 0 ? selectedWrongIds : undefined,
+      providerChoice,
+    });
   };
 
   const handleGenerateExam = async (e: React.FormEvent) => {
@@ -405,21 +395,11 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
   const handleClientPdfDownload = async () => {
     if (!paperRef.current || !activeExam) return;
-    setExportingPdf(true);
-    setPdfError('');
-    setPdfProgress('正在初始化 PDF 生成...');
-    try {
-      const suffix = showAnswers ? '_含答案解析' : '_纯试卷';
-      await exportExamElementToPdf(paperRef.current, {
-        filename: `${activeExam.subject}_${activeExam.title}${suffix}`,
-        onProgress: setPdfProgress,
-      });
-    } catch (err) {
-      setPdfError(err instanceof Error ? err.message : 'PDF 生成失败，请重试。');
-    } finally {
-      setExportingPdf(false);
-      setPdfProgress('');
-    }
+    const suffix = showAnswers ? '_含答案解析' : '_纯试卷';
+    await onStartPdfExport(paperRef.current, {
+      examId: activeExam.id,
+      filename: `${activeExam.subject}_${activeExam.title}${suffix}`,
+    });
   };
 
   const toggleMarkQuestion = (qId: string) => {
@@ -990,9 +970,75 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               </div>
             )}
 
-            {genMeta && (
-              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300">
-                {genMeta}
+            {examGenTask && examGenTask.status === 'running' && (
+              <div className="p-3.5 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--accent-text)] flex items-center gap-1.5">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    {examGenTask.stageLabel}
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono tabular-nums font-semibold text-[var(--accent-text)]">
+                      {examGenTask.pct}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onCancelGenerateExam}
+                      className="text-red-600 dark:text-red-400 hover:underline font-medium"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
+                    style={{ width: `${Math.max(8, examGenTask.pct)}%` }}
+                  />
+                </div>
+                <div className="grid grid-cols-4 gap-1 text-[10px] text-center">
+                  {['检索资料', '生成题目', '审题验算', '写入试卷'].map((label, idx) => (
+                    <span
+                      key={label}
+                      className={
+                        examGenTask.stageIndex >= idx
+                          ? 'text-[var(--accent-text)] font-semibold'
+                          : 'text-[var(--text-muted)]'
+                      }
+                    >
+                      {label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {examGenTask && (examGenTask.status === 'error' || examGenTask.status === 'cancelled') && (
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex items-center justify-between gap-2">
+                <span>
+                  {examGenTask.status === 'cancelled'
+                    ? '已取消试卷生成。'
+                    : examGenTask.error || '智能出卷失败'}
+                </span>
+                {examGenTask.lastPayload && (
+                  <button
+                    type="button"
+                    onClick={onRetryGenerateExam}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-red-500/30 font-medium shrink-0 hover:bg-[var(--bg-hover)]"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    一键重试
+                  </button>
+                )}
+              </div>
+            )}
+
+            {examGenTask && examGenTask.status === 'done' && (
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  命题完成（引擎：{examGenTask.usedProvider} · 检索讲义 {examGenTask.ragChunkCount ?? 0} 段 · 共 {examGenTask.questionCount ?? 0} 题，切换标签页后仍可通过右下角通知一键回到本卷）
+                </span>
               </div>
             )}
 
@@ -1004,9 +1050,9 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               {generating ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  {mode === '错题回顾' && reviewStrategy === 'original'
-                    ? '正在调取历史错题组卷...'
-                    : '正在按题型配比命题并验算中...'}
+                  <span>
+                    正在{examGenTask?.stageLabel || '生成试卷'}（{examGenTask?.pct ?? 15}%）
+                  </span>
                 </>
               ) : (
                 <>
@@ -1159,19 +1205,68 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
             </div>
           )}
 
-          {pdfProgress && (
-            <div className="text-xs text-[var(--accent-text)] bg-[var(--accent-soft)] border border-[var(--accent)]/25 rounded-xl px-3.5 py-2.5 flex items-center gap-2">
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              <span>{pdfProgress}</span>
+          {pdfExportTask && pdfExportTask.status === 'running' && (
+            <div className="text-xs text-[var(--accent-text)] bg-[var(--accent-soft)] border border-[var(--accent)]/25 rounded-xl px-3.5 py-2.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{pdfExportTask.stageLabel}</span>
+                </span>
+                <span className="font-mono tabular-nums font-semibold shrink-0">
+                  {pdfExportTask.pct}%
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                  style={{ width: `${Math.max(8, pdfExportTask.pct)}%` }}
+                />
+              </div>
             </div>
           )}
 
-          {pdfError && (
+          {pdfExportTask &&
+            pdfExportTask.status === 'done' &&
+            pdfExportTask.examId === activeExam?.id && (
+              <div className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span className="truncate">
+                    PDF 已完成导出并触发下载：{pdfExportTask.filename}
+                  </span>
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {pdfExportTask.blobUrl && (
+                    <a
+                      href={pdfExportTask.blobUrl}
+                      download={pdfExportTask.filename}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium"
+                    >
+                      <Download className="w-3 h-3" />
+                      重新下载
+                    </a>
+                  )}
+                  {onDismissPdfExport && (
+                    <button
+                      type="button"
+                      onClick={onDismissPdfExport}
+                      aria-label="关闭 PDF 提示"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+          {pdfExportTask && pdfExportTask.status === 'error' && (
             <div className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-              <span>{pdfError}</span>
-              <button type="button" onClick={() => setPdfError('')} aria-label="关闭错误">
-                <X className="w-3.5 h-3.5" />
-              </button>
+              <span>{pdfExportTask.error || 'PDF 生成失败，请重试。'}</span>
+              {onDismissPdfExport && (
+                <button type="button" onClick={onDismissPdfExport} aria-label="关闭错误">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
 

@@ -56,7 +56,15 @@ export async function apiFetch<T>(
       body: preparedBody,
       headers,
     });
-  } catch {
+  } catch (err) {
+    if (
+      fetchOptions.signal?.aborted ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      const abortErr = new Error('已取消当前请求。');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     throw new Error('网络连接中断或服务器正在重启，请稍后重试。');
   }
 

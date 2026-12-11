@@ -1,0 +1,45 @@
+{
+  "appId": "com.dayinanddayout.study",
+  "appName": "day in and day out",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "server": {
+    "url": "https://REPLACE_WITH_YOUR_RENDER_APP.onrender.com",
+    "cleartext": false,
+    "allowNavigation": [
+      "*.onrender.com",
+      "*.supabase.co"
+    ],
+    "errorPath": "offline.html"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 1800,
+      "launchAutoHide": true,
+      "backgroundColor": "#FAF9F6",
+      "androidSplashResourceName": "splash",
+      "androidScaleType": "CENTER_CROP",
+      "showSpinner": true,
+      "androidSpinnerStyle": "small",
+      "iosSpinnerStyle": "small",
+      "spinnerColor": "#4F46E5",
+      "splashFullScreen": true,
+      "splashImmersive": false
+    },
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "DEFAULT",
+      "backgroundColor": "#4F46E5"
+    }
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "ios": {
+    "contentInset": "automatic",
+    "allowsLinkPreview": false,
+    "scrollEnabled": true
+  }
+}

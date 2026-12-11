@@ -1,0 +1,31 @@
+name: day_in_and_day_out_shell
+description: Flutter WebView native shell wrapper for day in and day out (HTTPS remote loader, cold-start wake screen, 500MB file picker, rear camera, PDF export bridge, mic fallback).
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  webview_flutter: ^4.9.0
+  webview_flutter_android: ^3.16.7
+  webview_flutter_wkwebview: ^3.15.0
+  permission_handler: ^11.3.1
+  file_picker: ^8.1.2
+  image_picker: ^1.1.2
+  path_provider: ^2.1.4
+  share_plus: ^10.0.2
+  connectivity_plus: ^6.0.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+  # 如需使用全屏启动图标，可将 /public/pwa-512x512.png 复制为 assets/icon.png 后取消注释
+  # assets:
+  #   - assets/icon.png

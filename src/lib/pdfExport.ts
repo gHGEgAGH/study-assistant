@@ -6,16 +6,39 @@ const A4_HEIGHT_PX = Math.floor((A4_WIDTH_PX * 297) / 210); // 1123px at 96dpi
 const PAGE_TOP_SAFE = 34;
 const PAGE_BOTTOM_SAFE = 36;
 
+export interface PdfExportProgress {
+  stage: 'preparing' | 'layout' | 'rendering' | 'saving';
+  message: string;
+  pct: number;
+}
+
+export interface PdfExportResult {
+  filename: string;
+  blob: Blob;
+  blobUrl: string;
+  pageCount: number;
+}
+
 export interface PdfExportOptions {
   filename: string;
   onProgress?: (message: string) => void;
+  onProgressDetail?: (detail: PdfExportProgress) => void;
 }
 
 export async function exportExamElementToPdf(
   sourceElement: HTMLElement,
   options: PdfExportOptions
-): Promise<void> {
-  options.onProgress?.('正在准备排版并渲染公式字体...');
+): Promise<PdfExportResult> {
+  const report = (
+    stage: PdfExportProgress['stage'],
+    pct: number,
+    message: string
+  ) => {
+    options.onProgress?.(message);
+    options.onProgressDetail?.({ stage, pct, message });
+  };
+
+  report('preparing', 8, '正在准备排版与公式字体...');
 
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     await document.fonts.ready.catch(() => {});
@@ -85,6 +108,7 @@ export async function exportExamElementToPdf(
   document.body.appendChild(host);
 
   try {
+    report('layout', 18, '正在计算 A4 分页与手写留白区...');
     // Allow layout & KaTeX DOM measurements to settle
     await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
 
@@ -139,7 +163,12 @@ export async function exportExamElementToPdf(
     const scale = 2;
 
     for (let pageIdx = 0; pageIdx < pageCount; pageIdx++) {
-      options.onProgress?.(`正在生成 A4 分页 PDF（第 ${pageIdx + 1} / ${pageCount} 页）...`);
+      const renderPct = Math.min(92, Math.round(22 + ((pageIdx + 1) / pageCount) * 70));
+      report(
+        'rendering',
+        renderPct,
+        `正在排版导出 A4 分页（第 ${pageIdx + 1} / ${pageCount} 页）...`
+      );
       const sliceY = pageIdx * A4_HEIGHT_PX;
       const sliceH = Math.min(A4_HEIGHT_PX, totalHeight - sliceY);
 
@@ -173,9 +202,25 @@ export async function exportExamElementToPdf(
       .replace(/[\\/:*?"<>|]/g, '_')
       .trim()
       .slice(0, 80);
+    const finalFilename = `${safeName || 'exam'}.pdf`;
 
-    options.onProgress?.('正在保存 PDF 文件...');
-    pdf.save(`${safeName || 'exam'}.pdf`);
+    report('saving', 96, '正在生成文件并触发下载...');
+    const blob = pdf.output('blob');
+    const blobUrl = URL.createObjectURL(blob);
+
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = finalFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+
+    return {
+      filename: finalFilename,
+      blob,
+      blobUrl,
+      pageCount,
+    };
   } finally {
     host.remove();
   }

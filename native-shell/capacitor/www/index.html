@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>day in and day out · 正在唤醒云端工作台</title>
+    <style>
+      :root {
+        --bg: #faf9f6;
+        --card: #ffffff;
+        --text: #111827;
+        --muted: #6b7280;
+        --accent: #4f46e5;
+        --border: #e5e7eb;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f141e;
+          --card: #171f2e;
+          --text: #f1f5f9;
+          --muted: #94a3b8;
+          --accent: #6366f1;
+          --border: #273449;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+        background: var(--bg);
+        color: var(--text);
+      }
+      .shell-card {
+        width: 100%;
+        max-width: 380px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 28px 24px;
+        text-align: center;
+        box-shadow: 0 12px 30px -12px rgba(15, 23, 42, 0.16);
+      }
+      .logo {
+        width: 64px;
+        height: 64px;
+        border-radius: 16px;
+        margin: 0 auto 16px;
+        background: var(--accent);
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 800;
+        font-size: 20px;
+        letter-spacing: -0.5px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 18px;
+      }
+      p {
+        margin: 0 0 18px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--muted);
+      }
+      .spinner {
+        width: 28px;
+        height: 28px;
+        margin: 0 auto 14px;
+        border: 3px solid var(--border);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.85s linear infinite;
+      }
+      .btn {
+        display: none;
+        width: 100%;
+        min-height: 44px;
+        border: none;
+        border-radius: 12px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn.visible {
+        display: block;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell-card">
+      <div class="logo">D&amp;D</div>
+      <h1>day in and day out</h1>
+      <div class="spinner" id="spinner"></div>
+      <p id="status">正在连接云端服务（若 Render 免费实例刚休眠，唤醒约需 30–50 秒）...</p>
+      <button class="btn" id="retryBtn" type="button">重试连接工作台</button>
+    </main>
+
+    <script>
+      // Replace with your live Render HTTPS domain before syncing Capacitor
+      const REMOTE_URL = 'https://REPLACE_WITH_YOUR_RENDER_APP.onrender.com';
+      const statusEl = document.getElementById('status');
+      const retryBtn = document.getElementById('retryBtn');
+      const spinnerEl = document.getElementById('spinner');
+      let startedAt = Date.now();
+      let timer = null;
+
+      async function probeAndEnter() {
+        if (!navigator.onLine) {
+          spinnerEl.style.display = 'none';
+          statusEl.textContent = '当前设备似乎已断网，请检查 Wi-Fi 或移动数据后点击重试。';
+          retryBtn.classList.add('visible');
+          return;
+        }
+
+        spinnerEl.style.display = 'block';
+        retryBtn.classList.remove('visible');
+
+        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+        if (elapsedSec >= 6) {
+          statusEl.textContent =
+            '正在唤醒云端服务（已等待 ' + elapsedSec + ' 秒，Render 免费版冷启动通常需 30–50 秒）...';
+        }
+
+        try {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 12000);
+          const res = await fetch(REMOTE_URL + '/api/public-config', {
+            method: 'GET',
+            cache: 'no-store',
+            signal: ctrl.signal,
+          });
+          clearTimeout(t);
+          if (res.ok) {
+            window.location.replace(REMOTE_URL);
+            return;
+          }
+        } catch (err) {
+          // Cold-start wake-up still in progress; retry up to 65 seconds
+        }
+
+        if (Date.now() - startedAt < 65000) {
+          timer = setTimeout(probeAndEnter, 2500);
+        } else {
+          spinnerEl.style.display = 'none';
+          statusEl.textContent = '连接超时，可能是服务器尚未唤醒或网络受限，请点击下方按钮重试。';
+          retryBtn.classList.add('visible');
+        }
+      }
+
+      retryBtn.addEventListener('click', () => {
+        clearTimeout(timer);
+        startedAt = Date.now();
+        probeAndEnter();
+      });
+
+      window.addEventListener('online', () => {
+        clearTimeout(timer);
+        startedAt = Date.now();
+        probeAndEnter();
+      });
+
+      probeAndEnter();
+    </script>
+  </body>
+</html>

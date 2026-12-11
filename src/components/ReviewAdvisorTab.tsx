@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   BrainCircuit,
   Camera,
   Check,
@@ -7,11 +8,15 @@ import {
   Loader2,
   Mic,
   MicOff,
+  RotateCcw,
   Search,
   Sparkles,
   Upload,
+  X,
 } from 'lucide-react';
 import {
+  AdvisorAnalyzePayload,
+  GlobalAdvisorTask,
   ProviderChoice,
   PublicConfig,
   Subject,
@@ -26,22 +31,12 @@ interface ReviewAdvisorTabProps {
   token: string;
   config: PublicConfig;
   weakPoints: WeakPointRecord[];
+  advisorTask: GlobalAdvisorTask | null;
+  onStartAnalyzeProblem: (payload: AdvisorAnalyzePayload) => Promise<void>;
+  onCancelAnalyzeProblem: () => void;
+  onRetryAnalyzeProblem: () => void;
+  onDismissAdvisorTask: () => void;
   onRefreshWeakPoints: () => Promise<void>;
-}
-
-interface ProblemAnalysisResult {
-  analysis: {
-    transcribed_problem: string;
-    sub_module: string;
-    knowledge_point: string;
-    difficulty_tag: string;
-    solution_steps: string;
-    key_takeaways: string;
-    pitfall_note: string;
-  };
-  usedProvider: string;
-  localRefsCount: number;
-  webSources: WebSource[];
 }
 
 interface TargetedReviewResult {
@@ -61,27 +56,52 @@ interface TargetedReviewResult {
   usedProvider: string;
 }
 
+const ADVISOR_DRAFT_KEY = 'day_in_day_out_advisor_draft_v1';
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+function readAdvisorDraft(): {
+  subject?: Subject;
+  problemText?: string;
+  imagePreview?: string;
+  imageBase64?: string;
+  imageMime?: string;
+} {
+  try {
+    const raw = sessionStorage.getItem(ADVISOR_DRAFT_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
 
 export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   token,
   config,
   weakPoints,
+  advisorTask,
+  onStartAnalyzeProblem,
+  onCancelAnalyzeProblem,
+  onRetryAnalyzeProblem,
+  onDismissAdvisorTask,
   onRefreshWeakPoints,
 }) => {
-  const [subject, setSubject] = useState<Subject>('数学一');
+  const initialDraft = useRef(readAdvisorDraft());
+  const [subject, setSubject] = useState<Subject>(initialDraft.current.subject || '数学一');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
 
   // Left: External problem & voice dictation states
-  const [problemText, setProblemText] = useState('');
-  const [imagePreview, setImagePreview] = useState('');
-  const [imageBase64, setImageBase64] = useState('');
-  const [imageMime, setImageMime] = useState('image/jpeg');
+  const [problemText, setProblemText] = useState(initialDraft.current.problemText || '');
+  const [imagePreview, setImagePreview] = useState(initialDraft.current.imagePreview || '');
+  const [imageBase64, setImageBase64] = useState(initialDraft.current.imageBase64 || '');
+  const [imageMime, setImageMime] = useState(initialDraft.current.imageMime || 'image/jpeg');
   const [compressingImage, setCompressingImage] = useState(false);
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analyzeError, setAnalyzeError] = useState('');
-  const [analysisResult, setAnalysisResult] = useState<ProblemAnalysisResult | null>(null);
+  const [localFormError, setLocalFormError] = useState('');
+  const [highlightResult, setHighlightResult] = useState(false);
+
+  const analysisResultRef = useRef<HTMLDivElement>(null);
+  const lastCompletedAtRef = useRef<number | undefined>(undefined);
 
   const recognitionRef = useRef<any>(null);
   const [speechSupported, setSpeechSupported] = useState(false);
@@ -99,7 +119,41 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [passingQuiz, setPassingQuiz] = useState(false);
   const [passNotice, setPassNotice] = useState('');
 
+  const analyzing = advisorTask?.status === 'running';
+  const analysisResult =
+    advisorTask?.status === 'done' && advisorTask.result ? advisorTask.result : null;
   const subjectWeakPoints = weakPoints.filter((w) => w.subject === subject);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(
+        ADVISOR_DRAFT_KEY,
+        JSON.stringify({ subject, problemText, imagePreview, imageBase64, imageMime })
+      );
+    } catch {
+      try {
+        sessionStorage.setItem(ADVISOR_DRAFT_KEY, JSON.stringify({ subject, problemText }));
+      } catch {
+        // Ignore quota error
+      }
+    }
+  }, [subject, problemText, imagePreview, imageBase64, imageMime]);
+
+  useEffect(() => {
+    if (
+      advisorTask?.status === 'done' &&
+      advisorTask.completedAt &&
+      advisorTask.completedAt !== lastCompletedAtRef.current
+    ) {
+      lastCompletedAtRef.current = advisorTask.completedAt;
+      setHighlightResult(true);
+      requestAnimationFrame(() => {
+        analysisResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+      const timer = setTimeout(() => setHighlightResult(false), 3200);
+      return () => clearTimeout(timer);
+    }
+  }, [advisorTask?.status, advisorTask?.completedAt]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -209,7 +263,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setAnalyzeError('');
+    setLocalFormError('');
     setCompressingImage(true);
     try {
       const compressed = await compressImageToBase64(file);
@@ -217,7 +271,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       setImageBase64(compressed.base64);
       setImageMime(compressed.mimeType);
     } catch (err) {
-      setAnalyzeError(err instanceof Error ? err.message : '图片处理失败');
+      setLocalFormError(err instanceof Error ? err.message : '图片处理失败');
     } finally {
       setCompressingImage(false);
       e.target.value = '';
@@ -227,36 +281,17 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const handleAnalyzeProblem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!problemText.trim() && !imageBase64) {
-      setAnalyzeError('请输入难题题干或上传习题截图。');
+      setLocalFormError('请输入难题题干或上传习题截图。');
       return;
     }
-
-    setAnalyzing(true);
-    setAnalyzeError('');
-    setAnalysisResult(null);
-
-    try {
-      const res = await apiFetch<ProblemAnalysisResult>(
-        '/api/advisor/analyze-problem',
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            subject,
-            problemText: problemText.trim() || undefined,
-            imageBase64: imageBase64 || undefined,
-            mimeType: imageBase64 ? imageMime : undefined,
-            providerChoice,
-          }),
-        }
-      );
-      setAnalysisResult(res);
-      await onRefreshWeakPoints();
-    } catch (err) {
-      setAnalyzeError(err instanceof Error ? err.message : '外部难题分析失败');
-    } finally {
-      setAnalyzing(false);
-    }
+    setLocalFormError('');
+    await onStartAnalyzeProblem({
+      subject,
+      problemText: problemText.trim() || undefined,
+      imageBase64: imageBase64 || undefined,
+      mimeType: imageBase64 ? imageMime : undefined,
+      providerChoice,
+    });
   };
 
   const toggleWeakId = (id: string) => {
@@ -337,7 +372,6 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                 setSubject(s);
                 setSelectedWeakIds([]);
                 setReviewResult(null);
-                setAnalysisResult(null);
                 setSelectedQuizOptions({});
               }}
               className={`px-4 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
@@ -513,9 +547,96 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               </div>
             )}
 
-            {analyzeError && (
+            {localFormError && (
               <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
-                {analyzeError}
+                {localFormError}
+              </div>
+            )}
+
+            {/* Step-by-Step Progress Stepper during Waiting */}
+            {advisorTask && advisorTask.status === 'running' && (
+              <div className="p-4 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--accent-text)] flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    {advisorTask.stageLabel}
+                  </span>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span className="font-mono tabular-nums font-semibold text-[var(--accent-text)]">
+                      {advisorTask.pct}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onCancelAnalyzeProblem}
+                      className="text-red-600 dark:text-red-400 hover:underline font-medium"
+                    >
+                      取消剖析
+                    </button>
+                  </div>
+                </div>
+
+                <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
+                    style={{ width: `${Math.max(8, advisorTask.pct)}%` }}
+                  />
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5 text-[10px] text-center">
+                  {[
+                    '上传中',
+                    advisorTask.hasImage ? '识别题干' : '解析题干',
+                    '检索联网分析',
+                    '写入薄弱点',
+                  ].map((stepLabel, idx) => (
+                    <div
+                      key={stepLabel}
+                      className={`py-1 px-1 rounded-md transition-colors ${
+                        advisorTask.stepIndex === idx
+                          ? 'bg-[var(--accent)] text-white font-semibold'
+                          : advisorTask.stepIndex > idx
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
+                          : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {idx + 1}. {stepLabel}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Cancelled or Failed Banner with Clear Cause & One-Click Retry */}
+            {advisorTask && (advisorTask.status === 'error' || advisorTask.status === 'cancelled') && (
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span className="leading-relaxed">
+                    {advisorTask.status === 'cancelled'
+                      ? '已取消本次题目剖析。题目与截图已保留，可随时重试。'
+                      : `分析失败：${advisorTask.error || '服务响应异常，请重试。'}`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {advisorTask.lastPayload && (
+                    <button
+                      type="button"
+                      onClick={onRetryAnalyzeProblem}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-red-500/30 font-medium hover:bg-[var(--bg-hover)]"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      一键重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onDismissAdvisorTask}
+                    aria-label="关闭错误提示"
+                    className="p-1 hover:opacity-75"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -527,7 +648,9 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               {analyzing ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  正在检索讲义与联网深度剖析...
+                  <span>
+                    {advisorTask?.stageLabel || '正在检索讲义与联网深度剖析...'}（{advisorTask?.pct ?? 15}%）
+                  </span>
                 </>
               ) : (
                 <>
@@ -539,7 +662,29 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           </form>
 
           {analysisResult && (
-            <div className="pt-5 border-t border-[var(--border-subtle)] space-y-4 max-w-3xl">
+            <div
+              ref={analysisResultRef}
+              className={`pt-5 border-t border-[var(--border-subtle)] space-y-4 max-w-3xl rounded-2xl transition-all duration-500 ${
+                highlightResult
+                  ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/30 p-4'
+                  : ''
+              }`}
+            >
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  剖析已完成并写入「{analysisResult.analysis.sub_module}」薄弱点记忆！
+                </span>
+                <button
+                  type="button"
+                  onClick={onDismissAdvisorTask}
+                  aria-label="关闭完成条"
+                  className="hover:opacity-75"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
               <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-[var(--text-primary)]">
                   {analysisResult.analysis.sub_module}

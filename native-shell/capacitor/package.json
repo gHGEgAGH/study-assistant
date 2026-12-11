@@ -1,0 +1,29 @@
+{
+  "name": "day-in-and-day-out-shell",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Native Capacitor wrapper shell for day in and day out (loads live Render HTTPS app with cold-start & offline handling)",
+  "scripts": {
+    "assets:sync": "node -e \"const fs=require('fs'); fs.mkdirSync('assets',{recursive:true}); fs.copyFileSync('../../public/pwa-512x512.png','assets/icon-only.png'); fs.copyFileSync('../../public/pwa-maskable-512x512.png','assets/icon-foreground.png'); fs.copyFileSync('../../public/pwa-512x512.png','assets/splash.png');\" && npx @capacitor/assets generate --iconBackgroundColor '#4F46E5' --splashBackgroundColor '#FAF9F6' --splashBackgroundColorDark '#0F141E'",
+    "sync": "npx cap sync",
+    "open:android": "npx cap open android",
+    "open:ios": "npx cap open ios",
+    "android:debug": "npx cap sync android && cd android && ./gradlew assembleDebug",
+    "android:release": "npx cap sync android && cd android && ./gradlew bundleRelease"
+  },
+  "dependencies": {
+    "@capacitor/app": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/filesystem": "^7.0.0",
+    "@capacitor/network": "^7.0.0",
+    "@capacitor/share": "^7.0.0",
+    "@capacitor/splash-screen": "^7.0.0",
+    "@capacitor/status-bar": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/assets": "^3.0.5",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/ios": "^7.0.0"
+  }
+}

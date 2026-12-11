@@ -14,8 +14,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AdvisorAnalyzePayload,
   BackgroundJobRecord,
+  ExamGenPayload,
   ExamRecord,
+  GlobalAdvisorTask,
+  GlobalExamGenTask,
+  GlobalPdfExportTask,
+  ProblemAnalysisResult,
   ProviderChoice,
   PublicConfig,
   QuestionRecord,
@@ -31,6 +37,7 @@ import {
   ingestStudyMaterial,
   UploadResumeCheckpoint,
 } from './lib/materialIngest';
+import { exportExamElementToPdf } from './lib/pdfExport';
 import { applyThemeMode, getStoredTheme, ThemeMode } from './lib/theme';
 import {
   applyPwaIconToDocument,
@@ -59,6 +66,7 @@ import { ReviewAdvisorTab } from './components/ReviewAdvisorTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { GlobalAsyncToast } from './components/GlobalAsyncToast';
 
 type ActiveTab = 'exam' | 'wrong' | 'materials' | 'advisor';
 type ExamSubView = 'preview' | 'grade';
@@ -202,6 +210,20 @@ export default function App() {
   // Global persistent background variant exam generation jobs
   const [variantJobs, setVariantJobs] = useState<BackgroundJobRecord[]>(() => readStoredJobs());
   const [dismissedJobIds, setDismissedJobIds] = useState<string[]>([]);
+
+  // Global persistent exam generation, PDF export, and advisor analysis states
+  const [examGenTask, setExamGenTask] = useState<GlobalExamGenTask | null>(null);
+  const examGenAbortRef = useRef<AbortController | null>(null);
+  const examGenTimersRef = useRef<number[]>([]);
+  const examGenTaskIdRef = useRef<string>('');
+
+  const [pdfExportTask, setPdfExportTask] = useState<GlobalPdfExportTask | null>(null);
+  const pdfBlobUrlRef = useRef<string | null>(null);
+
+  const [advisorTask, setAdvisorTask] = useState<GlobalAdvisorTask | null>(null);
+  const advisorAbortRef = useRef<AbortController | null>(null);
+  const advisorTimersRef = useRef<number[]>([]);
+  const advisorTaskIdRef = useRef<string>('');
 
   useEffect(() => {
     applyThemeMode(theme);
@@ -430,13 +452,337 @@ export default function App() {
     [token]
   );
 
-  const handleExamCreated = (exam: ExamRecord, questions: QuestionRecord[]) => {
-    setExams((prev) => [exam, ...prev]);
-    setActiveExam(exam);
-    setActiveQuestions(questions);
-    setActiveTab('exam');
-    setExamView('preview');
+  const clearTimers = (timersRef: React.MutableRefObject<number[]>) => {
+    for (const id of timersRef.current) {
+      window.clearTimeout(id);
+    }
+    timersRef.current = [];
   };
+
+  useEffect(() => {
+    return () => {
+      clearTimers(examGenTimersRef);
+      clearTimers(advisorTimersRef);
+      examGenAbortRef.current?.abort();
+      advisorAbortRef.current?.abort();
+      if (pdfBlobUrlRef.current) {
+        URL.revokeObjectURL(pdfBlobUrlRef.current);
+      }
+    };
+  }, []);
+
+  const startExamGeneration = useCallback(
+    async (payload: ExamGenPayload) => {
+      if (!token) return;
+      clearTimers(examGenTimersRef);
+      examGenAbortRef.current?.abort();
+
+      const controller = new AbortController();
+      examGenAbortRef.current = controller;
+      const taskId = `examgen_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      examGenTaskIdRef.current = taskId;
+
+      const labelTitle = payload.units.trim() || `${payload.subject} · ${payload.mode}`;
+      setExamGenTask({
+        id: taskId,
+        status: 'running',
+        subject: payload.subject,
+        mode: payload.mode,
+        title: labelTitle,
+        stageIndex: 0,
+        stageLabel: '检索本地教辅与考纲资料...',
+        pct: 15,
+        lastPayload: payload,
+      });
+
+      const isOriginalWrong =
+        payload.mode === '错题回顾' && payload.reviewStrategy === 'original';
+
+      if (isOriginalWrong) {
+        examGenTimersRef.current.push(
+          window.setTimeout(() => {
+            if (examGenTaskIdRef.current !== taskId) return;
+            setExamGenTask((prev) =>
+              prev && prev.id === taskId && prev.status === 'running'
+                ? {
+                    ...prev,
+                    stageIndex: 1,
+                    stageLabel: '正在从错题库调取原题组卷...',
+                    pct: 70,
+                  }
+                : prev
+            );
+          }, 600)
+        );
+      } else {
+        const stages: Array<[number, number, string, number]> = [
+          [1800, 1, '正在按题型配比生成题目...', 45],
+          [7500, 2, '正在逐题审题并验算公式与代码...', 76],
+          [14000, 3, '正在写入试卷库并整理考点清单...', 91],
+        ];
+        for (const [delay, stageIndex, stageLabel, pct] of stages) {
+          examGenTimersRef.current.push(
+            window.setTimeout(() => {
+              if (examGenTaskIdRef.current !== taskId) return;
+              setExamGenTask((prev) =>
+                prev && prev.id === taskId && prev.status === 'running'
+                  ? { ...prev, stageIndex, stageLabel, pct }
+                  : prev
+              );
+            }, delay)
+          );
+        }
+      }
+
+      try {
+        const res = await apiFetch<{
+          exam: ExamRecord;
+          questions: QuestionRecord[];
+          usedProvider: string;
+          ragChunkCount: number;
+        }>('/api/exams/generate', token, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        clearTimers(examGenTimersRef);
+        if (examGenTaskIdRef.current !== taskId) return;
+
+        setExams((prev) => [res.exam, ...prev.filter((e) => e.id !== res.exam.id)]);
+        setActiveExam(res.exam);
+        setActiveQuestions(res.questions);
+
+        setExamGenTask({
+          id: taskId,
+          status: 'done',
+          subject: payload.subject,
+          mode: payload.mode,
+          title: labelTitle,
+          stageIndex: 3,
+          stageLabel: '试卷生成完成',
+          pct: 100,
+          examId: res.exam.id,
+          examTitle: res.exam.title,
+          questionCount: res.questions.length,
+          usedProvider: res.usedProvider,
+          ragChunkCount: res.ragChunkCount,
+          lastPayload: payload,
+          completedAt: Date.now(),
+        });
+      } catch (err) {
+        clearTimers(examGenTimersRef);
+        if (examGenTaskIdRef.current !== taskId) return;
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        setExamGenTask((prev) =>
+          prev && prev.id === taskId
+            ? {
+                ...prev,
+                status: isAbort ? 'cancelled' : 'error',
+                stageLabel: isAbort ? '已取消试卷生成' : '试卷生成失败',
+                error: isAbort
+                  ? undefined
+                  : err instanceof Error
+                  ? err.message
+                  : '智能出卷失败',
+              }
+            : prev
+        );
+      }
+    },
+    [token]
+  );
+
+  const cancelExamGeneration = useCallback(() => {
+    clearTimers(examGenTimersRef);
+    examGenAbortRef.current?.abort();
+    setExamGenTask((prev) =>
+      prev && prev.status === 'running'
+        ? { ...prev, status: 'cancelled', stageLabel: '已取消试卷生成' }
+        : prev
+    );
+  }, []);
+
+  const retryExamGeneration = useCallback(() => {
+    if (examGenTask?.lastPayload) {
+      void startExamGeneration(examGenTask.lastPayload);
+    }
+  }, [examGenTask, startExamGeneration]);
+
+  const startPdfExport = useCallback(
+    async (element: HTMLElement, options: { examId: string; filename: string }) => {
+      if (pdfBlobUrlRef.current) {
+        URL.revokeObjectURL(pdfBlobUrlRef.current);
+        pdfBlobUrlRef.current = null;
+      }
+
+      const taskId = `pdf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setPdfExportTask({
+        id: taskId,
+        status: 'running',
+        examId: options.examId,
+        filename: `${options.filename}.pdf`,
+        stageLabel: '正在准备排版与公式字体...',
+        pct: 8,
+      });
+
+      try {
+        const result = await exportExamElementToPdf(element, {
+          filename: options.filename,
+          onProgressDetail: (detail) => {
+            setPdfExportTask((prev) =>
+              prev && prev.id === taskId && prev.status === 'running'
+                ? { ...prev, stageLabel: detail.message, pct: detail.pct }
+                : prev
+            );
+          },
+        });
+
+        pdfBlobUrlRef.current = result.blobUrl;
+        setPdfExportTask({
+          id: taskId,
+          status: 'done',
+          examId: options.examId,
+          filename: result.filename,
+          stageLabel: 'PDF 已下载完成',
+          pct: 100,
+          blobUrl: result.blobUrl,
+          pageCount: result.pageCount,
+          completedAt: Date.now(),
+        });
+      } catch (err) {
+        setPdfExportTask((prev) =>
+          prev && prev.id === taskId
+            ? {
+                ...prev,
+                status: 'error',
+                stageLabel: 'PDF 导出失败',
+                error: err instanceof Error ? err.message : 'PDF 生成失败，请重试。',
+              }
+            : prev
+        );
+      }
+    },
+    []
+  );
+
+  const dismissPdfExport = useCallback(() => {
+    if (pdfBlobUrlRef.current) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current);
+      pdfBlobUrlRef.current = null;
+    }
+    setPdfExportTask(null);
+  }, []);
+
+  const startAdvisorAnalyze = useCallback(
+    async (payload: AdvisorAnalyzePayload) => {
+      if (!token) return;
+      clearTimers(advisorTimersRef);
+      advisorAbortRef.current?.abort();
+
+      const controller = new AbortController();
+      advisorAbortRef.current = controller;
+      const taskId = `advisor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      advisorTaskIdRef.current = taskId;
+      const hasImage = Boolean(payload.imageBase64);
+
+      setAdvisorTask({
+        id: taskId,
+        status: 'running',
+        subject: payload.subject,
+        hasImage,
+        stepIndex: 0,
+        stageLabel: hasImage ? '上传中（压缩截图与题干载荷）...' : '上传中（发送题干与卡壳思路）...',
+        pct: 14,
+        lastPayload: payload,
+      });
+
+      const stages: Array<[number, number, string, number]> = [
+        [
+          650,
+          1,
+          hasImage ? '识别题干中（AI 视觉公式识图）...' : '识别题干中（解析语义与考点）...',
+          36,
+        ],
+        [2600, 2, '检索本地资料与联网深度剖析中...', 68],
+        [7200, 3, '正在写入薄弱点记忆档案...', 89],
+      ];
+
+      for (const [delay, stepIndex, stageLabel, pct] of stages) {
+        advisorTimersRef.current.push(
+          window.setTimeout(() => {
+            if (advisorTaskIdRef.current !== taskId) return;
+            setAdvisorTask((prev) =>
+              prev && prev.id === taskId && prev.status === 'running'
+                ? { ...prev, stepIndex, stageLabel, pct }
+                : prev
+            );
+          }, delay)
+        );
+      }
+
+      try {
+        const res = await apiFetch<ProblemAnalysisResult>('/api/advisor/analyze-problem', token, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        clearTimers(advisorTimersRef);
+        if (advisorTaskIdRef.current !== taskId) return;
+
+        await refreshWeakPoints();
+
+        setAdvisorTask({
+          id: taskId,
+          status: 'done',
+          subject: payload.subject,
+          hasImage,
+          stepIndex: 3,
+          stageLabel: '剖析已完成并写入薄弱点记忆',
+          pct: 100,
+          result: res,
+          lastPayload: payload,
+          completedAt: Date.now(),
+        });
+      } catch (err) {
+        clearTimers(advisorTimersRef);
+        if (advisorTaskIdRef.current !== taskId) return;
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        setAdvisorTask((prev) =>
+          prev && prev.id === taskId
+            ? {
+                ...prev,
+                status: isAbort ? 'cancelled' : 'error',
+                stageLabel: isAbort ? '已取消剖析' : '剖析失败',
+                error: isAbort
+                  ? undefined
+                  : err instanceof Error
+                  ? err.message
+                  : '外部难题分析失败，请重试',
+              }
+            : prev
+        );
+      }
+    },
+    [token, refreshWeakPoints]
+  );
+
+  const cancelAdvisorAnalyze = useCallback(() => {
+    clearTimers(advisorTimersRef);
+    advisorAbortRef.current?.abort();
+    setAdvisorTask((prev) =>
+      prev && prev.status === 'running'
+        ? { ...prev, status: 'cancelled', stageLabel: '已取消本次题目剖析' }
+        : prev
+    );
+  }, []);
+
+  const retryAdvisorAnalyze = useCallback(() => {
+    if (advisorTask?.lastPayload) {
+      void startAdvisorAnalyze(advisorTask.lastPayload);
+    }
+  }, [advisorTask, startAdvisorAnalyze]);
 
   const handleDeleteExam = async (examId: string) => {
     if (!token) return;
@@ -686,6 +1032,17 @@ export default function App() {
     await supabase.auth.signOut();
     pendingTasksRef.current = [];
     taskMapRef.current.clear();
+    clearTimers(examGenTimersRef);
+    clearTimers(advisorTimersRef);
+    examGenAbortRef.current?.abort();
+    advisorAbortRef.current?.abort();
+    if (pdfBlobUrlRef.current) {
+      URL.revokeObjectURL(pdfBlobUrlRef.current);
+      pdfBlobUrlRef.current = null;
+    }
+    setExamGenTask(null);
+    setPdfExportTask(null);
+    setAdvisorTask(null);
     setMaterials([]);
     setExams([]);
     setActiveExam(null);
@@ -819,6 +1176,13 @@ export default function App() {
                 >
                   <Icon className="w-4 h-4 shrink-0" />
                   <span>{label}</span>
+                  {id === 'exam' &&
+                    (examGenTask?.status === 'running' || pdfExportTask?.status === 'running') && (
+                      <Loader2
+                        className="w-3.5 h-3.5 animate-spin text-[var(--accent)]"
+                        aria-label="出卷或导出进行中"
+                      />
+                    )}
                   {id === 'materials' && uploadState.uploading && (
                     <Loader2
                       className="w-3.5 h-3.5 animate-spin text-[var(--accent)]"
@@ -829,6 +1193,12 @@ export default function App() {
                     <Loader2
                       className="w-3.5 h-3.5 animate-spin text-amber-500"
                       aria-label="变式卷后台生成中"
+                    />
+                  )}
+                  {id === 'advisor' && advisorTask?.status === 'running' && (
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin text-[var(--accent)]"
+                      aria-label="难题深度剖析中"
                     />
                   )}
                   {isActive && (
@@ -877,11 +1247,18 @@ export default function App() {
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{label}</span>
+                {id === 'exam' &&
+                  (examGenTask?.status === 'running' || pdfExportTask?.status === 'running') && (
+                    <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
+                  )}
                 {id === 'materials' && uploadState.uploading && (
                   <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
                 )}
                 {id === 'wrong' && runningJobs.length > 0 && (
                   <Loader2 className="w-3 h-3 animate-spin text-amber-500 shrink-0" />
+                )}
+                {id === 'advisor' && advisorTask?.status === 'running' && (
+                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
                 )}
               </button>
             );
@@ -1081,9 +1458,15 @@ export default function App() {
                 exams={exams}
                 activeExam={activeExam}
                 activeQuestions={activeQuestions}
+                examGenTask={examGenTask}
+                pdfExportTask={pdfExportTask}
                 onOpenMaterialsTab={() => setActiveTab('materials')}
                 onSelectExam={loadExamDetail}
-                onExamCreated={handleExamCreated}
+                onStartGenerateExam={startExamGeneration}
+                onCancelGenerateExam={cancelExamGeneration}
+                onRetryGenerateExam={retryExamGeneration}
+                onStartPdfExport={startPdfExport}
+                onDismissPdfExport={dismissPdfExport}
                 onDeleteExam={handleDeleteExam}
                 onMarkedWrongQuestions={async () => {
                   await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
@@ -1148,6 +1531,11 @@ export default function App() {
             token={token}
             config={config}
             weakPoints={weakPoints}
+            advisorTask={advisorTask}
+            onStartAnalyzeProblem={startAdvisorAnalyze}
+            onCancelAnalyzeProblem={cancelAdvisorAnalyze}
+            onRetryAnalyzeProblem={retryAdvisorAnalyze}
+            onDismissAdvisorTask={() => setAdvisorTask(null)}
             onRefreshWeakPoints={refreshWeakPoints}
           />
         )}
@@ -1165,6 +1553,35 @@ export default function App() {
         iconState={pwaIconState}
         onIconStateChange={setPwaIconState}
         onSignOut={handleSignOut}
+      />
+
+      <GlobalAsyncToast
+        examGenTask={examGenTask}
+        pdfExportTask={pdfExportTask}
+        advisorTask={advisorTask}
+        onCancelExamGen={cancelExamGeneration}
+        onRetryExamGen={retryExamGeneration}
+        onDismissExamGen={() => setExamGenTask(null)}
+        onOpenGeneratedExam={async (examId) => {
+          await loadExamDetail(examId);
+          setActiveTab('exam');
+          setExamView('preview');
+        }}
+        onDismissPdfExport={dismissPdfExport}
+        onOpenExamById={async (examId) => {
+          await loadExamDetail(examId);
+          setActiveTab('exam');
+          setExamView('preview');
+        }}
+        onCancelAdvisor={cancelAdvisorAnalyze}
+        onRetryAdvisor={retryAdvisorAnalyze}
+        onDismissAdvisor={() => setAdvisorTask(null)}
+        onOpenAdvisorResult={() => {
+          setActiveTab('advisor');
+          setAdvisorTask((prev) =>
+            prev && prev.status === 'done' ? { ...prev, completedAt: Date.now() } : prev
+          );
+        }}
       />
 
       <OfflineIndicator />

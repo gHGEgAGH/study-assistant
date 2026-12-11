@@ -125,3 +125,87 @@ export interface WeakPointRecord {
   last_reviewed_at: string;
   created_at: string;
 }
+
+export interface ProblemAnalysisResult {
+  analysis: {
+    transcribed_problem: string;
+    sub_module: string;
+    knowledge_point: string;
+    difficulty_tag: string;
+    solution_steps: string;
+    key_takeaways: string;
+    pitfall_note: string;
+  };
+  usedProvider: string;
+  localRefsCount: number;
+  webSources: WebSource[];
+}
+
+export interface ExamGenPayload {
+  subject: Subject;
+  units: string;
+  materialIds?: string[];
+  durationMin: number;
+  difficulty: ExamDifficulty;
+  allocationMode: 'auto' | 'custom';
+  questionCounts: Record<string, number>;
+  useWeb: boolean;
+  mode: ExamMode;
+  reviewStrategy?: ReviewStrategy;
+  wrongQuestionIds?: string[];
+  providerChoice: ProviderChoice;
+}
+
+export interface GlobalExamGenTask {
+  id: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  subject: Subject;
+  mode: ExamMode;
+  title: string;
+  stageIndex: number;
+  stageLabel: string;
+  pct: number;
+  examId?: string;
+  examTitle?: string;
+  questionCount?: number;
+  usedProvider?: string;
+  ragChunkCount?: number;
+  error?: string;
+  lastPayload?: ExamGenPayload;
+  completedAt?: number;
+}
+
+export interface GlobalPdfExportTask {
+  id: string;
+  status: 'running' | 'done' | 'error';
+  examId: string;
+  filename: string;
+  stageLabel: string;
+  pct: number;
+  blobUrl?: string;
+  pageCount?: number;
+  error?: string;
+  completedAt?: number;
+}
+
+export interface AdvisorAnalyzePayload {
+  subject: Subject;
+  problemText?: string;
+  imageBase64?: string;
+  mimeType?: string;
+  providerChoice: ProviderChoice;
+}
+
+export interface GlobalAdvisorTask {
+  id: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  subject: Subject;
+  hasImage: boolean;
+  stepIndex: number;
+  stageLabel: string;
+  pct: number;
+  result?: ProblemAnalysisResult;
+  error?: string;
+  lastPayload?: AdvisorAnalyzePayload;
+  completedAt?: number;
+}
