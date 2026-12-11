@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
@@ -12,6 +13,7 @@ import {
 } from './server/supabase.ts';
 import {
   getLlmCapabilities,
+  generateJson,
   generateWithVision,
   parseJsonSafely,
   ProviderChoice,
@@ -318,13 +320,18 @@ async function startServer() {
         keywords: c.keywords,
       }));
 
+      const insertPromises = [];
       for (let i = 0; i < chunkRecords.length; i += 250) {
         const batch = chunkRecords.slice(i, i + 250);
-        const { error: chunkErr } = await admin.from('material_chunks').insert(batch);
-        if (chunkErr) {
-          throw new Error(`切片入库失败：${chunkErr.message}`);
-        }
+        insertPromises.push(
+          admin.from('material_chunks').insert(batch).then(({ error: chunkErr }) => {
+            if (chunkErr) {
+              throw new Error(`切片入库失败：${chunkErr.message}`);
+            }
+          })
+        );
       }
+      await Promise.all(insertPromises);
 
       res.json({
         insertedCount: chunks.length,
@@ -647,11 +654,7 @@ async function startServer() {
           ? '历史错题回顾'
           : validMode === '全书考核'
           ? '全书考核（真题对标）'
-          : '');
-      if (!cleanUnits) {
-        res.status(400).json({ error: '请填写考查单元或章节范围。' });
-        return;
-      }
+          : '全书（已入库全部内容）');
 
       const parsedCounts =
         questionCounts && typeof questionCounts === 'object' && !Array.isArray(questionCounts)
@@ -839,25 +842,484 @@ async function startServer() {
 
   app.patch('/api/wrong-questions/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const status = String(req.body.mastery_status || '');
-      if (status !== '待巩固' && status !== '已重练' && status !== '已掌握') {
-        res.status(400).json({ error: '无效的掌握状态。' });
+      const { mastery_status, error_reason } = req.body as {
+        mastery_status?: string;
+        error_reason?: string;
+      };
+
+      const updates: Record<string, string> = {};
+      if (mastery_status !== undefined) {
+        if (
+          mastery_status !== '待巩固' &&
+          mastery_status !== '已重练' &&
+          mastery_status !== '已掌握'
+        ) {
+          res.status(400).json({ error: '无效的掌握状态。' });
+          return;
+        }
+        updates.mastery_status = mastery_status;
+      }
+
+      if (error_reason !== undefined) {
+        const cleanReason = String(error_reason).trim().slice(0, 60);
+        if (!cleanReason) {
+          res.status(400).json({ error: '错误分类标签不能为空。' });
+          return;
+        }
+        updates.error_reason = cleanReason;
+      }
+
+      if (Object.keys(updates).length === 0) {
+        res.status(400).json({ error: '请提供要更新的状态或错因分类。' });
         return;
       }
 
       const admin = getAdminSupabase();
       const { data, error } = await admin
         .from('wrong_questions')
-        .update({ mastery_status: status })
+        .update(updates)
         .eq('id', req.params.id)
         .eq('user_id', req.authUser!.id)
-        .select()
+        .select('*, questions(id, exam_id, q_num, q_type, knowledge_point, difficulty, stem, options_json, answer, analysis)')
         .single();
 
       if (error) throw new Error(error.message);
       res.json({ wrongQuestion: data });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '更新状态失败' });
+      res.status(500).json({ error: err instanceof Error ? err.message : '更新错题信息失败' });
+    }
+  });
+
+  // Helper: Diagnose student's thought process & auto-classify error category
+  async function diagnoseWrongThought(params: {
+    subject: '数学一' | '英语一' | '408';
+    stem: string;
+    answer: string;
+    analysis: string;
+    knowledgePoint: string;
+    thoughtProcess: string;
+    providerChoice?: ProviderChoice;
+  }) {
+    const systemInstruction = `你是考研【${params.subject}】思维诊断与错因归类专家。
+请阅读原题干、参考答案解析（如有）与学生填写的「解题思路与错误过程」，完成两件事：
+1. 针对学生卡壳或误判的那一步，给出清晰、精准、可落地的纠正反馈（数学公式用 LaTeX $...$ 或 $$...$$，408 代码用代码块）。
+2. 自动提炼最准确的错因主分类（必须从以下标签中选一个最匹配的：概念混淆 | 计算失误 | 边界遗漏 | 审题偏差 | 步骤缺失 | 方法低效 | 知识盲区）并写一句避坑提示。
+必须严格返回合法 JSON：
+{
+  "errorCategory": "概念混淆",
+  "feedback": "分点阐述错在哪里、正确切入思路及防错验证点",
+  "pitfallNote": "一句话精炼避坑笔记",
+  "refinedKnowledgePoint": "核心考点名称（若原考点明确则保持一致）"
+}`;
+
+    const prompt = `【科目】：${params.subject}
+【原考点】：${params.knowledgePoint || '综合考点'}
+【题干】：
+${params.stem}
+${params.answer && params.answer !== '纸质作答 / 待核对参考答案' ? `\n【参考答案】：${params.answer}` : ''}
+${params.analysis ? `\n【已知解析】：${params.analysis}` : ''}
+
+【学生填写的解题思路与错误过程】：
+${params.thoughtProcess}
+
+请严格按 JSON 输出诊断反馈与错因分类：`;
+
+    const res = await generateJson<{
+      errorCategory?: string;
+      feedback?: string;
+      pitfallNote?: string;
+      refinedKnowledgePoint?: string;
+    }>({
+      systemInstruction,
+      prompt,
+      provider: params.providerChoice,
+    });
+
+    return {
+      errorCategory: String(res.data?.errorCategory || '概念混淆').trim().slice(0, 30),
+      feedback: String(res.data?.feedback || '').trim(),
+      pitfallNote: String(res.data?.pitfallNote || '').trim(),
+      refinedKnowledgePoint: String(res.data?.refinedKnowledgePoint || params.knowledgePoint || '综合考点')
+        .trim()
+        .slice(0, 80),
+      usedProvider: res.usedProvider,
+    };
+  }
+
+  // Submit or update student's thought process on a wrong question for AI diagnosis & auto-tagging
+  app.post('/api/wrong-questions/:id/diagnose', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { thoughtProcess, providerChoice } = req.body as {
+        thoughtProcess?: string;
+        providerChoice?: unknown;
+      };
+
+      const cleanThought = String(thoughtProcess || '').trim();
+      if (!cleanThought) {
+        res.status(400).json({ error: '请先输入你的解题思路或卡壳出错过程。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const { data: row, error: findErr } = await admin
+        .from('wrong_questions')
+        .select('*, questions(id, q_type, knowledge_point, stem, answer, analysis)')
+        .eq('id', req.params.id)
+        .eq('user_id', req.authUser!.id)
+        .single();
+
+      if (findErr || !row) {
+        res.status(404).json({ error: '未找到该错题记录或无权操作。' });
+        return;
+      }
+
+      const q = (row.questions || {}) as {
+        knowledge_point?: string;
+        stem?: string;
+        answer?: string;
+        analysis?: string;
+      };
+
+      const diagnosis = await diagnoseWrongThought({
+        subject: row.subject as '数学一' | '英语一' | '408',
+        stem: q.stem || row.unit_tag || '错题记录',
+        answer: q.answer || '',
+        analysis: q.analysis || '',
+        knowledgePoint: q.knowledge_point || row.unit_tag || '',
+        thoughtProcess: cleanThought,
+        providerChoice: sanitizeProvider(providerChoice),
+      });
+
+      const mergedFeedback = [
+        `【我的解题思路与错误过程】\n${cleanThought}`,
+        `【AI 思路诊断与纠偏（${diagnosis.usedProvider} · 分类：${diagnosis.errorCategory}）】\n${diagnosis.feedback}`,
+      ].join('\n\n');
+
+      // Try saving optional thought_process column; gracefully omit if production DB hasn't migrated column yet
+      let updatedRow: Record<string, unknown> | null = null;
+      const firstAttempt = await admin
+        .from('wrong_questions')
+        .update({
+          error_reason: diagnosis.errorCategory,
+          ai_feedback: mergedFeedback,
+          thought_process: cleanThought,
+        })
+        .eq('id', row.id)
+        .eq('user_id', req.authUser!.id)
+        .select('*, questions(id, exam_id, q_num, q_type, knowledge_point, difficulty, stem, options_json, answer, analysis)')
+        .single();
+
+      if (firstAttempt.error && firstAttempt.error.message.includes('thought_process')) {
+        const fallbackAttempt = await admin
+          .from('wrong_questions')
+          .update({
+            error_reason: diagnosis.errorCategory,
+            ai_feedback: mergedFeedback,
+          })
+          .eq('id', row.id)
+          .eq('user_id', req.authUser!.id)
+          .select('*, questions(id, exam_id, q_num, q_type, knowledge_point, difficulty, stem, options_json, answer, analysis)')
+          .single();
+        if (fallbackAttempt.error) throw new Error(fallbackAttempt.error.message);
+        updatedRow = fallbackAttempt.data;
+      } else if (firstAttempt.error) {
+        throw new Error(firstAttempt.error.message);
+      } else {
+        updatedRow = firstAttempt.data;
+      }
+
+      await upsertWeakPoint({
+        userId: req.authUser!.id,
+        subject: row.subject as '数学一' | '英语一' | '408',
+        subModule: row.unit_tag || '错题思路复盘',
+        knowledgePoint: diagnosis.refinedKnowledgePoint,
+        pitfallNote: `[${diagnosis.errorCategory}] ${diagnosis.pitfallNote || cleanThought.slice(0, 80)}`,
+        deltaMastery: -5,
+      });
+
+      res.json({
+        wrongQuestion: updatedRow,
+        diagnosis,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'AI 思路诊断失败' });
+    }
+  });
+
+  // Shared executor for both synchronous repractice & background async repractice jobs
+  async function executeRepracticeWorkflow(params: {
+    userId: string;
+    wrongQuestionIds: string[];
+    providerChoice: ProviderChoice;
+  }) {
+    const admin = getAdminSupabase();
+    const { data: rows, error } = await admin
+      .from('wrong_questions')
+      .select('*, questions(knowledge_point, stem, q_type)')
+      .eq('user_id', params.userId)
+      .in('id', params.wrongQuestionIds);
+
+    if (error || !rows || rows.length === 0) {
+      throw new Error('未找到选中的错题记录。');
+    }
+
+    const targetSubject = rows[0].subject as '数学一' | '英语一' | '408';
+    const points = Array.from(
+      new Set(
+        rows.map(
+          (r) =>
+            (r.questions as { knowledge_point?: string } | null)?.knowledge_point ||
+            r.unit_tag ||
+            '高频错题'
+        )
+      )
+    ).join('、');
+
+    const extraGuidance = rows
+      .map(
+        (r, i) =>
+          `错题 ${i + 1}（考点：${
+            (r.questions as { knowledge_point?: string } | null)?.knowledge_point || ''
+          }，错因：${r.error_reason}）：\n原题：${(
+            (r.questions as { stem?: string } | null)?.stem || ''
+          ).slice(0, 260)}`
+      )
+      .join('\n\n');
+
+    const generated = await generateExamWorkflow({
+      userId: params.userId,
+      subject: targetSubject,
+      units: points,
+      durationMin: Math.max(30, rows.length * 15),
+      difficulty: '强化',
+      questionCount: Math.min(10, Math.max(3, rows.length * 2)),
+      useWeb: true,
+      mode: '错题重练',
+      providerChoice: params.providerChoice,
+      extraGuidance: `请针对以下学生历史错题与易错根因，设计“同源考点变式题”，改变题设条件或设问角度以检验是否真正掌握：\n${extraGuidance}`,
+    });
+
+    await admin
+      .from('wrong_questions')
+      .update({ mastery_status: '已重练' })
+      .eq('user_id', params.userId)
+      .in('id', params.wrongQuestionIds);
+
+    return generated;
+  }
+
+  // In-memory store synced with optional Supabase background_jobs table so tab switches & refreshes survive
+  interface ServerJobState {
+    id: string;
+    userId: string;
+    job_type: 'repractice';
+    status: 'running' | 'done' | 'error';
+    title: string;
+    wrongQuestionIds: string[];
+    examId?: string;
+    examTitle?: string;
+    questionCount?: number;
+    errorMessage?: string;
+    created_at: string;
+    updated_at: string;
+  }
+
+  const jobStore = new Map<string, ServerJobState>();
+
+  async function persistJobRecord(job: ServerJobState) {
+    try {
+      const admin = getAdminSupabase();
+      await admin.from('background_jobs').upsert({
+        id: job.id,
+        user_id: job.userId,
+        job_type: job.job_type,
+        status: job.status,
+        title: job.title,
+        payload_json: { wrongQuestionIds: job.wrongQuestionIds },
+        result_json: job.examId
+          ? {
+              examId: job.examId,
+              examTitle: job.examTitle,
+              questionCount: job.questionCount,
+            }
+          : {},
+        error_message: job.errorMessage || '',
+        created_at: job.created_at,
+        updated_at: job.updated_at,
+      });
+    } catch {
+      // Gracefully fall back to in-memory store if background_jobs SQL has not been applied yet
+    }
+  }
+
+  app.post('/api/jobs/repractice', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { wrongQuestionIds, providerChoice } = req.body as {
+        wrongQuestionIds?: string[];
+        providerChoice?: unknown;
+      };
+      if (!Array.isArray(wrongQuestionIds) || wrongQuestionIds.length === 0) {
+        res.status(400).json({ error: '请先勾选至少一道错题。' });
+        return;
+      }
+
+      const cleanIds = wrongQuestionIds.map(String);
+      const now = new Date().toISOString();
+      const job: ServerJobState = {
+        id: crypto.randomUUID(),
+        userId: req.authUser!.id,
+        job_type: 'repractice',
+        status: 'running',
+        title: `同源变式重练卷（${cleanIds.length} 道错题）`,
+        wrongQuestionIds: cleanIds,
+        created_at: now,
+        updated_at: now,
+      };
+      jobStore.set(job.id, job);
+      await persistJobRecord(job);
+
+      const chosenProvider = sanitizeProvider(providerChoice);
+      setImmediate(async () => {
+        try {
+          const generated = await executeRepracticeWorkflow({
+            userId: job.userId,
+            wrongQuestionIds: job.wrongQuestionIds,
+            providerChoice: chosenProvider,
+          });
+          job.status = 'done';
+          job.examId = generated.exam.id;
+          job.examTitle = generated.exam.title;
+          job.questionCount = generated.questions.length;
+          job.updated_at = new Date().toISOString();
+          await persistJobRecord(job);
+        } catch (err) {
+          job.status = 'error';
+          job.errorMessage = err instanceof Error ? err.message : '生成变式重练卷失败';
+          job.updated_at = new Date().toISOString();
+          await persistJobRecord(job);
+        }
+      });
+
+      res.status(202).json({
+        job: {
+          id: job.id,
+          job_type: job.job_type,
+          status: job.status,
+          title: job.title,
+          wrongQuestionIds: job.wrongQuestionIds,
+          created_at: job.created_at,
+          updated_at: job.updated_at,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '启动后台变式任务失败' });
+    }
+  });
+
+  app.get('/api/jobs', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const merged = new Map<string, ServerJobState>();
+
+      for (const j of jobStore.values()) {
+        if (j.userId === userId) merged.set(j.id, j);
+      }
+
+      try {
+        const admin = getAdminSupabase();
+        const { data, error } = await admin
+          .from('background_jobs')
+          .select('*')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .limit(10);
+        if (!error && Array.isArray(data)) {
+          for (const row of data) {
+            if (!merged.has(row.id)) {
+              const payload = (row.payload_json || {}) as { wrongQuestionIds?: string[] };
+              const result = (row.result_json || {}) as {
+                examId?: string;
+                examTitle?: string;
+                questionCount?: number;
+              };
+              merged.set(row.id, {
+                id: row.id,
+                userId,
+                job_type: 'repractice',
+                status: row.status,
+                title: row.title,
+                wrongQuestionIds: payload.wrongQuestionIds || [],
+                examId: result.examId,
+                examTitle: result.examTitle,
+                questionCount: result.questionCount,
+                errorMessage: row.error_message || undefined,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore if background_jobs table doesn't exist yet
+      }
+
+      const jobs = Array.from(merged.values())
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
+        .slice(0, 10)
+        .map(({ userId: _uid, ...rest }) => rest);
+
+      res.json({ jobs });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '查询后台任务失败' });
+    }
+  });
+
+  app.get('/api/jobs/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const mem = jobStore.get(req.params.id);
+      if (mem && mem.userId === userId) {
+        const { userId: _uid, ...rest } = mem;
+        res.json({ job: rest });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const { data: row, error } = await admin
+        .from('background_jobs')
+        .select('*')
+        .eq('id', req.params.id)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (error || !row) {
+        res.status(404).json({ error: '未找到该后台任务。' });
+        return;
+      }
+
+      const payload = (row.payload_json || {}) as { wrongQuestionIds?: string[] };
+      const result = (row.result_json || {}) as {
+        examId?: string;
+        examTitle?: string;
+        questionCount?: number;
+      };
+      res.json({
+        job: {
+          id: row.id,
+          job_type: 'repractice',
+          status: row.status,
+          title: row.title,
+          wrongQuestionIds: payload.wrongQuestionIds || [],
+          examId: result.examId,
+          examTitle: result.examTitle,
+          questionCount: result.questionCount,
+          errorMessage: row.error_message || undefined,
+          created_at: row.created_at,
+          updated_at: row.updated_at,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '获取任务详情失败' });
     }
   });
 
@@ -872,51 +1334,11 @@ async function startServer() {
         return;
       }
 
-      const admin = getAdminSupabase();
-      const { data: rows, error } = await admin
-        .from('wrong_questions')
-        .select('*, questions(knowledge_point, stem, q_type)')
-        .eq('user_id', req.authUser!.id)
-        .in('id', wrongQuestionIds);
-
-      if (error || !rows || rows.length === 0) {
-        res.status(404).json({ error: '未找到选中的错题记录。' });
-        return;
-      }
-
-      const targetSubject = rows[0].subject as '数学一' | '英语一' | '408';
-      const points = Array.from(
-        new Set(
-          rows.map((r) => (r.questions as { knowledge_point?: string } | null)?.knowledge_point || r.unit_tag || '高频错题')
-        )
-      ).join('、');
-
-      const extraGuidance = rows
-        .map(
-          (r, i) =>
-            `错题 ${i + 1}（考点：${(r.questions as { knowledge_point?: string } | null)?.knowledge_point || ''}，错因：${r.error_reason}）：\n原题：${((r.questions as { stem?: string } | null)?.stem || '').slice(0, 260)}`
-        )
-        .join('\n\n');
-
-      const generated = await generateExamWorkflow({
+      const generated = await executeRepracticeWorkflow({
         userId: req.authUser!.id,
-        subject: targetSubject,
-        units: points,
-        durationMin: Math.max(30, rows.length * 15),
-        difficulty: '强化',
-        questionCount: Math.min(10, Math.max(3, rows.length * 2)),
-        useWeb: true,
-        mode: '错题重练',
+        wrongQuestionIds: wrongQuestionIds.map(String),
         providerChoice: sanitizeProvider(providerChoice),
-        extraGuidance: `请针对以下学生历史错题与易错根因，设计“同源考点变式题”，改变题设条件或设问角度以检验是否真正掌握：\n${extraGuidance}`,
       });
-
-      // Mark selected wrong questions as 已重练
-      await admin
-        .from('wrong_questions')
-        .update({ mastery_status: '已重练' })
-        .eq('user_id', req.authUser!.id)
-        .in('id', wrongQuestionIds);
 
       res.json(generated);
     } catch (err) {
@@ -976,7 +1398,7 @@ async function startServer() {
     }
   });
 
-  // Manual Wrong Question Entry (supports text, LaTeX, photo attachment, or file-parsed stem)
+  // Manual Wrong Question Entry (zero-answer entry supported; optional thoughtProcess triggers AI diagnosis & auto-tagging)
   app.post('/api/wrong-questions/manual', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const {
@@ -988,6 +1410,8 @@ async function startServer() {
         answer,
         analysis,
         errorReason,
+        thoughtProcess,
+        providerChoice,
         imageBase64,
         mimeType,
       } = req.body as {
@@ -999,6 +1423,8 @@ async function startServer() {
         answer?: string;
         analysis?: string;
         errorReason?: string;
+        thoughtProcess?: string;
+        providerChoice?: unknown;
         imageBase64?: string;
         mimeType?: string;
       };
@@ -1015,12 +1441,44 @@ async function startServer() {
         return;
       }
 
-      const cleanKnowledge = String(knowledgePoint || unitTag || '手动录入考点').trim().slice(0, 80);
+      let cleanKnowledge = String(knowledgePoint || unitTag || '手动录入考点').trim().slice(0, 80);
       const cleanUnit = String(unitTag || cleanKnowledge || '手动录入').trim().slice(0, 80);
-      const cleanAnswer = String(answer || '待补充参考答案').trim();
-      const cleanAnalysis = String(analysis || '手动录入错题，建议结合教辅与变式重练复盘。').trim();
-      const cleanReason = String(errorReason || '手动录入重点复盘').trim().slice(0, 60);
+      const cleanAnswer = String(answer || '').trim() || '纸质作答 / 待核对参考答案';
+      const cleanAnalysis =
+        String(analysis || '').trim() || '手动录入错题，建议补充解题思路调用 AI 诊断或直接生成同源变式重练。';
+      let cleanReason = String(errorReason || '重点复盘').trim().slice(0, 60);
+      const cleanThought = String(thoughtProcess || '').trim();
       const cleanQType = String(qType || '综合题').trim().slice(0, 24);
+
+      let aiFeedbackBlock = `【手动录入错题】\n考点：${cleanKnowledge}\n错因归类：${cleanReason}`;
+      let diagnosisPitfall = `手动录入错题（${cleanReason}）：${cleanStem.slice(0, 90)}`;
+
+      if (cleanThought) {
+        try {
+          const diag = await diagnoseWrongThought({
+            subject: subj,
+            stem: cleanStem,
+            answer: cleanAnswer,
+            analysis: cleanAnalysis,
+            knowledgePoint: cleanKnowledge,
+            thoughtProcess: cleanThought,
+            providerChoice: sanitizeProvider(providerChoice),
+          });
+          if (!errorReason || errorReason === '重点复盘' || errorReason === '手动录入重点复盘') {
+            cleanReason = diag.errorCategory || cleanReason;
+          }
+          if (!knowledgePoint && diag.refinedKnowledgePoint) {
+            cleanKnowledge = diag.refinedKnowledgePoint;
+          }
+          aiFeedbackBlock = [
+            `【我的解题思路与错误过程】\n${cleanThought}`,
+            `【AI 思路诊断与纠偏（${diag.usedProvider} · 分类：${cleanReason}）】\n${diag.feedback}`,
+          ].join('\n\n');
+          diagnosisPitfall = `[${cleanReason}] ${diag.pitfallNote || cleanThought.slice(0, 80)}`;
+        } catch {
+          aiFeedbackBlock = `【我的解题思路与错误过程】\n${cleanThought}\n\n【说明】错题已归档，可随时在错题卡片中点击「AI 诊断与归类」补充分析。`;
+        }
+      }
 
       const admin = getAdminSupabase();
 
@@ -1103,25 +1561,40 @@ async function startServer() {
         if (!upErr) storedImagePath = filePath;
       }
 
-      const { data: wrongRow, error: wErr } = await admin
+      const baseInsertPayload = {
+        user_id: req.authUser!.id,
+        question_id: insertedQuestion.id,
+        subject: subj,
+        unit_tag: cleanUnit,
+        user_image_path: storedImagePath,
+        score: 0,
+        max_score: 10,
+        ai_feedback: aiFeedbackBlock,
+        error_reason: cleanReason,
+        mastery_status: '待巩固' as const,
+      };
+
+      let wrongRow = null;
+      const firstInsert = await admin
         .from('wrong_questions')
-        .insert({
-          user_id: req.authUser!.id,
-          question_id: insertedQuestion.id,
-          subject: subj,
-          unit_tag: cleanUnit,
-          user_image_path: storedImagePath,
-          score: 0,
-          max_score: 10,
-          ai_feedback: `【手动录入错题】\n考点：${cleanKnowledge}\n错因归类：${cleanReason}`,
-          error_reason: cleanReason,
-          mastery_status: '待巩固',
-        })
+        .insert({ ...baseInsertPayload, thought_process: cleanThought })
         .select()
         .single();
 
-      if (wErr || !wrongRow) {
-        throw new Error(wErr?.message || '写入错题本失败');
+      if (firstInsert.error && firstInsert.error.message.includes('thought_process')) {
+        const retryInsert = await admin
+          .from('wrong_questions')
+          .insert(baseInsertPayload)
+          .select()
+          .single();
+        if (retryInsert.error || !retryInsert.data) {
+          throw new Error(retryInsert.error?.message || '写入错题本失败');
+        }
+        wrongRow = retryInsert.data;
+      } else if (firstInsert.error || !firstInsert.data) {
+        throw new Error(firstInsert.error?.message || '写入错题本失败');
+      } else {
+        wrongRow = firstInsert.data;
       }
 
       await upsertWeakPoint({
@@ -1129,7 +1602,7 @@ async function startServer() {
         subject: subj,
         subModule: cleanUnit,
         knowledgePoint: cleanKnowledge,
-        pitfallNote: `手动录入错题（${cleanReason}）：${cleanStem.slice(0, 90)}`,
+        pitfallNote: diagnosisPitfall,
         deltaMastery: -8,
       });
 
@@ -1139,7 +1612,7 @@ async function startServer() {
     }
   });
 
-  // Bulk Mark Questions from Generated Exam Paper into Wrong Book
+  // Bulk Mark Questions from Generated Exam Paper / Grader into Wrong Book (zero-answer required)
   app.post('/api/wrong-questions/bulk-from-exam', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const { examId, questionIds, errorReason } = req.body as {
@@ -1186,7 +1659,7 @@ async function startServer() {
 
       const existingSet = new Set((existingRows || []).map((r) => r.question_id));
       const toInsert = questions.filter((q) => !existingSet.has(q.id));
-      const cleanReason = String(errorReason || '试卷批量标记重点复盘').trim().slice(0, 60);
+      const cleanReason = String(errorReason || '纸质作答直接标错').trim().slice(0, 60);
 
       if (toInsert.length > 0) {
         const rows = toInsert.map((q) => ({
@@ -1197,7 +1670,7 @@ async function startServer() {
           user_image_path: '',
           score: 0,
           max_score: Number(q.score_points) || 10,
-          ai_feedback: `【从试卷《${exam.title}》第 ${q.q_num} 题批量加入错题本】\n考查重点：${q.knowledge_point || exam.units}\n标记说明：${cleanReason}`,
+          ai_feedback: `【已从试卷《${exam.title}》第 ${q.q_num} 题一键加入（免填答案）】\n考查重点：${q.knowledge_point || exam.units}\n可在错题本卡片中补充你的「解题思路与错误过程」获取 AI 诊断与自动归类。`,
           error_reason: cleanReason,
           mastery_status: '待巩固',
         }));
@@ -1213,7 +1686,7 @@ async function startServer() {
             subject: exam.subject,
             subModule: exam.units || '阶段测验',
             knowledgePoint: q.knowledge_point || '核心考点',
-            pitfallNote: `从试卷《${exam.title}》第 ${q.q_num} 题手动标记待巩固（${cleanReason}）`,
+            pitfallNote: `从试卷《${exam.title}》第 ${q.q_num} 题直接标错待巩固（${cleanReason}）`,
             deltaMastery: -8,
           });
         }
@@ -1436,6 +1909,7 @@ async function startServer() {
         theme_color: '#4F46E5',
         background_color: '#FAF9F6',
         display: 'standalone',
+        display_override: ['standalone', 'minimal-ui'],
         orientation: 'any',
         start_url: '/',
         scope: '/',

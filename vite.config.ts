@@ -22,6 +22,7 @@ export default defineConfig(() => {
           theme_color: '#4F46E5',
           background_color: '#FAF9F6',
           display: 'standalone',
+          display_override: ['standalone', 'minimal-ui'],
           orientation: 'any',
           start_url: '/',
           scope: '/',

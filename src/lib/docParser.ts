@@ -445,8 +445,8 @@ export async function extractDocumentInBrowser(
     };
 
     try {
-      // Phase 1: Parallel native text extraction (batches of 20 pages)
-      const TEXT_BATCH_SIZE = 20;
+      // Phase 1: Parallel native text extraction (batches of 30 pages)
+      const TEXT_BATCH_SIZE = 30;
       let extractedTargetCount = 0;
       let digitalPageCount = 0;
       let sumTargetChars = 0;

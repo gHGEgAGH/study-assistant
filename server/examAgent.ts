@@ -202,10 +202,18 @@ export async function generateExamWorkflow(params: {
   // Special path: 错题回顾 (Review & Re-do Historical Wrong Questions)
   // ---------------------------------------------------------------------------
   let reviewGuidance = params.extraGuidance || '';
+  const trimmedUnits = String(params.units || '').trim();
+  const isFullLibraryScope =
+    params.mode === '全书考核' ||
+    !trimmedUnits ||
+    trimmedUnits === '全书（已入库全部内容）' ||
+    trimmedUnits === '全书范围（默认全书）';
   let resolvedUnits =
     params.mode === '全书考核'
       ? FULL_BOOK_SCOPE_DESC[params.subject]
-      : params.units;
+      : isFullLibraryScope
+      ? '全书（已入库全部内容）'
+      : trimmedUnits;
 
   if (params.mode === '全书考核') {
     const fullBookSpec =
@@ -398,15 +406,14 @@ export async function generateExamWorkflow(params: {
     .filter(Boolean);
 
   const rawChunks = (chunkRows || []) as ChunkRow[];
-  const relevantChunks =
-    params.mode === '全书考核'
-      ? sampleDiverseBookChunks(rawChunks, 16)
-      : rankRelevantChunks(
-          rawChunks,
-          `${params.subject} ${resolvedUnits} ${reviewGuidance}`,
-          unitTags,
-          10
-        );
+  const relevantChunks = isFullLibraryScope
+    ? sampleDiverseBookChunks(rawChunks, 16)
+    : rankRelevantChunks(
+        rawChunks,
+        `${params.subject} ${resolvedUnits} ${reviewGuidance}`,
+        unitTags,
+        10
+      );
 
   const ragContext =
     relevantChunks.length > 0
@@ -421,10 +428,9 @@ export async function generateExamWorkflow(params: {
   let webSummary = '';
   let webSources: WebReferenceItem[] = [];
   if (params.useWeb) {
-    const webQueryTopic =
-      params.mode === '全书考核'
-        ? `${params.subject} 考研真题 命题规律 考点分值分布`
-        : resolvedUnits;
+    const webQueryTopic = isFullLibraryScope
+      ? `${params.subject} 考研真题 命题规律 考点分值分布`
+      : resolvedUnits;
     const webRes = await searchKaoyanRefs(params.subject, webQueryTopic, 'exam_style');
     webSummary = webRes.summary;
     webSources = webRes.sources;

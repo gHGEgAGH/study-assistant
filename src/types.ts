@@ -94,9 +94,24 @@ export interface WrongQuestionRecord {
   max_score: number;
   ai_feedback: string;
   error_reason: string;
+  thought_process?: string;
   mastery_status: MasteryStatus;
   created_at: string;
   questions?: QuestionRecord;
+}
+
+export interface BackgroundJobRecord {
+  id: string;
+  job_type: 'repractice';
+  status: 'running' | 'done' | 'error';
+  title: string;
+  wrongQuestionIds?: string[];
+  examId?: string;
+  examTitle?: string;
+  questionCount?: number;
+  errorMessage?: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface WeakPointRecord {

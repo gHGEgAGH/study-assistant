@@ -55,6 +55,7 @@ interface ExamGeneratorTabProps {
   onExamCreated: (exam: ExamRecord, questions: QuestionRecord[]) => void;
   onDeleteExam: (examId: string) => Promise<void>;
   onMarkedWrongQuestions?: () => Promise<void>;
+  onGoToGrader?: () => void;
 }
 
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
@@ -167,12 +168,13 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   onExamCreated,
   onDeleteExam,
   onMarkedWrongQuestions,
+  onGoToGrader,
 }) => {
   const paperRef = useRef<HTMLElement>(null);
 
   // Exam Generation States
   const [subject, setSubject] = useState<Subject>('数学一');
-  const [units, setUnits] = useState('导数概念、中值定理与泰勒公式');
+  const [units, setUnits] = useState('');
   const [selectedMaterialIds, setSelectedMaterialIds] = useState<string[]>([]);
   const [mode, setMode] = useState<ExamMode>('单元测验');
   const [difficulty, setDifficulty] = useState<ExamDifficulty>('强化');
@@ -198,6 +200,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   );
   const [selectedMarkQuestionIds, setSelectedMarkQuestionIds] = useState<string[]>([]);
   const [markingWrongs, setMarkingWrongs] = useState(false);
+  const [quickMarkingId, setQuickMarkingId] = useState<string | null>(null);
   const [markNotice, setMarkNotice] = useState('');
   const [markError, setMarkError] = useState('');
   const [exportingPdf, setExportingPdf] = useState(false);
@@ -439,14 +442,14 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
           body: JSON.stringify({
             examId: activeExam.id,
             questionIds: selectedMarkQuestionIds,
-            errorReason: '试卷批量标记重点复盘',
+            errorReason: '纸质作答直接标错',
           }),
         }
       );
       setSelectedMarkQuestionIds([]);
       setMarkNotice(
         res.addedCount > 0
-          ? `已将 ${res.addedCount} 道题加入错题本（自动带出科目与考点标签）${
+          ? `已将 ${res.addedCount} 道题免填答案直接加入错题本（自动带出科目与考点标签）${
               res.skippedCount > 0 ? `，跳过 ${res.skippedCount} 道已存在错题` : ''
             }。`
           : `选中的 ${res.skippedCount} 道题此前已存在于错题本中。`
@@ -458,6 +461,40 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       setMarkError(err instanceof Error ? err.message : '批量加入错题本失败');
     } finally {
       setMarkingWrongs(false);
+    }
+  };
+
+  const handleQuickMarkSingleQuestion = async (questionId: string, qNum: number) => {
+    if (!activeExam) return;
+    setQuickMarkingId(questionId);
+    setMarkError('');
+    setMarkNotice('');
+    try {
+      const res = await apiFetch<{ addedCount: number; skippedCount: number }>(
+        '/api/wrong-questions/bulk-from-exam',
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            examId: activeExam.id,
+            questionIds: [questionId],
+            errorReason: '纸质作答直接标错',
+          }),
+        }
+      );
+      setSelectedMarkQuestionIds((prev) => prev.filter((id) => id !== questionId));
+      setMarkNotice(
+        res.addedCount > 0
+          ? `第 ${qNum} 题已免填答案直接加入错题本，可在「错题本」中补充解题思路获取 AI 诊断。`
+          : `第 ${qNum} 题此前已收录在错题本中。`
+      );
+      if (onMarkedWrongQuestions) {
+        await onMarkedWrongQuestions();
+      }
+    } catch (err) {
+      setMarkError(err instanceof Error ? err.message : '加入错题本失败');
+    } finally {
+      setQuickMarkingId(null);
     }
   };
 
@@ -654,17 +691,16 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
             {mode !== '全书考核' && (
               <div className="space-y-2">
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  考查单元与核心考点范围{mode === '错题回顾' ? '（选填）' : ''}
+                  考查单元与核心考点范围（选填，留空默认按全书已入库全部内容）
                 </label>
                 <input
                   type="text"
-                  required={mode !== '错题回顾'}
                   value={units}
                   onChange={(e) => setUnits(e.target.value)}
                   placeholder={
                     mode === '错题回顾'
-                      ? '可选：留空则覆盖所选历史错题考点'
-                      : '例如：线性表与栈队列 / 中值定理与积分 / 阅读主旨与推理题'
+                      ? '选填：留空则覆盖所选历史错题考点'
+                      : '留空即默认覆盖全书已入库全部内容；填写后可限定具体单元如：中值定理 / 线性表与栈'
                   }
                   className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
                 />
@@ -1109,6 +1145,17 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                 <Printer className="w-3.5 h-3.5 shrink-0" />
                 <span>桌面打印</span>
               </button>
+
+              {onGoToGrader && (
+                <button
+                  type="button"
+                  onClick={onGoToGrader}
+                  className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+                >
+                  <PenLine className="w-3.5 h-3.5 shrink-0 text-[var(--accent-text)]" />
+                  <span>作答批改</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1225,22 +1272,38 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               <div className="flex-1 min-w-0">
                                 <MathText content={q.stem} className="text-[15px]" />
                               </div>
-                              <label
-                                title="勾选此题批量加入错题本"
-                                className={`no-print pdf-exclude shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors select-none ${
-                                  isMarked
-                                    ? 'border-amber-500/50 bg-amber-500/12 text-amber-800 dark:text-amber-300 font-medium'
-                                    : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
-                                }`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={isMarked}
-                                  onChange={() => toggleMarkQuestion(q.id)}
-                                  className="rounded border-[var(--border-strong)] accent-amber-600"
-                                />
-                                <span className="hidden sm:inline">错题</span>
-                              </label>
+                              <div className="no-print pdf-exclude shrink-0 flex items-center gap-1.5">
+                                <label
+                                  title="勾选多道题批量加入错题本（免填答案）"
+                                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors select-none ${
+                                    isMarked
+                                      ? 'border-amber-500/50 bg-amber-500/12 text-amber-800 dark:text-amber-300 font-medium'
+                                      : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isMarked}
+                                    onChange={() => toggleMarkQuestion(q.id)}
+                                    className="rounded border-[var(--border-strong)] accent-amber-600"
+                                  />
+                                  <span className="hidden sm:inline">多选</span>
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={quickMarkingId === q.id}
+                                  onClick={() => handleQuickMarkSingleQuestion(q.id, q.q_num)}
+                                  title="免填答案，直接将本题加入错题本"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 text-[11px] font-medium transition-colors"
+                                >
+                                  {quickMarkingId === q.id ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <BookmarkPlus className="w-3 h-3" />
+                                  )}
+                                  <span className="hidden sm:inline">标错本</span>
+                                </button>
+                              </div>
                             </div>
 
                             {/* Options: Clickable cards on screen, clean plain choices on print/PDF */}

@@ -87,9 +87,12 @@ CREATE TABLE IF NOT EXISTS public.wrong_questions (
   max_score NUMERIC(5,1) NOT NULL DEFAULT 10,
   ai_feedback TEXT NOT NULL,
   error_reason TEXT NOT NULL DEFAULT '概念理解偏差',
+  thought_process TEXT NOT NULL DEFAULT '',
   mastery_status TEXT NOT NULL DEFAULT '待巩固' CHECK (mastery_status IN ('待巩固', '已重练', '已掌握')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.wrong_questions ADD COLUMN IF NOT EXISTS thought_process TEXT NOT NULL DEFAULT '';
 
 -- 6. 分科薄弱知识点长期记忆表 (weak_points)
 CREATE TABLE IF NOT EXISTS public.weak_points (
@@ -116,6 +119,20 @@ CREATE TABLE IF NOT EXISTS public.grading_drafts (
   UNIQUE(user_id, exam_id)
 );
 
+-- 8. 后台异步任务持久化表 (background_jobs，支持变式重练卷等刷新不中断)
+CREATE TABLE IF NOT EXISTS public.background_jobs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  job_type TEXT NOT NULL DEFAULT 'repractice',
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done', 'error')),
+  title TEXT NOT NULL DEFAULT '',
+  payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  result_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  error_message TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- 索引优化
 CREATE INDEX IF NOT EXISTS idx_materials_user_subject ON public.materials(user_id, subject);
 CREATE INDEX IF NOT EXISTS idx_chunks_user_subject ON public.material_chunks(user_id, subject);
@@ -124,6 +141,7 @@ CREATE INDEX IF NOT EXISTS idx_questions_exam_num ON public.questions(exam_id, q
 CREATE INDEX IF NOT EXISTS idx_wrong_user_status ON public.wrong_questions(user_id, subject, mastery_status);
 CREATE INDEX IF NOT EXISTS idx_weak_user_subject ON public.weak_points(user_id, subject, mastery_score);
 CREATE INDEX IF NOT EXISTS idx_grading_drafts_user_exam ON public.grading_drafts(user_id, exam_id);
+CREATE INDEX IF NOT EXISTS idx_background_jobs_user_created ON public.background_jobs(user_id, created_at DESC);
 
 -- 启用行级安全策略 (Row Level Security) 确保多账号严格隔离
 ALTER TABLE public.materials ENABLE ROW LEVEL SECURITY;
@@ -133,6 +151,7 @@ ALTER TABLE public.questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wrong_questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.weak_points ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.grading_drafts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.background_jobs ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "materials_user_isolation" ON public.materials;
 CREATE POLICY "materials_user_isolation" ON public.materials
@@ -162,7 +181,11 @@ DROP POLICY IF EXISTS "grading_drafts_user_isolation" ON public.grading_drafts;
 CREATE POLICY "grading_drafts_user_isolation" ON public.grading_drafts
   FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
--- 8. 私有 Storage 存储桶（存放手写答题卡照片、难题截图与自定义 PWA 图标）
+DROP POLICY IF EXISTS "background_jobs_user_isolation" ON public.background_jobs;
+CREATE POLICY "background_jobs_user_isolation" ON public.background_jobs
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 9. 私有 Storage 存储桶（存放手写答题卡照片、难题截图与自定义 PWA 图标）
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'kaoyan-uploads',

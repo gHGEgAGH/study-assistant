@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   Camera,
   Check,
   CheckCircle2,
@@ -132,6 +133,8 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
 
   const [compressingImage, setCompressingImage] = useState(false);
   const [grading, setGrading] = useState(false);
+  const [markingWrong, setMarkingWrong] = useState(false);
+  const [markFeedback, setMarkFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [batchProgress, setBatchProgress] = useState('');
   const [batchErrors, setBatchErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
@@ -493,7 +496,46 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     setResultsByQ({});
     setCheckedIds([]);
     setBatchErrors({});
+    setMarkFeedback(null);
     setError('');
+  };
+
+  const handleQuickMarkWrong = async (questionIds: string[]) => {
+    if (!activeExam || questionIds.length === 0) return;
+    setMarkingWrong(true);
+    setMarkFeedback(null);
+    setError('');
+    try {
+      const res = await apiFetch<{ addedCount: number; skippedCount: number }>(
+        '/api/wrong-questions/bulk-from-exam',
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            examId: activeExam.id,
+            questionIds,
+            errorReason: '纸质作答直接标错',
+          }),
+        }
+      );
+      await onGradedSuccess();
+      setMarkFeedback({
+        type: 'ok',
+        text:
+          res.addedCount > 0
+            ? `已将 ${res.addedCount} 道题免填答案直接加入错题本（可在错题本补充解题思路获取 AI 诊断）${
+                res.skippedCount > 0 ? `，跳过 ${res.skippedCount} 道已存在错题` : ''
+              }。`
+            : `所选题目此前已存在于错题本中。`,
+      });
+    } catch (err) {
+      setMarkFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : '直接加入错题本失败',
+      });
+    } finally {
+      setMarkingWrong(false);
+    }
   };
 
   const batchSummary = useMemo(() => {
@@ -598,7 +640,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
                 <span className="font-medium text-[var(--text-secondary)]">
                   试卷题号导航（已作答 {answeredQuestionIds.length}/{activeQuestions.length} · 已勾 {checkedIds.length}）
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setCheckedIds(answeredQuestionIds)}
@@ -608,13 +650,23 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
                     勾选已答题目
                   </button>
                   {checkedIds.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setCheckedIds([])}
-                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                    >
-                      清空勾选
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={markingWrong}
+                        onClick={() => handleQuickMarkWrong(checkedIds)}
+                        className="text-amber-700 dark:text-amber-300 hover:underline font-medium disabled:opacity-50"
+                      >
+                        勾选免填标错本 ({checkedIds.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCheckedIds([])}
+                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        清空勾选
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -685,13 +737,28 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
 
           {currentQuestion && (
             <div className="p-4 sm:p-5 rounded-xl academic-subtle space-y-4">
-              <div className="text-xs text-[var(--text-muted)] flex items-center justify-between gap-2">
+              <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center justify-between gap-2">
                 <span>
                   第 {currentQuestion.q_num} 题 · {currentQuestion.knowledge_point}
                 </span>
-                <span className="font-mono tabular-nums shrink-0">
-                  满分 {currentQuestion.score_points} 分
-                </span>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="font-mono tabular-nums">
+                    满分 {currentQuestion.score_points} 分
+                  </span>
+                  <button
+                    type="button"
+                    disabled={markingWrong}
+                    onClick={() => handleQuickMarkWrong([currentQuestion.id])}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 text-[11px] font-medium transition-colors"
+                  >
+                    {markingWrong ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <BookmarkPlus className="w-3 h-3" />
+                    )}
+                    免填答案加入错题本
+                  </button>
+                </div>
               </div>
               <MathText content={currentQuestion.stem} className="text-[15px]" />
               {Array.isArray(currentQuestion.options_json) &&
@@ -852,6 +919,18 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
               </div>
             )}
           </div>
+
+          {markFeedback && (
+            <div
+              className={`p-3.5 rounded-xl border text-xs leading-relaxed ${
+                markFeedback.type === 'ok'
+                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-500/10 border-red-500/25 text-red-600 dark:text-red-400'
+              }`}
+            >
+              {markFeedback.text}
+            </div>
+          )}
 
           {error && (
             <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 leading-relaxed">

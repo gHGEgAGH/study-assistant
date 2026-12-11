@@ -1,20 +1,59 @@
+export interface ApiFetchOptions extends RequestInit {
+  compressBody?: boolean;
+}
+
+async function maybeCompressJsonBody(
+  body: BodyInit | null | undefined,
+  shouldCompress: boolean | undefined
+): Promise<{ body: BodyInit | undefined; compressed: boolean }> {
+  if (
+    !shouldCompress ||
+    typeof body !== 'string' ||
+    body.length <= 16384 ||
+    typeof CompressionStream === 'undefined'
+  ) {
+    return { body: body ?? undefined, compressed: false };
+  }
+
+  try {
+    const stream = new Blob([body]).stream().pipeThrough(new CompressionStream('gzip'));
+    const buffer = await new Response(stream).arrayBuffer();
+    if (buffer.byteLength > 0 && buffer.byteLength < body.length) {
+      return { body: new Uint8Array(buffer), compressed: true };
+    }
+  } catch {
+    // Transparently fall back to plain JSON string
+  }
+  return { body, compressed: false };
+}
+
 export async function apiFetch<T>(
   path: string,
   token: string,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers || {});
+  const { compressBody, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
+  if (!(fetchOptions.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
+  }
+
+  const { body: preparedBody, compressed } = await maybeCompressJsonBody(
+    fetchOptions.body,
+    compressBody
+  );
+  if (compressed) {
+    headers.set('Content-Encoding', 'gzip');
   }
 
   let res: Response;
   try {
     res = await fetch(path, {
-      ...options,
+      ...fetchOptions,
+      body: preparedBody,
       headers,
     });
   } catch {

@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   BookMarked,
+  BrainCircuit,
   Camera,
   Eye,
   FileText,
   Loader2,
+  MoreHorizontal,
   PenLine,
   Plus,
   RefreshCw,
@@ -13,11 +15,9 @@ import {
   X,
 } from 'lucide-react';
 import {
-  ExamRecord,
   MasteryStatus,
   ProviderChoice,
   PublicConfig,
-  QuestionRecord,
   Subject,
   WrongQuestionRecord,
 } from '../types';
@@ -30,24 +30,51 @@ interface WrongBookTabProps {
   token: string;
   config: PublicConfig;
   wrongQuestions: WrongQuestionRecord[];
+  runningRepractice?: boolean;
   onRefreshWrongBook: () => Promise<void>;
   onRefreshWeakPoints?: () => Promise<void>;
-  onVariantExamGenerated: (exam: ExamRecord, questions: QuestionRecord[]) => void;
+  onStartBackgroundRepractice: (
+    wrongQuestionIds: string[],
+    providerChoice: ProviderChoice
+  ) => Promise<boolean>;
   onGoToGradeTab?: () => void;
 }
 
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
 const SUBJECT_FILTERS: Array<'全部' | Subject> = ['全部', '数学一', '英语一', '408'];
 const STATUS_FILTERS: Array<'全部' | MasteryStatus> = ['全部', '待巩固', '已重练', '已掌握'];
-const ERROR_REASONS = [
+const CATEGORY_FILTERS = [
+  '全部',
   '概念混淆',
   '计算失误',
+  '边界遗漏',
   '审题偏差',
-  '代码边界遗漏',
   '步骤缺失',
+  '方法低效',
+  '知识盲区',
+] as const;
+
+const EDITABLE_CATEGORIES = [
+  '概念混淆',
+  '计算失误',
+  '边界遗漏',
+  '审题偏差',
+  '步骤缺失',
+  '方法低效',
+  '知识盲区',
+  '纸质作答直接标错',
   '手动录入重点复盘',
 ];
-const QUESTION_TYPES = ['综合题', '选择题', '填空题', '计算解答题', '证明题', '算法代码题', '英语阅读/写作'];
+
+const QUESTION_TYPES = [
+  '综合题',
+  '选择题',
+  '填空题',
+  '计算解答题',
+  '证明题',
+  '算法代码题',
+  '英语阅读/写作',
+];
 
 const SUBJECT_BADGE: Record<Subject, string> = {
   '数学一': 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25',
@@ -55,32 +82,51 @@ const SUBJECT_BADGE: Record<Subject, string> = {
   '408': 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25',
 };
 
+function extractInitialThoughtProcess(item: WrongQuestionRecord): string {
+  if (item.thought_process && item.thought_process.trim()) {
+    return item.thought_process.trim();
+  }
+  const match = (item.ai_feedback || '').match(
+    /【我的解题思路与错误过程】\s*([\s\S]*?)(?:\n\n【AI 思路诊断与纠偏】|$)/
+  );
+  return match?.[1]?.trim() || '';
+}
+
 export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   token,
   config,
   wrongQuestions,
+  runningRepractice = false,
   onRefreshWrongBook,
   onRefreshWeakPoints,
-  onVariantExamGenerated,
+  onStartBackgroundRepractice,
   onGoToGradeTab,
 }) => {
   const [subjectFilter, setSubjectFilter] = useState<'全部' | Subject>('全部');
   const [statusFilter, setStatusFilter] = useState<'全部' | MasteryStatus>('全部');
+  const [categoryFilter, setCategoryFilter] = useState<string>('全部');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [generating, setGenerating] = useState(false);
-  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
+  const [startingRepractice, setStartingRepractice] = useState(false);
+  const [updatingItemId, setUpdatingItemId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Manual Wrong Entry Modal States
+  // Thought-process AI diagnosis states (per card)
+  const [openThoughtIds, setOpenThoughtIds] = useState<Record<string, boolean>>({});
+  const [thoughtDrafts, setThoughtDrafts] = useState<Record<string, string>>({});
+  const [diagnosingId, setDiagnosingId] = useState<string | null>(null);
+
+  // Manual Wrong Entry Modal States (Zero-Answer supported + Thought Process)
   const [showManualModal, setShowManualModal] = useState(false);
   const [manualSubject, setManualSubject] = useState<Subject>('数学一');
   const [manualUnitTag, setManualUnitTag] = useState('');
   const [manualKnowledgePoint, setManualKnowledgePoint] = useState('');
   const [manualQType, setManualQType] = useState('综合题');
-  const [manualErrorReason, setManualErrorReason] = useState('手动录入重点复盘');
+  const [manualErrorReason, setManualErrorReason] = useState('纸质作答直接标错');
   const [manualStem, setManualStem] = useState('');
+  const [manualThoughtProcess, setManualThoughtProcess] = useState('');
   const [manualAnswer, setManualAnswer] = useState('');
   const [manualAnalysis, setManualAnalysis] = useState('');
   const [manualPreviewLatex, setManualPreviewLatex] = useState(false);
@@ -93,11 +139,17 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [manualError, setManualError] = useState('');
   const [manualHint, setManualHint] = useState('');
 
-  const filtered = wrongQuestions.filter((item) => {
-    if (subjectFilter !== '全部' && item.subject !== subjectFilter) return false;
-    if (statusFilter !== '全部' && item.mastery_status !== statusFilter) return false;
-    return true;
-  });
+  const filtered = useMemo(() => {
+    return wrongQuestions.filter((item) => {
+      if (subjectFilter !== '全部' && item.subject !== subjectFilter) return false;
+      if (statusFilter !== '全部' && item.mastery_status !== statusFilter) return false;
+      if (categoryFilter !== '全部') {
+        const reason = item.error_reason || '';
+        if (!reason.includes(categoryFilter)) return false;
+      }
+      return true;
+    });
+  }, [wrongQuestions, subjectFilter, statusFilter, categoryFilter]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
@@ -105,8 +157,15 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
     );
   };
 
+  const selectUnmasteredVisible = () => {
+    const candidates = filtered.filter((w) => w.mastery_status !== '已掌握').map((w) => w.id);
+    setSelectedIds(candidates.length > 0 ? candidates : filtered.map((w) => w.id));
+    setMobileMenuOpen(false);
+  };
+
   const handleStatusChange = async (id: string, status: MasteryStatus) => {
-    setUpdatingStatusId(id);
+    setUpdatingItemId(id);
+    setError('');
     try {
       await apiFetch(`/api/wrong-questions/${id}`, token, {
         method: 'PATCH',
@@ -116,33 +175,82 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新状态失败');
     } finally {
-      setUpdatingStatusId(null);
+      setUpdatingItemId(null);
     }
   };
 
-  const handleGenerateRepractice = async () => {
-    if (selectedIds.length === 0) return;
-    setGenerating(true);
+  const handleCategoryChange = async (id: string, errorReason: string) => {
+    setUpdatingItemId(id);
     setError('');
     try {
-      const res = await apiFetch<{ exam: ExamRecord; questions: QuestionRecord[] }>(
-        '/api/wrong-questions/repractice',
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            wrongQuestionIds: selectedIds,
-            providerChoice,
-          }),
-        }
-      );
-      setSelectedIds([]);
+      await apiFetch(`/api/wrong-questions/${id}`, token, {
+        method: 'PATCH',
+        body: JSON.stringify({ error_reason: errorReason }),
+      });
       await onRefreshWrongBook();
-      onVariantExamGenerated(res.exam, res.questions);
+      setNotice(`已更新错因分类为「${errorReason}」。`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '生成变式重练卷失败');
+      setError(err instanceof Error ? err.message : '修改错因分类失败');
     } finally {
-      setGenerating(false);
+      setUpdatingItemId(null);
+    }
+  };
+
+  const handleDiagnoseThought = async (item: WrongQuestionRecord) => {
+    const draft = (thoughtDrafts[item.id] ?? extractInitialThoughtProcess(item)).trim();
+    if (draft.length < 3) {
+      setError('请至少输入几句你的解题思路、卡壳点或计算过程后再提交诊断。');
+      return;
+    }
+    setDiagnosingId(item.id);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{
+        diagnosis: {
+          feedback: string;
+          errorCategory: string;
+          pitfallNote: string;
+          refinedKnowledgePoint: string;
+          usedProvider: string;
+        };
+      }>(`/api/wrong-questions/${item.id}/diagnose`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          thoughtProcess: draft,
+          providerChoice,
+        }),
+      });
+      setOpenThoughtIds((prev) => ({ ...prev, [item.id]: true }));
+      setNotice(
+        `AI 思路诊断完成，已自动归类为「${res.diagnosis?.errorCategory || '重点复盘'}」并沉淀避坑记忆。`
+      );
+      await Promise.all([
+        onRefreshWrongBook(),
+        onRefreshWeakPoints ? onRefreshWeakPoints() : Promise.resolve(),
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI 思路诊断失败');
+    } finally {
+      setDiagnosingId(null);
+    }
+  };
+
+  const handleStartRepracticeJob = async () => {
+    if (selectedIds.length === 0) return;
+    setStartingRepractice(true);
+    setError('');
+    setMobileMenuOpen(false);
+    try {
+      const ok = await onStartBackgroundRepractice(selectedIds, providerChoice);
+      if (ok) {
+        setSelectedIds([]);
+        setNotice('同源变式重练卷已提交后台异步生成，可自由切换页面，完成后顶部会自动提醒并支持一键跳转。');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '启动后台变式卷生成失败');
+    } finally {
+      setStartingRepractice(false);
     }
   };
 
@@ -197,7 +305,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       if (extracted.analysis && !manualAnalysis.trim()) {
         setManualAnalysis(extracted.analysis);
       }
-      setManualHint(`已完成识图提取（${extracted.usedProvider || 'Vision'}），你可以核对编辑下方公式与题干后保存。`);
+      setManualHint(`已完成识图提取（${extracted.usedProvider || 'Vision'}），如为纸质做题可免填答案，直接补充思路或保存即可。`);
     } catch (err) {
       setManualError(
         err instanceof Error
@@ -264,20 +372,28 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
           stem: manualStem.trim(),
           answer: manualAnswer.trim(),
           analysis: manualAnalysis.trim(),
+          thoughtProcess: manualThoughtProcess.trim() || undefined,
+          providerChoice,
           imageBase64: manualImageBase64 || undefined,
           mimeType: manualImageBase64 ? manualImageMime : undefined,
         }),
       });
 
+      const diagnosedOnSave = Boolean(manualThoughtProcess.trim());
       setShowManualModal(false);
       setManualStem('');
+      setManualThoughtProcess('');
       setManualAnswer('');
       setManualAnalysis('');
       setManualKnowledgePoint('');
       setManualUnitTag('');
       setManualImagePreview('');
       setManualImageBase64('');
-      setNotice('已成功手动录入错题并同步至薄弱点记忆！');
+      setNotice(
+        diagnosedOnSave
+          ? '已保存错题，AI 已根据你的解题思路完成错因诊断与自动归类！'
+          : '已免填答案收录错题并同步至薄弱点记忆，可随时在卡片内补充解题思路获取 AI 诊断。'
+      );
       await Promise.all([
         onRefreshWrongBook(),
         onRefreshWeakPoints ? onRefreshWeakPoints() : Promise.resolve(),
@@ -289,88 +405,177 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
     }
   };
 
-  const hasActiveFilter = subjectFilter !== '全部' || statusFilter !== '全部';
+  const hasActiveFilter =
+    subjectFilter !== '全部' || statusFilter !== '全部' || categoryFilter !== '全部';
 
   return (
-    <div className="space-y-6">
-      {/* Toolbar */}
-      <div className="academic-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-x-auto max-w-full">
-            {SUBJECT_FILTERS.map((subj) => (
-              <button
-                key={subj}
-                type="button"
-                onClick={() => setSubjectFilter(subj)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
-                  subjectFilter === subj
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {subj}
-              </button>
-            ))}
+    <div className="space-y-5 pb-20 sm:pb-4">
+      {/* Toolbar (Compact & Mobile-Friendly) */}
+      <div className="academic-card rounded-2xl p-4 sm:px-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-x-auto max-w-full">
+              {SUBJECT_FILTERS.map((subj) => (
+                <button
+                  key={subj}
+                  type="button"
+                  onClick={() => setSubjectFilter(subj)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                    subjectFilter === subj
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {subj}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-x-auto max-w-full">
+              {STATUS_FILTERS.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStatusFilter(st)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                    statusFilter === st
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {st}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-x-auto max-w-full">
-            {STATUS_FILTERS.map((st) => (
+          {/* Primary Actions (Desktop full bar; Mobile keeps Manual Entry + compact menu) */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={openManualModal}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs font-medium rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent)] hover:text-white transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              手动录错题
+            </button>
+
+            {/* Desktop secondary + variant trigger */}
+            <div className="hidden sm:flex items-center gap-2">
+              {filtered.length > 0 && (
+                <button
+                  type="button"
+                  onClick={selectUnmasteredVisible}
+                  className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                >
+                  全选待巩固
+                </button>
+              )}
+
+              {config.llm.customReady && (
+                <select
+                  value={providerChoice}
+                  onChange={(e) => setProviderChoice(e.target.value as ProviderChoice)}
+                  className="min-h-[40px] px-3 py-2 text-xs academic-input rounded-xl"
+                >
+                  <option value="auto">默认引擎</option>
+                  <option value="openai_compatible">{config.llm.customTextModel}</option>
+                  {config.llm.geminiReady && <option value="gemini">Gemini</option>}
+                </select>
+              )}
+
               <button
-                key={st}
                 type="button"
-                onClick={() => setStatusFilter(st)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
-                  statusFilter === st
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
+                disabled={selectedIds.length === 0 || startingRepractice || runningRepractice}
+                onClick={handleStartRepracticeJob}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors whitespace-nowrap shadow-xs"
               >
-                {st}
+                {startingRepractice || runningRepractice ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    后台组卷中...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    后台生成变式卷（{selectedIds.length} 题）
+                  </>
+                )}
               </button>
-            ))}
+            </div>
+
+            {/* Mobile compact secondary menu */}
+            <div className="relative sm:hidden">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                aria-label="更多操作"
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+              {mobileMenuOpen && (
+                <div className="absolute right-0 top-12 z-30 w-52 academic-card rounded-xl p-2 space-y-1 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={selectUnmasteredVisible}
+                    className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                  >
+                    全选待巩固错题
+                  </button>
+                  {selectedIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedIds([]);
+                        setMobileMenuOpen(false);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                    >
+                      清空已选（{selectedIds.length}）
+                    </button>
+                  )}
+                  {config.llm.customReady && (
+                    <div className="px-2 pt-1.5 border-t border-[var(--border-subtle)]">
+                      <label className="text-[11px] text-[var(--text-muted)] block mb-1">
+                        AI 引擎偏好
+                      </label>
+                      <select
+                        value={providerChoice}
+                        onChange={(e) => setProviderChoice(e.target.value as ProviderChoice)}
+                        className="w-full px-2.5 py-1.5 text-xs academic-input rounded-lg"
+                      >
+                        <option value="auto">默认引擎</option>
+                        <option value="openai_compatible">{config.llm.customTextModel}</option>
+                        {config.llm.geminiReady && <option value="gemini">Gemini</option>}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={openManualModal}
-            className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs font-medium rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent)] hover:text-white transition-colors whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            手动录入错题
-          </button>
-
-          {config.llm.customReady && (
-            <select
-              value={providerChoice}
-              onChange={(e) => setProviderChoice(e.target.value as ProviderChoice)}
-              className="min-h-[40px] px-3 py-2 text-xs academic-input rounded-xl"
+        {/* Category Filter Strip */}
+        <div className="flex items-center gap-1.5 pt-2 border-t border-[var(--border-subtle)] overflow-x-auto pb-0.5">
+          <span className="text-[11px] font-medium text-[var(--text-muted)] shrink-0 mr-1">
+            错因分类：
+          </span>
+          {CATEGORY_FILTERS.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCategoryFilter(cat)}
+              className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                categoryFilter === cat
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+              }`}
             >
-              <option value="auto">默认引擎</option>
-              <option value="openai_compatible">{config.llm.customTextModel}</option>
-              {config.llm.geminiReady && <option value="gemini">Gemini</option>}
-            </select>
-          )}
-
-          <button
-            type="button"
-            disabled={selectedIds.length === 0 || generating}
-            onClick={handleGenerateRepractice}
-            className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors whitespace-nowrap shadow-xs"
-          >
-            {generating ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                正在命制同源变式卷...
-              </>
-            ) : (
-              <>
-                <RefreshCw className="w-3.5 h-3.5" />
-                生成变式重练卷（已选 {selectedIds.length} 题）
-              </>
-            )}
-          </button>
+              {cat}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -405,8 +610,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
             </h3>
             <p className="text-xs text-[var(--text-secondary)] leading-[1.75]">
               {hasActiveFilter
-                ? '你可以切换科目或掌握状态筛选条件，或点击右上角「手动录入错题」补充纸质教辅里的错题。'
-                : '除了在「作答批改」自动归档与试卷中批量标记外，你也可以直接点击下方按钮手动录入文本/LaTeX、拍照识图或解析文档来收录错题。'}
+                ? '你可以切换科目、状态或错因分类筛选条件，或点击「手动录错题」补充纸质教辅错题（可免填答案）。'
+                : '试卷中支持免填答案一键标错，也可以手动录题并填写「解题思路与错误过程」，AI 会自动反馈纠偏并为你归类。'}
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -424,10 +629,11 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 onClick={() => {
                   setSubjectFilter('全部');
                   setStatusFilter('全部');
+                  setCategoryFilter('全部');
                 }}
                 className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
               >
-                重置筛选查看全部
+                重置全部筛选
               </button>
             )}
             {onGoToGradeTab && (
@@ -447,12 +653,20 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
           {filtered.map((item) => {
             const checked = selectedIds.includes(item.id);
             const q = item.questions;
-            const isUpdating = updatingStatusId === item.id;
+            const isUpdating = updatingItemId === item.id;
+            const isDiagnosing = diagnosingId === item.id;
+            const initialThought = extractInitialThoughtProcess(item);
+            const thoughtValue = thoughtDrafts[item.id] ?? initialThought;
+            const isThoughtOpen =
+              openThoughtIds[item.id] ?? Boolean(initialThought || item.error_reason === '纸质作答直接标错');
+            const categoryOptions = EDITABLE_CATEGORIES.includes(item.error_reason)
+              ? EDITABLE_CATEGORIES
+              : [item.error_reason, ...EDITABLE_CATEGORIES];
 
             return (
               <div
                 key={item.id}
-                className={`academic-card rounded-2xl p-6 space-y-5 transition-all ${
+                className={`academic-card rounded-2xl p-5 sm:p-6 space-y-5 transition-all ${
                   checked ? 'ring-1 ring-[var(--accent)]/40 border-[var(--accent)]' : ''
                 }`}
               >
@@ -476,21 +690,31 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                         {q?.knowledge_point || item.unit_tag}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="text-amber-700 dark:text-amber-300 font-medium">
-                        归因：{item.error_reason}
-                      </span>
-                      <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums text-[var(--text-secondary)]">
-                        得分 {item.score} / {item.max_score}
+                        {item.score}/{item.max_score} 分
                       </span>
                     </div>
                   </label>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {isUpdating && (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
                     )}
                     <select
+                      aria-label="修改错因分类"
+                      value={item.error_reason}
+                      disabled={isUpdating}
+                      onChange={(e) => handleCategoryChange(item.id, e.target.value)}
+                      className="px-2.5 py-1.5 text-xs font-medium academic-input rounded-xl text-amber-800 dark:text-amber-300"
+                    >
+                      {categoryOptions.map((cat) => (
+                        <option key={cat} value={cat}>
+                          归因：{cat}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="更新掌握状态"
                       value={item.mastery_status}
                       disabled={isUpdating}
                       onChange={(e) =>
@@ -517,14 +741,79 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                     )}
 
                     <div className="p-4 rounded-xl academic-subtle space-y-1.5">
-                      <div className="text-xs font-semibold text-[var(--text-primary)]">
-                        诊断与标记记录
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          诊断与标记记录
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setOpenThoughtIds((prev) => ({
+                              ...prev,
+                              [item.id]: !isThoughtOpen,
+                            }))
+                          }
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                        >
+                          <BrainCircuit className="w-3.5 h-3.5" />
+                          {isThoughtOpen ? '收起思路诊断' : '填写解题思路 · AI 诊断归类'}
+                        </button>
                       </div>
                       <MathText
                         content={item.ai_feedback}
                         className="text-xs text-[var(--text-secondary)]"
                       />
                     </div>
+
+                    {/* Thought-Process Input + AI Diagnosis & Auto-Classification */}
+                    {isThoughtOpen && (
+                      <div className="p-4 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/45 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                            <BrainCircuit className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                            解题思路与错误过程（无需誊抄答案）
+                          </label>
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            提交后自动纠偏并提炼错因分类
+                          </span>
+                        </div>
+                        <textarea
+                          rows={3}
+                          value={thoughtValue}
+                          onChange={(e) =>
+                            setThoughtDrafts((prev) => ({
+                              ...prev,
+                              [item.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="描述你当时是如何切入的、哪一步卡住或算错了（例如：想用洛必达但没验证 0/0 条件，或者二叉树遍历指针漏判空）..."
+                          className="w-full px-3.5 py-2.5 text-xs academic-input rounded-xl leading-relaxed"
+                        />
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            AI 将反馈针对性思路纠正，并自动归入概念混淆 / 计算失误 / 边界遗漏等类别
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isDiagnosing}
+                            onClick={() => handleDiagnoseThought(item)}
+                            className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors"
+                          >
+                            {isDiagnosing ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                诊断与归类中...
+                              </>
+                            ) : (
+                              <>
+                                <Sparkles className="w-3.5 h-3.5" />
+                                提交思路给 AI 诊断并归类
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {q && (
                       <details className="pt-1">
@@ -550,7 +839,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                       <a
                         href={item.signed_image_url}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="block border border-[var(--border-subtle)] rounded-xl overflow-hidden bg-[var(--bg-subtle)] hover:opacity-95 transition-opacity"
                       >
                         <img
@@ -572,6 +861,42 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
         </div>
       )}
 
+      {/* Mobile Sticky Action Bar when questions are selected (compact, <= 12% viewport height) */}
+      {selectedIds.length > 0 && (
+        <div className="sm:hidden fixed bottom-3 inset-x-3 z-30 academic-card rounded-2xl px-3.5 py-2.5 shadow-xl flex items-center justify-between gap-2.5 border border-[var(--accent)]/35">
+          <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+            已选 <span className="font-mono font-bold">{selectedIds.length}</span> 题
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="min-h-[40px] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            >
+              清空
+            </button>
+            <button
+              type="button"
+              disabled={startingRepractice || runningRepractice}
+              onClick={handleStartRepracticeJob}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white shadow-xs"
+            >
+              {startingRepractice || runningRepractice ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  后台组卷中
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  生成变式卷
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Manual Wrong Question Entry Modal */}
       {showManualModal && (
         <div
@@ -584,10 +909,10 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
             <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
               <div>
                 <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                  手动录入错题（文本 / LaTeX / 拍照识图 / 文件提取）
+                  手动录入错题（免填答案 · 支持思路 AI 诊断归类）
                 </h3>
                 <p className="text-xs text-[var(--text-muted)] mt-1">
-                  将纸质教辅、真题册或电子文档里的错题直接收入错题本，并自动关联薄弱点记忆
+                  纸质作答无需誊抄答案，可直接填写题干或解题思路；提交思路后 AI 将给出纠偏建议并自动分类
                 </p>
               </div>
               <button
@@ -708,13 +1033,15 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-[var(--text-secondary)]">错因标签</label>
+                  <label className="text-xs font-medium text-[var(--text-secondary)]">
+                    初始错因分类（填思路后可自动重分类）
+                  </label>
                   <select
                     value={manualErrorReason}
                     onChange={(e) => setManualErrorReason(e.target.value)}
                     className="w-full px-3 py-2 text-xs academic-input rounded-xl"
                   >
-                    {ERROR_REASONS.map((r) => (
+                    {EDITABLE_CATEGORIES.map((r) => (
                       <option key={r} value={r}>
                         {r}
                       </option>
@@ -783,16 +1110,30 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 )}
               </div>
 
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--text-secondary)] flex items-center gap-1.5">
+                  <BrainCircuit className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                  我的解题思路与错误过程（选填 · 保存时自动 AI 诊断纠偏并归类）
+                </label>
+                <textarea
+                  rows={2}
+                  value={manualThoughtProcess}
+                  onChange={(e) => setManualThoughtProcess(e.target.value)}
+                  placeholder="写下你做这道题时的思路、卡在哪一步或哪里算错了（不填也可直接保存）..."
+                  className="w-full px-3.5 py-2 text-xs academic-input rounded-xl leading-relaxed"
+                />
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-[var(--text-secondary)]">
-                    参考答案（选填）
+                    答案（纸质做题可免填）
                   </label>
                   <textarea
                     rows={2}
                     value={manualAnswer}
                     onChange={(e) => setManualAnswer(e.target.value)}
-                    placeholder="选填：如 $e^{-1}$ 或选项 B"
+                    placeholder="可免填：如 $e^{-1}$ 或选项 B"
                     className="w-full px-3 py-2 text-xs academic-input rounded-xl"
                   />
                 </div>
@@ -804,7 +1145,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                     rows={2}
                     value={manualAnalysis}
                     onChange={(e) => setManualAnalysis(e.target.value)}
-                    placeholder="选填：记下易错关键步骤或卡壳原因"
+                    placeholder="选填：记下易错关键步骤或补充笔记"
                     className="w-full px-3 py-2 text-xs academic-input rounded-xl"
                   />
                 </div>
@@ -832,12 +1173,12 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                   {savingManual ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      正在保存入库...
+                      {manualThoughtProcess.trim() ? '保存并诊断思路中...' : '正在保存入库...'}
                     </>
                   ) : (
                     <>
                       <Sparkles className="w-3.5 h-3.5" />
-                      保存到错题本
+                      {manualThoughtProcess.trim() ? '保存并 AI 诊断归类' : '免填答案直接保存'}
                     </>
                   )}
                 </button>

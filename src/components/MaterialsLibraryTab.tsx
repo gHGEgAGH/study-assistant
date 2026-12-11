@@ -31,9 +31,12 @@ export interface UploadQueueItem {
   fileSize: number;
   bookLabel: string;
   subject: Subject;
-  status: 'pending' | 'uploading' | 'done' | 'error';
+  subModule?: string;
+  status: 'pending' | 'parsing' | 'uploading' | 'done' | 'error';
   progress: string;
+  progressPct?: number;
   error?: string;
+  retryable?: boolean;
 }
 
 export interface GlobalUploadState {
@@ -45,28 +48,81 @@ export interface GlobalUploadState {
   queue: UploadQueueItem[];
 }
 
+export interface StagedUploadFileInput {
+  file: File;
+  subject: Subject;
+  bookName: string;
+  defaultChapter: string;
+}
+
 interface MaterialsLibraryTabProps {
   token: string;
   config: PublicConfig;
   materials: StudyMaterial[];
   uploadState: GlobalUploadState;
   onStartUpload: (params: {
-    files: File[];
-    subject: Subject;
-    bookName: string;
-    defaultChapter: string;
+    items: StagedUploadFileInput[];
     skipOcr: boolean;
     pageRange?: string;
     providerChoice?: ProviderChoice;
   }) => Promise<boolean>;
+  onRetryQueueItem?: (itemId: string) => void;
   onClearUploadFeedback: () => void;
   onClearUploadQueue?: () => void;
   onMaterialsChanged: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
   onGoToExamTab?: () => void;
+  onOpenSettings?: () => void;
 }
 
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
+
+const MODULE_SUBTAGS: Record<Subject, string[]> = {
+  '数学一': ['全书综合', '高等数学', '线性代数', '概率论与数理统计'],
+  '英语一': ['全书综合', '考研词汇与长难句', '阅读理解', '完形与新题型', '考研写作'],
+  '408': ['全书综合', '数据结构', '计算机组成原理', '操作系统', '计算机网络'],
+};
+
+interface StagedFileDraft {
+  id: string;
+  file: File;
+  subject: Subject;
+  subModule: string;
+  bookName: string;
+}
+
+function guessModuleFromFilename(
+  fileName: string,
+  fallbackSubject: Subject,
+  fallbackChapter: string
+): { subject: Subject; subModule: string } {
+  const lower = fileName.toLowerCase();
+  if (/数据结构/.test(fileName)) return { subject: '408', subModule: '数据结构' };
+  if (/计组|组成原理/.test(fileName)) return { subject: '408', subModule: '计算机组成原理' };
+  if (/操作系统/.test(fileName) || /\bos\b/.test(lower)) return { subject: '408', subModule: '操作系统' };
+  if (/计网|计算机网络/.test(fileName)) return { subject: '408', subModule: '计算机网络' };
+  if (/408|王道/.test(fileName)) return { subject: '408', subModule: '全书综合' };
+
+  if (/高数|高等数学|微积分/.test(fileName)) return { subject: '数学一', subModule: '高等数学' };
+  if (/线代|线性代数/.test(fileName)) return { subject: '数学一', subModule: '线性代数' };
+  if (/概率|数理统计/.test(fileName)) return { subject: '数学一', subModule: '概率论与数理统计' };
+  if (/数学一|数一|张宇|汤家凤|李永乐|武忠祥|1000题|880|660/.test(fileName)) {
+    return { subject: '数学一', subModule: '全书综合' };
+  }
+
+  if (/长难句|词汇|单词|红宝书|恋练/.test(fileName)) {
+    return { subject: '英语一', subModule: '考研词汇与长难句' };
+  }
+  if (/阅读/.test(fileName)) return { subject: '英语一', subModule: '阅读理解' };
+  if (/完形|新题型|翻译/.test(fileName)) return { subject: '英语一', subModule: '完形与新题型' };
+  if (/作文|写作/.test(fileName)) return { subject: '英语一', subModule: '考研写作' };
+  if (/英语|黄皮书|真题英语/.test(fileName)) return { subject: '英语一', subModule: '全书综合' };
+
+  return {
+    subject: fallbackSubject,
+    subModule: fallbackChapter.trim() || '全书综合',
+  };
+}
 
 const SUBJECT_STYLES: Record<
   Subject,
@@ -129,11 +185,13 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   materials,
   uploadState,
   onStartUpload,
+  onRetryQueueItem,
   onClearUploadFeedback,
   onClearUploadQueue,
   onMaterialsChanged,
   onRefreshConfig,
   onGoToExamTab,
+  onOpenSettings,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
@@ -146,6 +204,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [skipOcr, setSkipOcr] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState<StagedFileDraft[]>([]);
 
   const uploading = uploadState.uploading;
   const uploadProgress = uploadState.progress;
@@ -227,7 +286,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
     fileInputRef.current?.click();
   };
 
-  const enqueueFiles = async (fileList: FileList | File[] | null) => {
+  const enqueueFiles = (fileList: FileList | File[] | null) => {
     const rawFiles = fileList ? Array.from(fileList) : [];
     if (rawFiles.length === 0) return;
 
@@ -253,13 +312,38 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
     setActionError('');
     onClearUploadFeedback();
 
+    const drafts: StagedFileDraft[] = supported.map((file, idx) => {
+      const guessed = guessModuleFromFilename(file.name, uploadSubject, defaultChapter);
+      const baseBookName =
+        supported.length === 1 && stagedFiles.length === 0 && bookName.trim()
+          ? bookName.trim()
+          : file.name.replace(/\.[^.]+$/, '').trim() || file.name;
+      return {
+        id: `stage_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        file,
+        subject: guessed.subject,
+        subModule: guessed.subModule,
+        bookName: baseBookName,
+      };
+    });
+
+    setStagedFiles((prev) => [...prev, ...drafts]);
+  };
+
+  const handleStartStagedUpload = async () => {
+    if (stagedFiles.length === 0) return;
+    const batchToStart = stagedFiles.map((draft) => ({
+      file: draft.file,
+      subject: draft.subject,
+      bookName: draft.bookName.trim() || draft.file.name.replace(/\.[^.]+$/, '').trim(),
+      defaultChapter: draft.subModule.trim() || '全书综合',
+    }));
+
+    setStagedFiles([]);
     const ok = await onStartUpload({
-      files: supported,
-      subject: uploadSubject,
-      bookName: supported.length === 1 ? bookName : '',
-      defaultChapter,
+      items: batchToStart,
       skipOcr,
-      pageRange: supported.length === 1 ? pageRange.trim() || undefined : undefined,
+      pageRange: batchToStart.length === 1 ? pageRange.trim() || undefined : undefined,
       providerChoice,
     });
     if (ok) {
@@ -625,7 +709,16 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                   极速纯文本模式（跳过图片页 AI 识图）
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-                  电子文字版 PDF 勾选后 1-3 秒极速入库；扫描/公式版建议配合“页码范围”分批导入（已启用本地字库 + 5 路双页并发识图 + 4 路并发写入）。
+                  电子文字版 PDF 勾选后极速入库；已开启 Gzip 压缩 + 6 路并发写入 + 多文件并发队列。
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="ml-1.5 text-[var(--accent-text)] hover:underline font-medium"
+                    >
+                      调整并发与压缩设置
+                    </button>
+                  )}
                 </div>
               </div>
             </label>
@@ -648,7 +741,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                   <Upload className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-semibold text-[var(--accent-text)]">
-                  松开鼠标即可加入解析导入队列
+                  松开鼠标即可加入并发导入队列
                 </span>
                 <span className="text-xs text-[var(--text-secondary)]">
                   支持一次拖入多本教辅（单个上限 500MB）
@@ -658,10 +751,10 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
               <>
                 <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
                 <span className="text-xs font-medium text-[var(--text-primary)] leading-relaxed">
-                  {uploadProgress || '正在本地解析并分块入库...'}
+                  {uploadProgress || '正在多文件并发解析并压缩入库...'}
                 </span>
                 <span className="text-[11px] text-[var(--accent-text)]">
-                  点击或拖拽新文件可追加到后台导入队列
+                  点击或拖拽新文件可立即追加到并发导入队列
                 </span>
               </>
             ) : (
@@ -670,7 +763,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                   <Upload className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-medium text-[var(--text-primary)]">
-                  拖拽文件到此，或点击选择教辅（支持多选）
+                  拖拽多个文件到此，或点击多选教辅
                 </span>
                 <span className="text-xs text-[var(--text-muted)]">
                   支持 PDF / Word(.docx) / Markdown / TXT · 单文件最高 500MB
@@ -687,11 +780,147 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
             />
           </label>
 
+          {/* Per-File Mixed-Module Staging List */}
+          {stagedFiles.length > 0 && (
+            <div className="rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/50 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  待上传文件 · 逐文件指定模块（{stagedFiles.length} 个）
+                </span>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStagedFiles((prev) =>
+                        prev.map((item) => ({
+                          ...item,
+                          subject: uploadSubject,
+                          subModule: defaultChapter.trim() || '全书综合',
+                        }))
+                      )
+                    }
+                    className="text-[11px] text-[var(--accent-text)] hover:underline font-medium"
+                  >
+                    统一套用上方默认科目
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStagedFiles([])}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+                {stagedFiles.map((draft) => {
+                  const subOptions = MODULE_SUBTAGS[draft.subject];
+                  const isCustomSub = !subOptions.includes(draft.subModule);
+                  return (
+                    <div
+                      key={draft.id}
+                      className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2.5 space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <input
+                          type="text"
+                          value={draft.bookName}
+                          onChange={(e) =>
+                            setStagedFiles((prev) =>
+                              prev.map((it) =>
+                                it.id === draft.id ? { ...it, bookName: e.target.value } : it
+                              )
+                            )
+                          }
+                          aria-label="书名"
+                          className="flex-1 min-w-0 px-2.5 py-1 text-xs font-medium academic-input rounded-lg"
+                        />
+                        <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
+                          {(draft.file.size / (1024 * 1024)).toFixed(1)} MB
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setStagedFiles((prev) => prev.filter((it) => it.id !== draft.id))
+                          }
+                          aria-label="移除文件"
+                          className="p-1 text-[var(--text-muted)] hover:text-red-500"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={draft.subject}
+                          onChange={(e) => {
+                            const nextSubj = e.target.value as Subject;
+                            setStagedFiles((prev) =>
+                              prev.map((it) =>
+                                it.id === draft.id
+                                  ? {
+                                      ...it,
+                                      subject: nextSubj,
+                                      subModule: MODULE_SUBTAGS[nextSubj][0],
+                                    }
+                                  : it
+                              )
+                            );
+                          }}
+                          className="px-2.5 py-1.5 text-xs academic-input rounded-lg"
+                        >
+                          {SUBJECTS.map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          value={isCustomSub ? '__custom__' : draft.subModule}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '__custom__') return;
+                            setStagedFiles((prev) =>
+                              prev.map((it) =>
+                                it.id === draft.id ? { ...it, subModule: val } : it
+                              )
+                            );
+                          }}
+                          className="px-2.5 py-1.5 text-xs academic-input rounded-lg"
+                        >
+                          {subOptions.map((sub) => (
+                            <option key={sub} value={sub}>
+                              {sub}
+                            </option>
+                          ))}
+                          {isCustomSub && <option value="__custom__">{draft.subModule}</option>}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleStartStagedUpload}
+                className="w-full min-h-[42px] py-2 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                {uploading
+                  ? `追加到并发队列（${stagedFiles.length} 个）`
+                  : `开始按模块并发导入（${stagedFiles.length} 个）`}
+              </button>
+            </div>
+          )}
+
           {uploadQueue.length > 0 && (
             <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs gap-2">
                 <span className="font-semibold text-[var(--text-primary)]">
-                  导入队列（{uploadQueue.filter((q) => q.status === 'done').length} / {uploadQueue.length} 完成）
+                  并发导入队列（{uploadQueue.filter((q) => q.status === 'done').length} / {uploadQueue.length} 完成）
                 </span>
                 {!uploading && onClearUploadQueue && (
                   <button
@@ -703,53 +932,100 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                   </button>
                 )}
               </div>
-              <div className="space-y-2 max-h-44 overflow-y-auto pr-0.5">
-                {uploadQueue.map((item) => (
-                  <div
-                    key={item.id}
-                    className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-xs space-y-1"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-[var(--text-primary)] truncate">
-                        {item.bookLabel}
-                      </span>
-                      <span
-                        className={`text-[11px] font-medium shrink-0 ${
-                          item.status === 'done'
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : item.status === 'error'
-                            ? 'text-red-600 dark:text-red-400'
-                            : item.status === 'uploading'
-                            ? 'text-[var(--accent-text)]'
-                            : 'text-[var(--text-muted)]'
-                        }`}
-                      >
-                        {item.status === 'done'
-                          ? '已入库'
-                          : item.status === 'error'
-                          ? '失败'
-                          : item.status === 'uploading'
-                          ? '解析中'
-                          : '等待中'}
-                      </span>
+              <div className="space-y-2 max-h-52 overflow-y-auto pr-0.5">
+                {uploadQueue.map((item) => {
+                  const pct =
+                    item.status === 'done'
+                      ? 100
+                      : item.status === 'error'
+                      ? 100
+                      : typeof item.progressPct === 'number'
+                      ? item.progressPct
+                      : item.status === 'uploading'
+                      ? 70
+                      : item.status === 'parsing'
+                      ? 25
+                      : 0;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-xs space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-[var(--text-primary)] truncate">
+                          {item.bookLabel}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.status === 'error' && item.retryable && onRetryQueueItem && (
+                            <button
+                              type="button"
+                              onClick={() => onRetryQueueItem(item.id)}
+                              className="text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                            >
+                              断点重试
+                            </button>
+                          )}
+                          <span
+                            className={`text-[11px] font-medium ${
+                              item.status === 'done'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : item.status === 'error'
+                                ? 'text-red-600 dark:text-red-400'
+                                : item.status === 'uploading'
+                                ? 'text-indigo-600 dark:text-indigo-400'
+                                : item.status === 'parsing'
+                                ? 'text-[var(--accent-text)]'
+                                : 'text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {item.status === 'done'
+                              ? '已完成'
+                              : item.status === 'error'
+                              ? '失败'
+                              : item.status === 'uploading'
+                              ? '上传中'
+                              : item.status === 'parsing'
+                              ? '解析中'
+                              : '等待中'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          {item.subject}
+                          {item.subModule ? ` · ${item.subModule}` : ''}
+                          {' · '}
+                          {item.error || item.progress || '排队等待解析'}
+                        </span>
+                        <span className="font-mono tabular-nums shrink-0">
+                          {(item.fileSize / (1024 * 1024)).toFixed(1)} MB
+                        </span>
+                      </div>
+                      {(item.status === 'parsing' || item.status === 'uploading' || item.status === 'done') && (
+                        <div className="h-1 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              item.status === 'done'
+                                ? 'bg-emerald-500'
+                                : item.status === 'uploading'
+                                ? 'bg-indigo-500'
+                                : 'bg-[var(--accent)]'
+                            }`}
+                            style={{ width: `${Math.max(4, pct)}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
-                    <div className="text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2">
-                      <span className="truncate">
-                        {item.error || item.progress || `${item.subject} · 排队等待解析`}
-                      </span>
-                      <span className="font-mono tabular-nums shrink-0">
-                        {(item.fileSize / (1024 * 1024)).toFixed(1)} MB
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
 
           {uploading && (
             <div className="text-xs text-[var(--accent-text)] bg-[var(--accent-soft)] border border-[var(--accent)]/25 rounded-xl p-3 leading-relaxed">
-              上传任务已在全局后台运行：你可以自由切换到「阶段出卷」「作答批改」等其他模块，完成后顶部会自动提醒。
+              上传队列已在后台并发运行：可随时切换至「出卷练测」「错题本」等页面，完成后顶部会自动通知。
             </div>
           )}
 

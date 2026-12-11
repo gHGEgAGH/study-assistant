@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BrainCircuit,
   Camera,
   Check,
   CheckCircle2,
   Loader2,
+  Mic,
+  MicOff,
   Search,
   Sparkles,
   Upload,
@@ -71,7 +73,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [subject, setSubject] = useState<Subject>('数学一');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
 
-  // Left: External problem states
+  // Left: External problem & voice dictation states
   const [problemText, setProblemText] = useState('');
   const [imagePreview, setImagePreview] = useState('');
   const [imageBase64, setImageBase64] = useState('');
@@ -80,6 +82,12 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState('');
   const [analysisResult, setAnalysisResult] = useState<ProblemAnalysisResult | null>(null);
+
+  const recognitionRef = useRef<any>(null);
+  const [speechSupported, setSpeechSupported] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState('');
+  const [speechError, setSpeechError] = useState('');
 
   // Right: Weak points & targeted review states
   const [selectedWeakIds, setSelectedWeakIds] = useState<string[]>([]);
@@ -92,6 +100,111 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [passNotice, setPassNotice] = useState('');
 
   const subjectWeakPoints = weakPoints.filter((w) => w.subject === subject);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const SpeechRecCtor =
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .SpeechRecognition ||
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .webkitSpeechRecognition;
+    setSpeechSupported(Boolean(SpeechRecCtor));
+
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // Ignore cleanup stop errors
+      }
+    };
+  }, []);
+
+  const stopVoiceInput = () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // Ignore stop errors
+    }
+    setListening(false);
+    setInterimTranscript('');
+  };
+
+  const toggleVoiceInput = () => {
+    setSpeechError('');
+    if (listening) {
+      stopVoiceInput();
+      return;
+    }
+
+    const SpeechRecCtor =
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
+        .SpeechRecognition ||
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
+        .webkitSpeechRecognition;
+
+    if (!SpeechRecCtor) {
+      setSpeechError('当前浏览器暂不支持网页语音识别，建议改用系统键盘语音听写或拍照上传。');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecCtor();
+      recognition.lang = 'zh-CN';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      recognition.onstart = () => {
+        setListening(true);
+        setInterimTranscript('');
+      };
+
+      recognition.onresult = (event: any) => {
+        let finalText = '';
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const chunk = String(event.results[i]?.[0]?.transcript || '');
+          if (event.results[i]?.isFinal) {
+            finalText += chunk;
+          } else {
+            interim += chunk;
+          }
+        }
+        if (finalText.trim()) {
+          setProblemText((prev) => {
+            const cleaned = finalText.trim();
+            if (!prev.trim()) return cleaned;
+            const sep = /[\s，。！？；：、\n]$/.test(prev) ? '' : ' ';
+            return `${prev}${sep}${cleaned}`;
+          });
+        }
+        setInterimTranscript(interim);
+      };
+
+      recognition.onerror = (event: any) => {
+        const code = String(event?.error || '');
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setSpeechError('未获得麦克风权限，请在手机或浏览器设置中允许麦克风后重试。');
+        } else if (code === 'no-speech') {
+          setSpeechError('未检测到语音输入，请靠近麦克风重试。');
+        } else if (code !== 'aborted') {
+          setSpeechError('语音识别暂时不可用，可使用键盘输入或拍照上传。');
+        }
+        setListening(false);
+        setInterimTranscript('');
+      };
+
+      recognition.onend = () => {
+        setListening(false);
+        setInterimTranscript('');
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      setListening(false);
+      setSpeechError('无法启动语音识别，请检查浏览器麦克风权限。');
+    }
+  };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -274,13 +387,69 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           </div>
 
           <form onSubmit={handleAnalyzeProblem} className="space-y-4">
-            <textarea
-              rows={4}
-              value={problemText}
-              onChange={(e) => setProblemText(e.target.value)}
-              placeholder={`在此粘贴【${subject}】外部难题题干或卡壳思路（也可直接下方拍照/上传习题截图）...`}
-              className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7]"
-            />
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  难题题干 / 思路描述（支持打字、语音听写或直接下方拍图）
+                </label>
+                <button
+                  type="button"
+                  onClick={toggleVoiceInput}
+                  disabled={!speechSupported || analyzing}
+                  title={speechSupported ? '点击开启或停止中文语音转文字' : '当前浏览器不支持语音输入'}
+                  className={`min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border text-xs font-medium transition-colors shrink-0 ${
+                    listening
+                      ? 'border-red-500/45 bg-red-500/12 text-red-600 dark:text-red-400'
+                      : speechSupported
+                      ? 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)] opacity-60 cursor-not-allowed'
+                  }`}
+                >
+                  {listening ? (
+                    <>
+                      <MicOff className="w-3.5 h-3.5 animate-pulse" />
+                      停止听写
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      语音输入
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <textarea
+                rows={4}
+                value={problemText}
+                onChange={(e) => setProblemText(e.target.value)}
+                placeholder={`在此粘贴或口述【${subject}】外部难题题干与卡壳思路（也可直接下方拍照/上传习题截图）...`}
+                className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7]"
+              />
+
+              {listening && (
+                <div className="px-3 py-2 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 text-xs text-[var(--accent-text)] flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse shrink-0" />
+                  <span className="truncate">
+                    {interimTranscript
+                      ? `正在听写：${interimTranscript}`
+                      : '正在聆听中文语音，说完一句会自动追加到上方文本框...'}
+                  </span>
+                </div>
+              )}
+
+              {!speechSupported && (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  当前浏览器环境未提供网页麦克风听写接口，可使用手机输入法自带语音键盘、手动输入或拍照识题。
+                </p>
+              )}
+
+              {speechError && (
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-300">
+                  {speechError}
+                </div>
+              )}
+            </div>
 
             <div className="grid grid-cols-2 gap-3">
               <label className="relative flex items-center justify-center gap-2 min-h-[44px] py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
