@@ -173,8 +173,10 @@ export async function generateExamWorkflow(params: {
   wrongQuestionIds?: string[];
   providerChoice?: ProviderChoice;
   extraGuidance?: string;
+  onProgress?: (info: { stageIndex: number; stageLabel: string; pct: number }) => void;
 }) {
   const admin = getAdminSupabase();
+  params.onProgress?.({ stageIndex: 0, stageLabel: '检索本地教辅与考纲资料...', pct: 15 });
   const effectiveDifficulty: '基础' | '强化' | '真题' =
     params.mode === '全书考核' ? '真题' : params.difficulty;
 
@@ -266,6 +268,7 @@ export async function generateExamWorkflow(params: {
     const strategy = params.reviewStrategy || 'original';
 
     if (strategy === 'original') {
+      params.onProgress?.({ stageIndex: 1, stageLabel: '正在从错题库调取原题组卷...', pct: 70 });
       let pickedRows = uniqueRows;
 
       // If user did NOT manually select specific wrong-question checkboxes, apply per-type or smart caps
@@ -428,6 +431,7 @@ export async function generateExamWorkflow(params: {
   let webSummary = '';
   let webSources: WebReferenceItem[] = [];
   if (params.useWeb) {
+    params.onProgress?.({ stageIndex: 0, stageLabel: '正在联网检索最新考研大纲与真题规律...', pct: 25 });
     const webQueryTopic = isFullLibraryScope
       ? `${params.subject} 考研真题 命题规律 考点分值分布`
       : resolvedUnits;
@@ -485,6 +489,15 @@ export async function generateExamWorkflow(params: {
     const batch = batches[bIdx];
     const batchTotal = batch.reduce((s, item) => s + item.count, 0);
     const startNum = allQuestions.length + 1;
+    const batchBasePct = Math.round(30 + (bIdx / Math.max(1, batches.length)) * 52);
+    params.onProgress?.({
+      stageIndex: 1,
+      stageLabel:
+        batches.length > 1
+          ? `正在按题型配比生成第 ${bIdx + 1}/${batches.length} 批题目...`
+          : '正在按题型配比生成题目...',
+      pct: batchBasePct,
+    });
     const typeBreakdownDesc = batch
       .map(
         (item) =>
@@ -530,6 +543,15 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
       Array.isArray(batchPayload.questions) &&
       batchPayload.questions.length > 0
     ) {
+      const verifyPct = Math.min(86, batchBasePct + Math.round(26 / Math.max(1, batches.length)));
+      params.onProgress?.({
+        stageIndex: 2,
+        stageLabel:
+          batches.length > 1
+            ? `正在审题并验算第 ${bIdx + 1}/${batches.length} 批公式与代码...`
+            : '正在逐题审题并验算公式与代码...',
+        pct: verifyPct,
+      });
       try {
         const verified = await generateJson<GeneratedExamPayload>({
           systemInstruction:
@@ -565,6 +587,8 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
       }
     }
   }
+
+  params.onProgress?.({ stageIndex: 3, stageLabel: '正在写入试卷库并整理考点清单...', pct: 92 });
 
   const examRow = await insertExamRowWithFallback(admin, {
     user_id: params.userId,

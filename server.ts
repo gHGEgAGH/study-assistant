@@ -616,75 +616,214 @@ async function startServer() {
     }
   });
 
+  interface ExamGenJobState {
+    id: string;
+    userId: string;
+    status: 'running' | 'done' | 'error';
+    stageIndex: number;
+    stageLabel: string;
+    pct: number;
+    result?: Awaited<ReturnType<typeof generateExamWorkflow>>;
+    errorMessage?: string;
+    createdAt: number;
+    updatedAt: number;
+  }
+
+  const examGenJobStore = new Map<string, ExamGenJobState>();
+
+  function pruneOldExamJobs() {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [id, job] of examGenJobStore.entries()) {
+      if (job.updatedAt < cutoff) {
+        examGenJobStore.delete(id);
+      }
+    }
+  }
+
+  function buildExamWorkflowInput(userId: string, body: Record<string, unknown>) {
+    const {
+      subject,
+      units,
+      materialIds,
+      durationMin,
+      difficulty,
+      questionCount,
+      allocationMode,
+      questionCounts,
+      useWeb,
+      mode,
+      reviewStrategy,
+      wrongQuestionIds,
+      providerChoice,
+    } = body;
+
+    const subj = String(subject || '');
+    if (!VALID_SUBJECTS.has(subj)) {
+      throw new Error('请选择有效科目：数学一、英语一或 408。');
+    }
+
+    const validMode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收' =
+      mode === '错题回顾' ||
+      mode === '错题重练' ||
+      mode === '全书考核' ||
+      mode === '查漏验收'
+        ? mode
+        : '单元测验';
+
+    const cleanUnits =
+      String(units || '').trim() ||
+      (validMode === '错题回顾'
+        ? '历史错题回顾'
+        : validMode === '全书考核'
+        ? '全书考核（真题对标）'
+        : '全书（已入库全部内容）');
+
+    const parsedCounts =
+      questionCounts && typeof questionCounts === 'object' && !Array.isArray(questionCounts)
+        ? (questionCounts as Record<string, number>)
+        : undefined;
+
+    return {
+      userId,
+      subject: subj as '数学一' | '英语一' | '408',
+      units: cleanUnits,
+      materialIds: Array.isArray(materialIds) ? materialIds.map(String) : undefined,
+      durationMin: Math.max(15, Math.min(240, Number(durationMin) || 90)),
+      difficulty: (difficulty === '基础' || difficulty === '真题' ? difficulty : '强化') as
+        | '基础'
+        | '强化'
+        | '真题',
+      questionCount: questionCount ? Number(questionCount) : undefined,
+      allocationMode: (allocationMode === 'custom' ? 'custom' : 'auto') as 'auto' | 'custom',
+      questionCounts: parsedCounts,
+      useWeb: Boolean(useWeb),
+      mode: validMode,
+      reviewStrategy: (reviewStrategy === 'variant' ? 'variant' : 'original') as
+        | 'original'
+        | 'variant',
+      wrongQuestionIds: Array.isArray(wrongQuestionIds)
+        ? wrongQuestionIds.map(String)
+        : undefined,
+      providerChoice: sanitizeProvider(providerChoice),
+    };
+  }
+
   app.post('/api/exams/generate', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const {
-        subject,
-        units,
-        materialIds,
-        durationMin,
-        difficulty,
-        questionCount,
-        allocationMode,
-        questionCounts,
-        useWeb,
-        mode,
-        reviewStrategy,
-        wrongQuestionIds,
-        providerChoice,
-      } = req.body as Record<string, unknown>;
-
-      const subj = String(subject || '');
-      if (!VALID_SUBJECTS.has(subj)) {
-        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
-        return;
-      }
-
-      const validMode =
-        mode === '错题回顾' ||
-        mode === '错题重练' ||
-        mode === '全书考核' ||
-        mode === '查漏验收'
-          ? mode
-          : '单元测验';
-
-      const cleanUnits =
-        String(units || '').trim() ||
-        (validMode === '错题回顾'
-          ? '历史错题回顾'
-          : validMode === '全书考核'
-          ? '全书考核（真题对标）'
-          : '全书（已入库全部内容）');
-
-      const parsedCounts =
-        questionCounts && typeof questionCounts === 'object' && !Array.isArray(questionCounts)
-          ? (questionCounts as Record<string, number>)
-          : undefined;
-
-      const result = await generateExamWorkflow({
-        userId: req.authUser!.id,
-        subject: subj as '数学一' | '英语一' | '408',
-        units: cleanUnits,
-        materialIds: Array.isArray(materialIds) ? materialIds.map(String) : undefined,
-        durationMin: Math.max(15, Math.min(240, Number(durationMin) || 90)),
-        difficulty:
-          difficulty === '基础' || difficulty === '真题' ? difficulty : '强化',
-        questionCount: questionCount ? Number(questionCount) : undefined,
-        allocationMode: allocationMode === 'custom' ? 'custom' : 'auto',
-        questionCounts: parsedCounts,
-        useWeb: Boolean(useWeb),
-        mode: validMode,
-        reviewStrategy: reviewStrategy === 'variant' ? 'variant' : 'original',
-        wrongQuestionIds: Array.isArray(wrongQuestionIds)
-          ? wrongQuestionIds.map(String)
-          : undefined,
-        providerChoice: sanitizeProvider(providerChoice),
-      });
-
+      const workflowInput = buildExamWorkflowInput(
+        req.authUser!.id,
+        (req.body || {}) as Record<string, unknown>
+      );
+      const result = await generateExamWorkflow(workflowInput);
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '智能出卷失败' });
+      const msg = err instanceof Error ? err.message : '智能出卷失败';
+      const status = msg.includes('请选择有效科目') ? 400 : 500;
+      res.status(status).json({ error: msg });
     }
+  });
+
+  app.post('/api/exams/generate-async', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      pruneOldExamJobs();
+      const workflowInput = buildExamWorkflowInput(
+        req.authUser!.id,
+        (req.body || {}) as Record<string, unknown>
+      );
+
+      const jobId = crypto.randomUUID();
+      const now = Date.now();
+      const job: ExamGenJobState = {
+        id: jobId,
+        userId: req.authUser!.id,
+        status: 'running',
+        stageIndex: 0,
+        stageLabel: '检索本地教辅与考纲资料...',
+        pct: 12,
+        createdAt: now,
+        updatedAt: now,
+      };
+      examGenJobStore.set(jobId, job);
+
+      setImmediate(async () => {
+        try {
+          const result = await generateExamWorkflow({
+            ...workflowInput,
+            onProgress: (info) => {
+              job.stageIndex = info.stageIndex;
+              job.stageLabel = info.stageLabel;
+              job.pct = info.pct;
+              job.updatedAt = Date.now();
+            },
+          });
+          job.status = 'done';
+          job.stageIndex = 3;
+          job.stageLabel = '试卷生成完成';
+          job.pct = 100;
+          job.result = result;
+          job.updatedAt = Date.now();
+        } catch (err) {
+          job.status = 'error';
+          job.errorMessage = err instanceof Error ? err.message : '智能出卷失败';
+          job.updatedAt = Date.now();
+        }
+      });
+
+      res.status(202).json({
+        jobId: job.id,
+        status: job.status,
+        stageIndex: job.stageIndex,
+        stageLabel: job.stageLabel,
+        pct: job.pct,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '启动出卷任务失败';
+      const status = msg.includes('请选择有效科目') ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.get('/api/exams/jobs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const job = examGenJobStore.get(req.params.id);
+    if (!job || job.userId !== req.authUser!.id) {
+      res.status(404).json({
+        error: '服务端刚才发生重启或任务已过期，出卷任务已中断，请点击重试。',
+        restarted: true,
+      });
+      return;
+    }
+
+    if (job.status === 'done' && job.result) {
+      res.json({
+        jobId: job.id,
+        status: job.status,
+        stageIndex: job.stageIndex,
+        stageLabel: job.stageLabel,
+        pct: job.pct,
+        result: job.result,
+      });
+      return;
+    }
+
+    if (job.status === 'error') {
+      res.json({
+        jobId: job.id,
+        status: job.status,
+        stageIndex: job.stageIndex,
+        stageLabel: job.stageLabel,
+        pct: job.pct,
+        errorMessage: job.errorMessage || '智能出卷失败',
+      });
+      return;
+    }
+
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      stageIndex: job.stageIndex,
+      stageLabel: job.stageLabel,
+      pct: job.pct,
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -2061,6 +2200,10 @@ ${params.thoughtProcess}
   );
 
   const httpServer = http.createServer(app);
+  // Prevent Node's default 5s keepAliveTimeout from racing with Render/Cloudflare 60s+ proxy timeouts
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
+  httpServer.requestTimeout = 300000;
 
   // ---------------------------------------------------------------------------
   // Vite Middleware (Dev) or Static Assets (Prod)

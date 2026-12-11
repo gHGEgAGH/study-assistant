@@ -491,67 +491,122 @@ export default function App() {
         title: labelTitle,
         stageIndex: 0,
         stageLabel: '检索本地教辅与考纲资料...',
-        pct: 15,
+        pct: 12,
         lastPayload: payload,
       });
 
-      const isOriginalWrong =
-        payload.mode === '错题回顾' && payload.reviewStrategy === 'original';
-
-      if (isOriginalWrong) {
-        examGenTimersRef.current.push(
-          window.setTimeout(() => {
-            if (examGenTaskIdRef.current !== taskId) return;
-            setExamGenTask((prev) =>
-              prev && prev.id === taskId && prev.status === 'running'
-                ? {
-                    ...prev,
-                    stageIndex: 1,
-                    stageLabel: '正在从错题库调取原题组卷...',
-                    pct: 70,
-                  }
-                : prev
-            );
-          }, 600)
-        );
-      } else {
-        const stages: Array<[number, number, string, number]> = [
-          [1800, 1, '正在按题型配比生成题目...', 45],
-          [7500, 2, '正在逐题审题并验算公式与代码...', 76],
-          [14000, 3, '正在写入试卷库并整理考点清单...', 91],
-        ];
-        for (const [delay, stageIndex, stageLabel, pct] of stages) {
-          examGenTimersRef.current.push(
-            window.setTimeout(() => {
-              if (examGenTaskIdRef.current !== taskId) return;
-              setExamGenTask((prev) =>
-                prev && prev.id === taskId && prev.status === 'running'
-                  ? { ...prev, stageIndex, stageLabel, pct }
-                  : prev
-              );
-            }, delay)
-          );
-        }
-      }
+      const waitAbortable = (ms: number) =>
+        new Promise<void>((resolve, reject) => {
+          if (controller.signal.aborted) {
+            const abortErr = new Error('已取消当前请求。');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+            return;
+          }
+          const timer = window.setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            window.clearTimeout(timer);
+            const abortErr = new Error('已取消当前请求。');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        });
 
       try {
-        const res = await apiFetch<{
-          exam: ExamRecord;
-          questions: QuestionRecord[];
-          usedProvider: string;
-          ragChunkCount: number;
-        }>('/api/exams/generate', token, {
+        const startRes = await apiFetch<{
+          jobId: string;
+          status: 'running' | 'done' | 'error';
+          stageIndex: number;
+          stageLabel: string;
+          pct: number;
+        }>('/api/exams/generate-async', token, {
           method: 'POST',
           body: JSON.stringify(payload),
           signal: controller.signal,
         });
 
-        clearTimers(examGenTimersRef);
-        if (examGenTaskIdRef.current !== taskId) return;
+        let consecutiveNetErrors = 0;
+        let finalResult: {
+          exam: ExamRecord;
+          questions: QuestionRecord[];
+          usedProvider: string;
+          ragChunkCount: number;
+        } | null = null;
 
-        setExams((prev) => [res.exam, ...prev.filter((e) => e.id !== res.exam.id)]);
-        setActiveExam(res.exam);
-        setActiveQuestions(res.questions);
+        while (!controller.signal.aborted && examGenTaskIdRef.current === taskId) {
+          await waitAbortable(consecutiveNetErrors > 0 ? 2500 : 1800);
+          if (controller.signal.aborted || examGenTaskIdRef.current !== taskId) return;
+
+          try {
+            const poll = await apiFetch<{
+              jobId: string;
+              status: 'running' | 'done' | 'error';
+              stageIndex: number;
+              stageLabel: string;
+              pct: number;
+              errorMessage?: string;
+              result?: {
+                exam: ExamRecord;
+                questions: QuestionRecord[];
+                usedProvider: string;
+                ragChunkCount: number;
+              };
+            }>(`/api/exams/jobs/${startRes.jobId}`, token, {
+              signal: controller.signal,
+            });
+
+            consecutiveNetErrors = 0;
+
+            if (poll.status === 'error') {
+              throw new Error(poll.errorMessage || '智能出卷失败');
+            }
+
+            if (poll.status === 'done' && poll.result) {
+              finalResult = poll.result;
+              break;
+            }
+
+            setExamGenTask((prev) =>
+              prev && prev.id === taskId && prev.status === 'running'
+                ? {
+                    ...prev,
+                    stageIndex: poll.stageIndex,
+                    stageLabel: poll.stageLabel || prev.stageLabel,
+                    pct: Math.max(prev.pct, poll.pct || prev.pct),
+                  }
+                : prev
+            );
+          } catch (pollErr) {
+            if (pollErr instanceof Error && pollErr.name === 'AbortError') {
+              throw pollErr;
+            }
+            const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+            const isTransientPollErr =
+              msg.includes('网络连接中断') ||
+              msg.includes('解析超时') ||
+              msg.includes('502') ||
+              msg.includes('503') ||
+              msg.includes('504');
+            if (isTransientPollErr && consecutiveNetErrors < 5) {
+              consecutiveNetErrors += 1;
+              continue;
+            }
+            throw pollErr;
+          }
+        }
+
+        if (!finalResult || examGenTaskIdRef.current !== taskId) return;
+
+        setExams((prev) => [
+          finalResult!.exam,
+          ...prev.filter((e) => e.id !== finalResult!.exam.id),
+        ]);
+        setActiveExam(finalResult.exam);
+        setActiveQuestions(finalResult.questions);
 
         setExamGenTask({
           id: taskId,
@@ -562,11 +617,11 @@ export default function App() {
           stageIndex: 3,
           stageLabel: '试卷生成完成',
           pct: 100,
-          examId: res.exam.id,
-          examTitle: res.exam.title,
-          questionCount: res.questions.length,
-          usedProvider: res.usedProvider,
-          ragChunkCount: res.ragChunkCount,
+          examId: finalResult.exam.id,
+          examTitle: finalResult.exam.title,
+          questionCount: finalResult.questions.length,
+          usedProvider: finalResult.usedProvider,
+          ragChunkCount: finalResult.ragChunkCount,
           lastPayload: payload,
           completedAt: Date.now(),
         });
