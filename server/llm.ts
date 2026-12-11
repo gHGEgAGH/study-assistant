@@ -46,27 +46,362 @@ export function getLlmCapabilities() {
   };
 }
 
-export function parseJsonSafely<T>(raw: string): T {
-  let cleaned = raw.trim();
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch && fenceMatch[1]) {
-    cleaned = fenceMatch[1].trim();
+function stripThinkingAndBom(raw: string): string {
+  return raw
+    .replace(/^\uFEFF/, '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '')
+    .trim();
+}
+
+function stripOuterCodeFence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('```')) return trimmed;
+  const firstNewline = trimmed.indexOf('\n');
+  if (firstNewline === -1) return trimmed;
+  let inner = trimmed.slice(firstNewline + 1);
+  const lastFence = inner.lastIndexOf('```');
+  if (lastFence !== -1 && inner.slice(lastFence + 3).trim() === '') {
+    inner = inner.slice(0, lastFence);
   }
-  const firstBrace = cleaned.indexOf('{');
-  const firstBracket = cleaned.indexOf('[');
+  return inner.trim();
+}
+
+function isIdentChar(ch: string): boolean {
+  return /[a-zA-Z0-9_$]/.test(ch);
+}
+
+/**
+ * Sanitizes common LLM JSON deviations without altering valid JSON strings:
+ * - Strips // and /* *\/ comments outside strings
+ * - Converts single-quoted strings outside double-quoted strings to "..."
+ * - Quotes unquoted JS object keys ({ title: ... })
+ * - Removes trailing commas before } or ]
+ * - Escapes raw control characters and invalid backslash escapes (e.g. LaTeX \alpha, \underline) inside strings
+ */
+function sanitizeJsonCandidate(input: string): string {
+  const out: string[] = [];
+  const len = input.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = input[i];
+
+    // 1. Double-quoted string literal: preserve content while fixing raw control chars & invalid escapes
+    if (ch === '"') {
+      out.push('"');
+      i += 1;
+      while (i < len) {
+        const c = input[i];
+        if (c === '\\') {
+          const next = i + 1 < len ? input[i + 1] : '';
+          if (next === 'u') {
+            const hex = input.slice(i + 2, i + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              out.push('\\u', hex);
+              i += 6;
+            } else {
+              // e.g. LaTeX \underline or \uparrow -> \\underline
+              out.push('\\\\u');
+              i += 2;
+            }
+          } else if (next && '"\\/bfnrt'.includes(next)) {
+            out.push('\\', next);
+            i += 2;
+          } else if (next) {
+            // e.g. LaTeX \alpha, \sum, \left, \{ -> \\alpha, \\sum, ...
+            out.push('\\\\', next);
+            i += 2;
+          } else {
+            out.push('\\\\');
+            i += 1;
+          }
+          continue;
+        }
+        if (c === '"') {
+          out.push('"');
+          i += 1;
+          break;
+        }
+        if (c === '\n') {
+          out.push('\\n');
+          i += 1;
+          continue;
+        }
+        if (c === '\r') {
+          out.push('\\r');
+          i += 1;
+          continue;
+        }
+        if (c === '\t') {
+          out.push('\\t');
+          i += 1;
+          continue;
+        }
+        if (c.charCodeAt(0) < 0x20) {
+          i += 1;
+          continue;
+        }
+        out.push(c);
+        i += 1;
+      }
+      continue;
+    }
+
+    // 2. Single-quoted string literal -> convert to double-quoted string
+    if (ch === "'") {
+      out.push('"');
+      i += 1;
+      while (i < len) {
+        const c = input[i];
+        if (c === '\\') {
+          const next = i + 1 < len ? input[i + 1] : '';
+          if (next === "'") {
+            out.push("'");
+            i += 2;
+          } else if (next === '"') {
+            out.push('\\"');
+            i += 2;
+          } else if (next === 'u') {
+            const hex = input.slice(i + 2, i + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              out.push('\\u', hex);
+              i += 6;
+            } else {
+              out.push('\\\\u');
+              i += 2;
+            }
+          } else if (next && '\\/bfnrt'.includes(next)) {
+            out.push('\\', next);
+            i += 2;
+          } else if (next) {
+            out.push('\\\\', next);
+            i += 2;
+          } else {
+            out.push('\\\\');
+            i += 1;
+          }
+          continue;
+        }
+        if (c === "'") {
+          out.push('"');
+          i += 1;
+          break;
+        }
+        if (c === '"') {
+          out.push('\\"');
+          i += 1;
+          continue;
+        }
+        if (c === '\n') {
+          out.push('\\n');
+          i += 1;
+          continue;
+        }
+        if (c === '\r') {
+          out.push('\\r');
+          i += 1;
+          continue;
+        }
+        if (c === '\t') {
+          out.push('\\t');
+          i += 1;
+          continue;
+        }
+        if (c.charCodeAt(0) < 0x20) {
+          i += 1;
+          continue;
+        }
+        out.push(c);
+        i += 1;
+      }
+      continue;
+    }
+
+    // 3. Single-line // comments outside strings
+    if (ch === '/' && input[i + 1] === '/') {
+      i += 2;
+      while (i < len && input[i] !== '\n') i += 1;
+      continue;
+    }
+
+    // 4. Multi-line /* */ comments outside strings
+    if (ch === '/' && input[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(input[i] === '*' && input[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+
+    // 5. Trailing commas before } or ]
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < len && /\s/.test(input[j])) j += 1;
+      if (j < len && (input[j] === '}' || input[j] === ']')) {
+        i += 1;
+        continue;
+      }
+      out.push(',');
+      i += 1;
+      continue;
+    }
+
+    // 6. Unquoted object keys after { or , (e.g. { title: "foo" })
+    if (isIdentChar(ch) && !/[0-9]/.test(ch)) {
+      let prevNonWs = '';
+      for (let k = out.length - 1; k >= 0; k--) {
+        const s = out[k].trim();
+        if (s) {
+          prevNonWs = s[s.length - 1];
+          break;
+        }
+      }
+      if (prevNonWs === '{' || prevNonWs === ',') {
+        let j = i;
+        while (j < len && isIdentChar(input[j])) j += 1;
+        const word = input.slice(i, j);
+        let k = j;
+        while (k < len && /\s/.test(input[k])) k += 1;
+        if (k < len && input[k] === ':') {
+          out.push('"', word, '"');
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join('');
+}
+
+function extractBalancedJsonSpans(text: string): string[] {
+  const spans: string[] = [];
+  const len = text.length;
+
+  for (let start = 0; start < len; start++) {
+    const opener = text[start];
+    if (opener !== '{' && opener !== '[') continue;
+
+    let depth = 0;
+    let inString: '"' | "'" | null = null;
+    let escaped = false;
+    let end = -1;
+
+    for (let i = start; i < len; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === inString) {
+          inString = null;
+        }
+        continue;
+      }
+
+      if (ch === '"' || ch === "'") {
+        inString = ch;
+        continue;
+      }
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+      } else if (ch === '}' || ch === ']') {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+        if (depth < 0) break;
+      }
+    }
+
+    if (end > start) {
+      spans.push(text.slice(start, end + 1));
+    }
+  }
+
+  // Prefer spans that look like structured objects/arrays (longer spans first)
+  return spans.sort((a, b) => b.length - a.length);
+}
+
+function tryParseJsonCandidate<T>(candidate: string): { ok: true; value: T } | { ok: false } {
+  const attempts = [candidate];
+  const sanitized = sanitizeJsonCandidate(candidate);
+  if (sanitized !== candidate) {
+    attempts.push(sanitized);
+  }
+
+  for (const attempt of attempts) {
+    try {
+      const parsed = JSON.parse(attempt) as unknown;
+      if (typeof parsed === 'string') {
+        const inner = parsed.trim();
+        if (inner.startsWith('{') || inner.startsWith('[')) {
+          try {
+            return { ok: true, value: JSON.parse(inner) as T };
+          } catch {
+            // fall through
+          }
+        }
+      }
+      if (parsed !== null && typeof parsed === 'object') {
+        return { ok: true, value: parsed as T };
+      }
+    } catch {
+      // try next attempt
+    }
+  }
+  return { ok: false };
+}
+
+export function parseJsonSafely<T>(raw: string): T {
+  const base = stripThinkingAndBom(raw);
+  if (!base) {
+    throw new Error('模型返回内容为空，无法解析 JSON。');
+  }
+
+  const directCandidates: string[] = [base];
+  const fenceStripped = stripOuterCodeFence(base);
+  if (fenceStripped !== base) {
+    directCandidates.push(fenceStripped);
+  }
+
+  for (const candidate of directCandidates) {
+    const parsed = tryParseJsonCandidate<T>(candidate);
+    if (parsed.ok) return parsed.value;
+  }
+
+  const balancedSpans = extractBalancedJsonSpans(fenceStripped);
+  for (const span of balancedSpans) {
+    const parsed = tryParseJsonCandidate<T>(span);
+    if (parsed.ok) return parsed.value;
+  }
+
+  // Final fallback: widest { ... } or [ ... ] slice sanitized
+  const firstBrace = fenceStripped.indexOf('{');
+  const firstBracket = fenceStripped.indexOf('[');
   let start = -1;
   let end = -1;
   if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
     start = firstBrace;
-    end = cleaned.lastIndexOf('}');
+    end = fenceStripped.lastIndexOf('}');
   } else if (firstBracket !== -1) {
     start = firstBracket;
-    end = cleaned.lastIndexOf(']');
+    end = fenceStripped.lastIndexOf(']');
   }
   if (start !== -1 && end > start) {
-    cleaned = cleaned.slice(start, end + 1);
+    const sliced = fenceStripped.slice(start, end + 1);
+    const parsed = tryParseJsonCandidate<T>(sliced);
+    if (parsed.ok) return parsed.value;
+    // Throw the native JSON.parse error on the sanitized slice for accurate diagnostics
+    return JSON.parse(sanitizeJsonCandidate(sliced)) as T;
   }
-  return JSON.parse(cleaned) as T;
+
+  return JSON.parse(sanitizeJsonCandidate(fenceStripped)) as T;
 }
 
 async function callOpenAICompatible(params: {
@@ -81,25 +416,38 @@ async function callOpenAICompatible(params: {
   const url = cleanBase.endsWith('/chat/completions')
     ? cleanBase
     : `${cleanBase}/chat/completions`;
-  const body: Record<string, unknown> = {
-    model: params.model,
-    messages: [
-      { role: 'system', content: params.systemInstruction },
-      { role: 'user', content: params.userContent },
-    ],
-  };
-  if (params.jsonMode) {
-    body.response_format = { type: 'json_object' };
-  }
 
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`,
-    },
-    body: JSON.stringify(body),
-  });
+  const sendRequest = async (useResponseFormat: boolean) => {
+    const body: Record<string, unknown> = {
+      model: params.model,
+      messages: [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.userContent },
+      ],
+    };
+    if (useResponseFormat) {
+      body.response_format = { type: 'json_object' };
+    }
+
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify(body),
+    });
+  };
+
+  let resp = await sendRequest(Boolean(params.jsonMode));
+  if (!resp.ok && params.jsonMode && resp.status === 400) {
+    const firstErr = await resp.text().catch(() => '');
+    if (firstErr.toLowerCase().includes('response_format')) {
+      resp = await sendRequest(false);
+    } else {
+      throw new Error(`第三方模型接口调用失败 (${resp.status}): ${firstErr.slice(0, 300)}`);
+    }
+  }
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => '');
@@ -111,10 +459,22 @@ async function callOpenAICompatible(params: {
   }
 
   const data = (await resp.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{
+      message?: {
+        content?: string | Array<{ type?: string; text?: string }>;
+      };
+    }>;
   };
-  const text = data.choices?.[0]?.message?.content;
-  if (!text) {
+  const rawContent = data.choices?.[0]?.message?.content;
+  let text = '';
+  if (typeof rawContent === 'string') {
+    text = rawContent;
+  } else if (Array.isArray(rawContent)) {
+    text = rawContent
+      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('\n');
+  }
+  if (!text.trim()) {
     throw new Error('第三方模型未返回有效内容');
   }
   return text;
@@ -348,17 +708,28 @@ export async function generateJson<T>(params: {
       data: parseJsonSafely<T>(result.text),
       usedProvider: result.usedProvider,
     };
-  } catch {
+  } catch (firstErr) {
     const repair = await generateText({
-      systemInstruction: '你是严格的 JSON 修复器。只输出合法的 JSON 对象本身，不要输出任何额外文字或解释。',
+      systemInstruction:
+        '你是严格的 JSON 修复器。只输出合法的 JSON 对象本身，不要输出任何额外文字、Markdown 代码块（```）或解释。字符串内的换行请使用 \\n，LaTeX 公式反斜杠请使用 \\\\ 转义。',
       prompt: `请将下面内容修复并转换为严格合法的 JSON：\n\n${result.text}`,
       provider: params.provider,
       jsonMode: true,
     });
-    return {
-      data: parseJsonSafely<T>(repair.text),
-      usedProvider: repair.usedProvider,
-    };
+    try {
+      return {
+        data: parseJsonSafely<T>(repair.text),
+        usedProvider: repair.usedProvider,
+      };
+    } catch (repairErr) {
+      const reason = repairErr instanceof Error ? repairErr.message : String(repairErr);
+      console.error('[generateJson] JSON parse failed after repair:', {
+        firstError: firstErr instanceof Error ? firstErr.message : String(firstErr),
+        repairError: reason,
+        rawPreview: result.text.slice(0, 300),
+      });
+      throw new Error(`AI 返回的试卷数据 JSON 格式异常（${reason}），请重试。`);
+    }
   }
 }
 
