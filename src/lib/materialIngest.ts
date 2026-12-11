@@ -34,8 +34,8 @@ export async function ingestStudyMaterial({
   providerChoice,
   onProgress,
 }: IngestMaterialParams): Promise<IngestMaterialResult> {
-  if (file.size > 150 * 1024 * 1024) {
-    throw new Error('文件超过 150MB 浏览器解析上限，请拆分为单本或分卷后再导入。');
+  if (file.size > 500 * 1024 * 1024) {
+    throw new Error('文件超过 500MB 浏览器解析上限，请拆分为单本或分卷后再导入。');
   }
 
   const derivedName = file.name.replace(/\.[^.]+$/, '').trim() || file.name;

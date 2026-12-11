@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   BookOpen,
   Check,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -14,6 +16,7 @@ import {
   Printer,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   ExamDifficulty,
@@ -36,6 +39,7 @@ import {
   getRealExamFullCounts,
   sumQuestionCounts,
 } from '../lib/examBlueprint';
+import { exportExamElementToPdf } from '../lib/pdfExport';
 import { MathText } from './MathText';
 
 interface ExamGeneratorTabProps {
@@ -50,6 +54,7 @@ interface ExamGeneratorTabProps {
   onSelectExam: (examId: string) => Promise<void>;
   onExamCreated: (exam: ExamRecord, questions: QuestionRecord[]) => void;
   onDeleteExam: (examId: string) => Promise<void>;
+  onMarkedWrongQuestions?: () => Promise<void>;
 }
 
 const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
@@ -161,7 +166,10 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   onSelectExam,
   onExamCreated,
   onDeleteExam,
+  onMarkedWrongQuestions,
 }) => {
+  const paperRef = useRef<HTMLElement>(null);
+
   // Exam Generation States
   const [subject, setSubject] = useState<Subject>('数学一');
   const [units, setUnits] = useState('导数概念、中值定理与泰勒公式');
@@ -182,12 +190,19 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [genError, setGenError] = useState('');
   const [genMeta, setGenMeta] = useState('');
 
-  // Paper View & Interactive Practice States (answers & focus hidden by default for pure exam feel)
+  // Paper View, PDF Export & Bulk Wrong-Book Marking States
   const [showAnswers, setShowAnswers] = useState(false);
   const [workbookSpacing, setWorkbookSpacing] = useState(true);
   const [selectedPracticeOptions, setSelectedPracticeOptions] = useState<Record<string, number>>(
     {}
   );
+  const [selectedMarkQuestionIds, setSelectedMarkQuestionIds] = useState<string[]>([]);
+  const [markingWrongs, setMarkingWrongs] = useState(false);
+  const [markNotice, setMarkNotice] = useState('');
+  const [markError, setMarkError] = useState('');
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [pdfProgress, setPdfProgress] = useState('');
+  const [pdfError, setPdfError] = useState('');
 
   const subjectMaterials = materials.filter((m) => m.subject === subject);
   const subjectWrongQuestions = wrongQuestions.filter((w) => w.subject === subject);
@@ -380,10 +395,70 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   };
 
   const handlePrintPdf = () => {
-    // Respect current showAnswers visibility so hiding answers & focus points excludes them from print
     setTimeout(() => {
       window.print();
     }, 60);
+  };
+
+  const handleClientPdfDownload = async () => {
+    if (!paperRef.current || !activeExam) return;
+    setExportingPdf(true);
+    setPdfError('');
+    setPdfProgress('正在初始化 PDF 生成...');
+    try {
+      const suffix = showAnswers ? '_含答案解析' : '_纯试卷';
+      await exportExamElementToPdf(paperRef.current, {
+        filename: `${activeExam.subject}_${activeExam.title}${suffix}`,
+        onProgress: setPdfProgress,
+      });
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'PDF 生成失败，请重试。');
+    } finally {
+      setExportingPdf(false);
+      setPdfProgress('');
+    }
+  };
+
+  const toggleMarkQuestion = (qId: string) => {
+    setSelectedMarkQuestionIds((prev) =>
+      prev.includes(qId) ? prev.filter((id) => id !== qId) : [...prev, qId]
+    );
+  };
+
+  const handleBulkMarkWrongQuestions = async () => {
+    if (!activeExam || selectedMarkQuestionIds.length === 0) return;
+    setMarkingWrongs(true);
+    setMarkError('');
+    setMarkNotice('');
+    try {
+      const res = await apiFetch<{ addedCount: number; skippedCount: number }>(
+        '/api/wrong-questions/bulk-from-exam',
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            examId: activeExam.id,
+            questionIds: selectedMarkQuestionIds,
+            errorReason: '试卷批量标记重点复盘',
+          }),
+        }
+      );
+      setSelectedMarkQuestionIds([]);
+      setMarkNotice(
+        res.addedCount > 0
+          ? `已将 ${res.addedCount} 道题加入错题本（自动带出科目与考点标签）${
+              res.skippedCount > 0 ? `，跳过 ${res.skippedCount} 道已存在错题` : ''
+            }。`
+          : `选中的 ${res.skippedCount} 道题此前已存在于错题本中。`
+      );
+      if (onMarkedWrongQuestions) {
+        await onMarkedWrongQuestions();
+      }
+    } catch (err) {
+      setMarkError(err instanceof Error ? err.message : '批量加入错题本失败');
+    } finally {
+      setMarkingWrongs(false);
+    }
   };
 
   return (
@@ -914,76 +989,159 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
       {/* Right Column: Authentic Kaoyan Exam Paper Preview & Print Export */}
       <div className="lg:col-span-7 space-y-5">
-        {/* Paper Toolbar */}
-        <div className="academic-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3 no-print">
-          <div className="flex items-center gap-2.5 flex-1 min-w-[200px]">
-            <FileText className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
-            <select
-              value={activeExam?.id || ''}
-              onChange={(e) => e.target.value && onSelectExam(e.target.value)}
-              className="w-full px-3.5 py-2 text-sm academic-input rounded-xl"
-            >
-              <option value="" disabled>
-                选择历史阶段试卷（共 {exams.length} 份）
-              </option>
-              {exams.map((ex) => (
-                <option key={ex.id} value={ex.id}>
-                  [{ex.subject}] {ex.title}
+        {/* Paper Toolbar (Mobile-first responsive layout, touch targets >= 44px, zero clipping) */}
+        <div className="academic-card rounded-2xl p-4 sm:px-5 space-y-3 no-print">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 flex-1 min-w-0">
+              <FileText className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+              <select
+                value={activeExam?.id || ''}
+                onChange={(e) => {
+                  if (e.target.value) {
+                    setSelectedMarkQuestionIds([]);
+                    setMarkNotice('');
+                    setMarkError('');
+                    onSelectExam(e.target.value);
+                  }
+                }}
+                className="w-full min-h-[42px] px-3.5 py-2 text-sm academic-input rounded-xl"
+              >
+                <option value="" disabled>
+                  选择历史阶段试卷（共 {exams.length} 份）
                 </option>
-              ))}
-            </select>
-          </div>
+                {exams.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    [{ex.subject}] {ex.title}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-          {activeExam && (
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setWorkbookSpacing((v) => !v)}
-                title="开启后在每题下方保留做题本式留白区，方便手写演算或打印刷题"
-                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
-                  workbookSpacing
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <PenLine className="w-3.5 h-3.5" />
-                {workbookSpacing ? '做题本留白：开' : '做题本留白：关'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowAnswers((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
-                  showAnswers
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {showAnswers ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                {showAnswers ? '隐藏答案与考点' : '显示答案与考点'}
-              </button>
-
-              <button
-                type="button"
-                onClick={handlePrintPdf}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors whitespace-nowrap"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                {showAnswers ? '打印含答案 (PDF)' : '打印纯试卷 (PDF)'}
-              </button>
-
+            {activeExam && (
               <button
                 type="button"
                 disabled={deletingExam}
                 onClick={() => handleDeleteCurrentExam(activeExam.id)}
                 title="删除当前试卷"
-                className="p-2 text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors"
+                className="self-end sm:self-auto min-h-[42px] min-w-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors shrink-0"
               >
                 {deletingExam ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Trash2 className="w-4 h-4" />
                 )}
+                <span className="sm:hidden">删除试卷</span>
+              </button>
+            )}
+          </div>
+
+          {activeExam && (
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => setWorkbookSpacing((v) => !v)}
+                title="开启后在每题下方保留做题本式留白区，方便手写演算或导出刷题"
+                className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                  workbookSpacing
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <PenLine className="w-3.5 h-3.5 shrink-0" />
+                <span>{workbookSpacing ? '留白：开' : '留白：关'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowAnswers((v) => !v)}
+                className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                  showAnswers
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {showAnswers ? (
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{showAnswers ? '隐藏答案考点' : '显示答案考点'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={selectedMarkQuestionIds.length === 0 || markingWrongs}
+                onClick={handleBulkMarkWrongQuestions}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                {markingWrongs ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <BookmarkPlus className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>加入错题本 ({selectedMarkQuestionIds.length})</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportingPdf}
+                onClick={handleClientPdfDownload}
+                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white transition-colors whitespace-nowrap shadow-xs"
+              >
+                {exportingPdf ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>生成 PDF 中...</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span>{showAnswers ? '导出含答案 PDF' : '导出纯试卷 PDF'}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handlePrintPdf}
+                className="hidden sm:inline-flex min-h-[42px] items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap"
+              >
+                <Printer className="w-3.5 h-3.5 shrink-0" />
+                <span>桌面打印</span>
+              </button>
+            </div>
+          )}
+
+          {pdfProgress && (
+            <div className="text-xs text-[var(--accent-text)] bg-[var(--accent-soft)] border border-[var(--accent)]/25 rounded-xl px-3.5 py-2.5 flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>{pdfProgress}</span>
+            </div>
+          )}
+
+          {pdfError && (
+            <div className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span>{pdfError}</span>
+              <button type="button" onClick={() => setPdfError('')} aria-label="关闭错误">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {markNotice && (
+            <div className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span>{markNotice}</span>
+              <button type="button" onClick={() => setMarkNotice('')} aria-label="关闭提示">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {markError && (
+            <div className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <span>{markError}</span>
+              <button type="button" onClick={() => setMarkError('')} aria-label="关闭错误">
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
           )}
@@ -991,7 +1149,10 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
         {/* Paper Canvas: Real Kaoyan Exam Typesetting */}
         {activeExam ? (
-          <article className="academic-card rounded-2xl p-6 sm:p-10 md:px-12 print:border-none print:p-0 print:shadow-none">
+          <article
+            ref={paperRef}
+            className="academic-card rounded-2xl p-6 sm:p-10 md:px-12 print:border-none print:p-0 print:shadow-none"
+          >
             <div className="max-w-3xl mx-auto space-y-7">
               {/* Formal Kaoyan Exam Masthead (Zero spoilers / zero knowledge points on front paper) */}
               <header className="space-y-4 pb-5 border-b-2 border-[var(--text-primary)] print:border-slate-900">
@@ -1044,12 +1205,14 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                           Array.isArray(q.options_json) && q.options_json.length > 0;
                         const isFillBlank = /填空/.test(q.q_type || '');
 
+                        const isMarked = selectedMarkQuestionIds.includes(q.id);
+
                         return (
                           <div
                             key={q.id}
                             className="print-avoid-break space-y-3 pb-4 border-b border-[var(--border-subtle)]/50 last:border-b-0 print:border-b-0 print:pb-2"
                           >
-                            {/* Question Number + Stem (Real-exam clean format) */}
+                            {/* Question Number + Stem + Screen-Only Wrong-Book Checkbox */}
                             <div className="flex items-start gap-2.5">
                               <div className="shrink-0 pt-[2px] flex items-baseline gap-1 font-serif">
                                 <span className="text-[15px] font-bold text-[var(--text-primary)] tabular-nums">
@@ -1062,9 +1225,25 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               <div className="flex-1 min-w-0">
                                 <MathText content={q.stem} className="text-[15px]" />
                               </div>
+                              <label
+                                title="勾选此题批量加入错题本"
+                                className={`no-print pdf-exclude shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition-colors select-none ${
+                                  isMarked
+                                    ? 'border-amber-500/50 bg-amber-500/12 text-amber-800 dark:text-amber-300 font-medium'
+                                    : 'border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isMarked}
+                                  onChange={() => toggleMarkQuestion(q.id)}
+                                  className="rounded border-[var(--border-strong)] accent-amber-600"
+                                />
+                                <span className="hidden sm:inline">错题</span>
+                              </label>
                             </div>
 
-                            {/* Options: Clickable cards on screen, clean plain choices on print */}
+                            {/* Options: Clickable cards on screen, clean plain choices on print/PDF */}
                             {hasOptions && (
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-6 print:gap-y-1.5 print:gap-x-6 print:pt-0.5">
                                 {q.options_json!.map((opt, idx) => {
@@ -1077,7 +1256,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                                       type="button"
                                       onClick={() => handleToggleOption(q.id, idx)}
                                       aria-pressed={isSelected}
-                                      className={`group text-left px-3.5 py-2.5 rounded-xl border transition-all flex items-start gap-2.5 print:border-0 print:bg-transparent print:p-0 print:ring-0 print:shadow-none print:rounded-none print:gap-1.5 ${
+                                      className={`pdf-clean-option group text-left px-3.5 py-2.5 rounded-xl border transition-all flex items-start gap-2.5 print:border-0 print:bg-transparent print:p-0 print:ring-0 print:shadow-none print:rounded-none print:gap-1.5 ${
                                         isSelected
                                           ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30 shadow-xs'
                                           : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)]'
@@ -1093,8 +1272,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                                       >
                                         {isSelected ? <Check className="w-3 h-3" /> : letter}
                                       </span>
-                                      {/* Print authentic option letter */}
-                                      <span className="hidden print:inline font-serif text-sm font-medium text-slate-900 shrink-0">
+                                      {/* Print / PDF authentic option letter */}
+                                      <span className="hidden print:inline pdf-only font-serif text-sm font-medium text-slate-900 shrink-0">
                                         ({letter})
                                       </span>
                                       <div className="flex-1 min-w-0">
@@ -1106,10 +1285,10 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               </div>
                             )}
 
-                            {/* Workbook-style Blank Answer Area (visible on screen & clean pure paper space on print) */}
+                            {/* Workbook-style Blank Answer Area (visible on screen & clean pure paper space on print/PDF) */}
                             {workbookSpacing ? (
                               <div
-                                className={`ml-6 mt-3 rounded-xl border border-dashed border-[var(--border-subtle)]/90 bg-[var(--bg-canvas)]/45 p-3 flex flex-col justify-between print:border-0 print:bg-transparent print:p-0 print:rounded-none ${getWorkbookSpaceClass(
+                                className={`pdf-workbook-box ml-6 mt-3 rounded-xl border border-dashed border-[var(--border-subtle)]/90 bg-[var(--bg-canvas)]/45 p-3 flex flex-col justify-between print:border-0 print:bg-transparent print:p-0 print:rounded-none ${getWorkbookSpaceClass(
                                   q.q_type || '',
                                   hasOptions
                                 )}`}
@@ -1125,7 +1304,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                                     : '解答与演算留白区'}
                                 </span>
                                 {isFillBlank && (
-                                  <div className="hidden print:block pt-2">
+                                  <div className="hidden print:block pdf-only pt-2">
                                     <span className="text-xs text-slate-500 mr-2">答：</span>
                                     <span className="inline-block w-60 border-b border-slate-400 h-4" />
                                   </div>
@@ -1134,11 +1313,11 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                             ) : (
                               !hasOptions &&
                               (isFillBlank ? (
-                                <div className="hidden print:block pl-6 pt-1">
+                                <div className="hidden print:block pdf-only pl-6 pt-1">
                                   <span className="inline-block w-56 border-b border-slate-400 h-5" />
                                 </div>
                               ) : (
-                                <div className="hidden print:block h-24" />
+                                <div className="hidden print:block pdf-only h-24" />
                               ))
                             )}
                           </div>

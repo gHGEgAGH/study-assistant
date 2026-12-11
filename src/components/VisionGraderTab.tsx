@@ -1,17 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Check,
   CheckCircle2,
   FileText,
   FileWarning,
+  Layers,
   Loader2,
+  RotateCcw,
   Sparkles,
   Upload,
 } from 'lucide-react';
 import { ExamRecord, ProviderChoice, PublicConfig, QuestionRecord } from '../types';
 import { apiFetch } from '../lib/api';
-import { compressImageToBase64 } from '../lib/imageUtils';
+import { mergeImagesToBase64 } from '../lib/imageUtils';
 import { MathText } from './MathText';
 
 interface VisionGraderTabProps {
@@ -38,11 +40,78 @@ interface GradeResult {
   archivedWrongQuestion: unknown;
 }
 
+interface QuestionDraftEntry {
+  selectedOptionIdx: number | null;
+  answerText: string;
+  imagePreview?: string;
+  imageBase64?: string;
+  imageMime?: string;
+}
+
+interface PersistedExamDraft {
+  focusedQuestionId: string;
+  checkedIds: string[];
+  entries: Record<string, QuestionDraftEntry>;
+  results: Record<string, GradeResult>;
+}
+
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+const DRAFT_STORAGE_PREFIX = 'day_in_day_out_grading_draft_v1_';
 
 function extractOptionLetter(opt: string, idx: number): string {
   const m = opt.trim().match(/^([A-F])[\.\s、:：)）]/i);
   return m ? m[1].toUpperCase() : OPTION_LETTERS[idx] || String(idx + 1);
+}
+
+function getStorageKey(examId: string): string {
+  return `${DRAFT_STORAGE_PREFIX}${examId}`;
+}
+
+function readLocalDraft(examId: string): PersistedExamDraft | null {
+  try {
+    const raw = sessionStorage.getItem(getStorageKey(examId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedExamDraft;
+    if (parsed && typeof parsed === 'object') {
+      return {
+        focusedQuestionId: parsed.focusedQuestionId || '',
+        checkedIds: Array.isArray(parsed.checkedIds) ? parsed.checkedIds : [],
+        entries: parsed.entries || {},
+        results: parsed.results || {},
+      };
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return null;
+}
+
+function writeLocalDraft(examId: string, draft: PersistedExamDraft): void {
+  try {
+    sessionStorage.setItem(getStorageKey(examId), JSON.stringify(draft));
+  } catch {
+    // If large base64 images exceed sessionStorage 5MB quota, strip images and persist answers + results
+    try {
+      const compactEntries: Record<string, QuestionDraftEntry> = {};
+      for (const [qId, entry] of Object.entries(draft.entries)) {
+        compactEntries[qId] = {
+          selectedOptionIdx: entry.selectedOptionIdx,
+          answerText: entry.answerText,
+        };
+      }
+      sessionStorage.setItem(
+        getStorageKey(examId),
+        JSON.stringify({
+          focusedQuestionId: draft.focusedQuestionId,
+          checkedIds: draft.checkedIds,
+          entries: compactEntries,
+          results: draft.results,
+        })
+      );
+    } catch {
+      // Ignore unrecoverable storage quota errors
+    }
+  }
 }
 
 export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
@@ -55,95 +124,395 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
   onGoToExamTab,
   onGradedSuccess,
 }) => {
-  const [selectedQuestionId, setSelectedQuestionId] = useState<string>('');
-  const [selectedOptionIdx, setSelectedOptionIdx] = useState<number | null>(null);
-  const [answerText, setAnswerText] = useState<string>('');
-  const [imagePreview, setImagePreview] = useState<string>('');
-  const [imageBase64, setImageBase64] = useState<string>('');
-  const [imageMime, setImageMime] = useState<string>('image/jpeg');
+  const [focusedQuestionId, setFocusedQuestionId] = useState<string>('');
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [entriesByQ, setEntriesByQ] = useState<Record<string, QuestionDraftEntry>>({});
+  const [resultsByQ, setResultsByQ] = useState<Record<string, GradeResult>>({});
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
+
+  const [compressingImage, setCompressingImage] = useState(false);
   const [grading, setGrading] = useState(false);
+  const [batchProgress, setBatchProgress] = useState('');
+  const [batchErrors, setBatchErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
-  const [result, setResult] = useState<GradeResult | null>(null);
 
+  const hydratedExamRef = useRef<string>('');
+  const cloudSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restoredFromUrlRef = useRef(false);
+
+  // Sync URL ?examId=... on first mount if user came back after reload/deep-link
   useEffect(() => {
-    if (activeQuestions.length > 0) {
-      const exists = activeQuestions.some((q) => q.id === selectedQuestionId);
-      if (!exists) {
-        setSelectedQuestionId(activeQuestions[0].id);
-        setSelectedOptionIdx(null);
+    if (restoredFromUrlRef.current || exams.length === 0) return;
+    restoredFromUrlRef.current = true;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlExamId = params.get('examId');
+      if (
+        urlExamId &&
+        urlExamId !== activeExam?.id &&
+        exams.some((ex) => ex.id === urlExamId)
+      ) {
+        onSelectExam(urlExamId).catch(() => {});
       }
-    } else {
-      setSelectedQuestionId('');
-      setSelectedOptionIdx(null);
+    } catch {
+      // Ignore malformed URL search params
     }
-  }, [activeQuestions, selectedQuestionId]);
+  }, [exams, activeExam?.id, onSelectExam]);
 
-  const currentQuestion = activeQuestions.find((q) => q.id === selectedQuestionId) || null;
-
-  const handleOptionCardClick = (opt: string, idx: number) => {
-    if (selectedOptionIdx === idx) {
-      setSelectedOptionIdx(null);
-      setAnswerText('');
+  // Hydrate persisted draft whenever activeExam changes
+  useEffect(() => {
+    const examId = activeExam?.id;
+    if (!examId) {
+      hydratedExamRef.current = '';
+      setFocusedQuestionId('');
+      setCheckedIds([]);
+      setEntriesByQ({});
+      setResultsByQ({});
       return;
     }
-    const letter = extractOptionLetter(opt, idx);
-    setSelectedOptionIdx(idx);
-    setAnswerText(`选择 ${letter}`);
+
+    if (hydratedExamRef.current === examId) return;
+    hydratedExamRef.current = examId;
+    setBatchErrors({});
+    setError('');
+
+    // Keep URL search synced silently
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('examId', examId);
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore history API restrictions
+    }
+
+    const local = readLocalDraft(examId);
+    if (local) {
+      setEntriesByQ(local.entries || {});
+      setResultsByQ(local.results || {});
+      setCheckedIds(local.checkedIds || []);
+      setFocusedQuestionId(local.focusedQuestionId || '');
+    } else {
+      setEntriesByQ({});
+      setResultsByQ({});
+      setCheckedIds([]);
+      setFocusedQuestionId('');
+      // Try cloud draft fallback
+      apiFetch<{ draft?: PersistedExamDraft | null }>(
+        `/api/grading-drafts?examId=${encodeURIComponent(examId)}`,
+        token
+      )
+        .then((res) => {
+          if (hydratedExamRef.current !== examId || !res?.draft) return;
+          const d = res.draft;
+          setEntriesByQ(d.entries || {});
+          setResultsByQ(d.results || {});
+          setCheckedIds(Array.isArray(d.checkedIds) ? d.checkedIds : []);
+          if (d.focusedQuestionId) setFocusedQuestionId(d.focusedQuestionId);
+          writeLocalDraft(examId, d);
+        })
+        .catch(() => {});
+    }
+  }, [activeExam?.id, token]);
+
+  // Ensure focusedQuestionId points to a valid question in activeQuestions
+  useEffect(() => {
+    if (activeQuestions.length === 0) {
+      setFocusedQuestionId('');
+      return;
+    }
+    const exists = activeQuestions.some((q) => q.id === focusedQuestionId);
+    if (!exists) {
+      setFocusedQuestionId(activeQuestions[0].id);
+    }
+  }, [activeQuestions, focusedQuestionId]);
+
+  // Persist changes to sessionStorage immediately & debounce sync to Supabase
+  const persistDraftState = useCallback(
+    (
+      examId: string,
+      nextFocus: string,
+      nextChecked: string[],
+      nextEntries: Record<string, QuestionDraftEntry>,
+      nextResults: Record<string, GradeResult>
+    ) => {
+      const snapshot: PersistedExamDraft = {
+        focusedQuestionId: nextFocus,
+        checkedIds: nextChecked,
+        entries: nextEntries,
+        results: nextResults,
+      };
+      writeLocalDraft(examId, snapshot);
+
+      if (cloudSyncTimerRef.current) clearTimeout(cloudSyncTimerRef.current);
+      cloudSyncTimerRef.current = setTimeout(() => {
+        const cloudSafeEntries: Record<string, QuestionDraftEntry> = {};
+        for (const [qId, item] of Object.entries(nextEntries)) {
+          cloudSafeEntries[qId] = {
+            selectedOptionIdx: item.selectedOptionIdx,
+            answerText: item.answerText,
+          };
+        }
+        apiFetch('/api/grading-drafts', token, {
+          method: 'PUT',
+          body: JSON.stringify({
+            examId,
+            draft: {
+              focusedQuestionId: nextFocus,
+              checkedIds: nextChecked,
+              entries: cloudSafeEntries,
+              results: nextResults,
+            },
+          }),
+        }).catch(() => {});
+      }, 900);
+    },
+    [token]
+  );
+
+  useEffect(() => {
+    if (!activeExam?.id || hydratedExamRef.current !== activeExam.id) return;
+    persistDraftState(activeExam.id, focusedQuestionId, checkedIds, entriesByQ, resultsByQ);
+  }, [activeExam?.id, focusedQuestionId, checkedIds, entriesByQ, resultsByQ, persistDraftState]);
+
+  const currentQuestion = useMemo(
+    () => activeQuestions.find((q) => q.id === focusedQuestionId) || null,
+    [activeQuestions, focusedQuestionId]
+  );
+
+  const currentEntry: QuestionDraftEntry = currentQuestion
+    ? entriesByQ[currentQuestion.id] || { selectedOptionIdx: null, answerText: '' }
+    : { selectedOptionIdx: null, answerText: '' };
+
+  const currentResult = currentQuestion ? resultsByQ[currentQuestion.id] || null : null;
+
+  const updateCurrentEntry = (updater: (prev: QuestionDraftEntry) => QuestionDraftEntry) => {
+    if (!currentQuestion) return;
+    const qId = currentQuestion.id;
+    setEntriesByQ((prev) => {
+      const existing = prev[qId] || { selectedOptionIdx: null, answerText: '' };
+      return {
+        ...prev,
+        [qId]: updater(existing),
+      };
+    });
+  };
+
+  const handleOptionCardClick = (opt: string, idx: number) => {
+    if (!currentQuestion) return;
+    const qId = currentQuestion.id;
+    updateCurrentEntry((prev) => {
+      if (prev.selectedOptionIdx === idx) {
+        return { ...prev, selectedOptionIdx: null, answerText: '' };
+      }
+      const letter = extractOptionLetter(opt, idx);
+      return { ...prev, selectedOptionIdx: idx, answerText: `选择 ${letter}` };
+    });
+    // Auto-check question into batch selection when user answers it
+    setCheckedIds((prev) => (prev.includes(qId) ? prev : [...prev, qId]));
   };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setError('');
-    setResult(null);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length === 0 || !currentQuestion) return;
 
+    const qId = currentQuestion.id;
+    setError('');
+    setCompressingImage(true);
     try {
-      const compressed = await compressImageToBase64(file);
-      setImagePreview(compressed.dataUrl);
-      setImageBase64(compressed.base64);
-      setImageMime(compressed.mimeType);
+      const merged = await mergeImagesToBase64(files);
+      setEntriesByQ((prev) => {
+        const existing = prev[qId] || { selectedOptionIdx: null, answerText: '' };
+        return {
+          ...prev,
+          [qId]: {
+            ...existing,
+            imagePreview: merged.dataUrl,
+            imageBase64: merged.base64,
+            imageMime: merged.mimeType,
+          },
+        };
+      });
+      setCheckedIds((prev) => (prev.includes(qId) ? prev : [...prev, qId]));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '图片处理失败');
+      setError(
+        err instanceof Error
+          ? err.message
+          : '无法读取所选照片，若浏览器禁止了相机权限，请点击「从相册/文件选图」重试。'
+      );
     } finally {
-      e.target.value = '';
+      setCompressingImage(false);
     }
   };
 
-  const handleGrade = async (e: React.FormEvent) => {
+  const toggleCheckedQuestion = (qId: string) => {
+    setCheckedIds((prev) =>
+      prev.includes(qId) ? prev.filter((id) => id !== qId) : [...prev, qId]
+    );
+  };
+
+  const answeredQuestionIds = useMemo(() => {
+    return activeQuestions
+      .filter((q) => {
+        const entry = entriesByQ[q.id];
+        return Boolean(entry && (entry.answerText.trim() || entry.imageBase64));
+      })
+      .map((q) => q.id);
+  }, [activeQuestions, entriesByQ]);
+
+  const targetBatchIds = useMemo(() => {
+    const validChecked = checkedIds.filter((id) => {
+      const entry = entriesByQ[id];
+      return Boolean(entry && (entry.answerText.trim() || entry.imageBase64));
+    });
+    if (validChecked.length > 0) return validChecked;
+    return answeredQuestionIds;
+  }, [checkedIds, answeredQuestionIds, entriesByQ]);
+
+  const gradeSingleQuestion = async (qId: string): Promise<boolean> => {
+    const entry = entriesByQ[qId];
+    if (!entry || (!entry.answerText.trim() && !entry.imageBase64)) {
+      return false;
+    }
+
+    const res = await apiFetch<GradeResult>('/api/grade', token, {
+      method: 'POST',
+      body: JSON.stringify({
+        questionId: qId,
+        answerText: entry.answerText.trim() || undefined,
+        imageBase64: entry.imageBase64 || undefined,
+        mimeType: entry.imageBase64 ? entry.imageMime : undefined,
+        providerChoice,
+      }),
+    });
+
+    setResultsByQ((prev) => ({
+      ...prev,
+      [qId]: res,
+    }));
+    return true;
+  };
+
+  const handleGradeCurrent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedQuestionId) {
+    if (!currentQuestion) {
       setError('请先选择要批改的题目。');
       return;
     }
-    if (!answerText.trim() && !imageBase64) {
+    if (!currentEntry.answerText.trim() && !currentEntry.imageBase64) {
       setError('请输入你的作答答案或解题步骤，或附加作答照片。');
       return;
     }
 
     setGrading(true);
     setError('');
-    setResult(null);
+    setBatchProgress(`正在批改第 ${currentQuestion.q_num} 题...`);
+    setBatchErrors((prev) => {
+      const next = { ...prev };
+      delete next[currentQuestion.id];
+      return next;
+    });
 
     try {
-      const res = await apiFetch<GradeResult>('/api/grade', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          questionId: selectedQuestionId,
-          answerText: answerText.trim() || undefined,
-          imageBase64: imageBase64 || undefined,
-          mimeType: imageBase64 ? imageMime : undefined,
-          providerChoice,
-        }),
-      });
-      setResult(res);
+      await gradeSingleQuestion(currentQuestion.id);
       await onGradedSuccess();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI 批改失败');
     } finally {
       setGrading(false);
+      setBatchProgress('');
     }
   };
+
+  const handleBatchGrade = async () => {
+    if (targetBatchIds.length === 0) {
+      setError('请先填写至少一道题目的答案或上传作答照片，再点击批量批改。');
+      return;
+    }
+
+    setGrading(true);
+    setError('');
+    setBatchErrors({});
+
+    const total = targetBatchIds.length;
+    let cursor = 0;
+    let done = 0;
+    let successCount = 0;
+    const errorsMap: Record<string, string> = {};
+    const CONCURRENCY = Math.min(2, total);
+
+    const worker = async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= total) break;
+
+        const qId = targetBatchIds[idx];
+        const qObj = activeQuestions.find((q) => q.id === qId);
+        setBatchProgress(
+          `正在批量采分批改（${Math.min(done + 1, total)} / ${total} 题${
+            qObj ? ` · 第 ${qObj.q_num} 题` : ''
+          }）...`
+        );
+
+        try {
+          await gradeSingleQuestion(qId);
+          successCount += 1;
+        } catch (err) {
+          errorsMap[qId] = err instanceof Error ? err.message : '批改失败';
+        } finally {
+          done += 1;
+          setBatchProgress(`已完成 ${done} / ${total} 题批改...`);
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+      setBatchErrors(errorsMap);
+      if (successCount > 0) {
+        await onGradedSuccess();
+      }
+      if (Object.keys(errorsMap).length > 0) {
+        setError(`有 ${Object.keys(errorsMap).length} 道题批改遇到异常，其余题目已保存结果，可点击对应题号单独重试。`);
+      }
+    } finally {
+      setGrading(false);
+      setBatchProgress('');
+    }
+  };
+
+  const handleClearExamDraft = () => {
+    if (!activeExam) return;
+    try {
+      sessionStorage.removeItem(getStorageKey(activeExam.id));
+    } catch {
+      // Ignore
+    }
+    setEntriesByQ({});
+    setResultsByQ({});
+    setCheckedIds([]);
+    setBatchErrors({});
+    setError('');
+  };
+
+  const batchSummary = useMemo(() => {
+    const gradedList = activeQuestions
+      .map((q) => ({ q, res: resultsByQ[q.id] }))
+      .filter((item): item is { q: QuestionRecord; res: GradeResult } => Boolean(item.res));
+
+    const earned = gradedList.reduce((s, item) => s + (item.res.score || 0), 0);
+    const possible = gradedList.reduce((s, item) => s + (item.res.maxScore || 0), 0);
+    const wrongCount = gradedList.filter((item) => !item.res.isFullScore).length;
+
+    return {
+      count: gradedList.length,
+      earned: Math.round(earned * 10) / 10,
+      possible: Math.round(possible * 10) / 10,
+      wrongCount,
+      items: gradedList,
+    };
+  }, [activeQuestions, resultsByQ]);
 
   if (exams.length === 0) {
     return (
@@ -156,14 +525,14 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
             还没有可批改的模拟试卷
           </h2>
           <p className="text-xs text-[var(--text-secondary)] leading-[1.75] max-w-md mx-auto">
-            先前往「阶段出卷」定制一份模拟卷，即可回到这里按题号提交答案或手写拍照，AI 会自动比对采分点并把未满分错题归档至错题本。
+            先前往「阶段出卷」定制一份模拟卷，即可回到这里进行单题或批量连续作答批改，切换模块时作答与批改进度会自动保留。
           </p>
         </div>
         {onGoToExamTab && (
           <button
             type="button"
             onClick={onGoToExamTab}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors"
+            className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white transition-colors"
           >
             <Sparkles className="w-3.5 h-3.5" />
             前往阶段出卷生成试卷
@@ -175,70 +544,147 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
-      {/* Left: Exam & Question Selector + Text/Photo Answer */}
-      <div className="lg:col-span-6 academic-card rounded-2xl p-6 sm:p-7 space-y-5">
-        <div className="border-b border-[var(--border-subtle)] pb-4">
-          <h2 className="text-base font-semibold text-[var(--text-primary)]">
-            选择题目并提交作答
-          </h2>
-          <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
-            可直接点击选项卡片、输入解题步骤/代码，或附带拍照上传；未满分题目将自动归档错题本并更新薄弱点记忆
-          </p>
+      {/* Left: Exam Selector + Batch Question Navigator + Answer Composer */}
+      <div className="lg:col-span-6 academic-card rounded-2xl p-5 sm:p-7 space-y-5">
+        <div className="border-b border-[var(--border-subtle)] pb-4 flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">
+              做题批改（支持多题批量连续批改）
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+              切换至错题本或其他页面再返回时，当前题号、作答草稿与批改结果会自动持久化保留
+            </p>
+          </div>
+          {(answeredQuestionIds.length > 0 || batchSummary.count > 0) && (
+            <button
+              type="button"
+              onClick={handleClearExamDraft}
+              title="清空本卷本地草稿与批改记录"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3 h-3" />
+              重置作答
+            </button>
+          )}
         </div>
 
-        <form onSubmit={handleGrade} className="space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--text-secondary)]">关联试卷</label>
-              <select
-                value={activeExam?.id || ''}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setSelectedOptionIdx(null);
-                    setResult(null);
-                    onSelectExam(e.target.value);
-                  }
-                }}
-                className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
-              >
-                <option value="" disabled>
-                  请选择试卷
+        <form onSubmit={handleGradeCurrent} className="space-y-5">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-[var(--text-secondary)]">关联试卷</label>
+            <select
+              value={activeExam?.id || ''}
+              onChange={(e) => {
+                if (e.target.value) {
+                  onSelectExam(e.target.value);
+                }
+              }}
+              className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
+            >
+              <option value="" disabled>
+                请选择试卷
+              </option>
+              {exams.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  [{ex.subject}] {ex.title}
                 </option>
-                {exams.map((ex) => (
-                  <option key={ex.id} value={ex.id}>
-                    [{ex.subject}] {ex.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--text-secondary)]">对应题号</label>
-              <select
-                value={selectedQuestionId}
-                onChange={(e) => {
-                  setSelectedQuestionId(e.target.value);
-                  setSelectedOptionIdx(null);
-                  setResult(null);
-                }}
-                disabled={activeQuestions.length === 0}
-                className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl disabled:opacity-60"
-              >
-                {activeQuestions.length === 0 ? (
-                  <option value="">请先选择含题目的试卷</option>
-                ) : (
-                  activeQuestions.map((q) => (
-                    <option key={q.id} value={q.id}>
-                      第 {q.q_num} 题 · {q.q_type}（{q.score_points}分）
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+              ))}
+            </select>
           </div>
 
+          {/* Interactive Batch Question Strip */}
+          {activeQuestions.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[var(--text-secondary)]">
+                  试卷题号导航（已作答 {answeredQuestionIds.length}/{activeQuestions.length} · 已勾 {checkedIds.length}）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCheckedIds(answeredQuestionIds)}
+                    disabled={answeredQuestionIds.length === 0}
+                    className="text-[var(--accent-text)] hover:underline font-medium disabled:opacity-40"
+                  >
+                    勾选已答题目
+                  </button>
+                  {checkedIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCheckedIds([])}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      清空勾选
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                {activeQuestions.map((q) => {
+                  const isFocused = q.id === focusedQuestionId;
+                  const isChecked = checkedIds.includes(q.id);
+                  const entry = entriesByQ[q.id];
+                  const hasInput = Boolean(entry && (entry.answerText.trim() || entry.imageBase64));
+                  const graded = resultsByQ[q.id];
+                  const qErr = batchErrors[q.id];
+
+                  return (
+                    <div
+                      key={q.id}
+                      className={`flex items-center gap-2 px-2.5 py-2 rounded-xl border transition-all ${
+                        isFocused
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleCheckedQuestion(q.id)}
+                        aria-label={`批量勾选第 ${q.q_num} 题`}
+                        className="rounded border-[var(--border-strong)] accent-[var(--accent)] shrink-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setFocusedQuestionId(q.id)}
+                        className="flex-1 min-w-0 text-left flex items-center justify-between gap-1"
+                      >
+                        <span className="text-xs font-medium text-[var(--text-primary)] truncate tabular-nums">
+                          第 {q.q_num} 题
+                        </span>
+                        {graded ? (
+                          <span
+                            className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+                              graded.isFullScore
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {graded.score}/{graded.maxScore}
+                          </span>
+                        ) : qErr ? (
+                          <span className="text-[10px] text-red-600 dark:text-red-400 shrink-0">
+                            异常
+                          </span>
+                        ) : hasInput ? (
+                          <span className="text-[10px] text-[var(--accent-text)] font-medium shrink-0">
+                            已填
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-[var(--text-muted)] shrink-0">
+                            {q.score_points}分
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {currentQuestion && (
-            <div className="p-5 rounded-xl academic-subtle space-y-4">
+            <div className="p-4 sm:p-5 rounded-xl academic-subtle space-y-4">
               <div className="text-xs text-[var(--text-muted)] flex items-center justify-between gap-2">
                 <span>
                   第 {currentQuestion.q_num} 题 · {currentQuestion.knowledge_point}
@@ -252,11 +698,11 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
                 currentQuestion.options_json.length > 0 && (
                   <div className="space-y-2 pt-1">
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      点击选项卡片可快速填入作答：
+                      点击选项卡片可快速作答并自动纳入批量列表：
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {currentQuestion.options_json.map((opt, idx) => {
-                        const isSelected = selectedOptionIdx === idx;
+                        const isSelected = currentEntry.selectedOptionIdx === idx;
                         const letter = OPTION_LETTERS[idx] || String(idx + 1);
                         return (
                           <button
@@ -264,7 +710,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
                             type="button"
                             onClick={() => handleOptionCardClick(opt, idx)}
                             aria-pressed={isSelected}
-                            className={`group text-left p-3 rounded-xl border transition-all flex items-start gap-2.5 ${
+                            className={`group text-left p-3 rounded-xl border transition-all flex items-start gap-2.5 min-h-[44px] ${
                               isSelected
                                 ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30 shadow-xs'
                                 : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)]'
@@ -293,16 +739,20 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-[var(--text-secondary)]">
-              输入你的作答答案或关键推导步骤
+              第 {currentQuestion?.q_num || '-'} 题作答答案或关键推导步骤
             </label>
             <textarea
-              rows={5}
-              value={answerText}
+              rows={4}
+              value={currentEntry.answerText}
               onChange={(e) => {
-                setAnswerText(e.target.value);
-                if (selectedOptionIdx !== null) setSelectedOptionIdx(null);
+                const val = e.target.value;
+                updateCurrentEntry((prev) => ({
+                  ...prev,
+                  answerText: val,
+                  selectedOptionIdx: null,
+                }));
               }}
-              placeholder="例如：选 B；或者写下关键推导步骤、C/C++ 算法思路、英语翻译/作文段落..."
+              placeholder="输入本题答案、推导过程、代码思路或英语段落；填好后可切换下一题继续作答，最后一键批量批改..."
               className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7]"
             />
           </div>
@@ -310,7 +760,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
           {config.llm.customReady && (
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-[var(--text-secondary)]">
-                {imageBase64 ? '识图与批改引擎' : '批改引擎'}
+                {currentEntry.imageBase64 ? '识图与批改引擎' : '批改引擎'}
               </label>
               <select
                 value={providerChoice}
@@ -320,14 +770,14 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
                 <option value="auto">
                   默认引擎（
                   {config.llm.defaultProvider === 'openai_compatible'
-                    ? imageBase64
+                    ? currentEntry.imageBase64
                       ? config.llm.customVisionModel || config.llm.customTextModel
                       : config.llm.customTextModel
                     : 'Gemini'}
                   ）
                 </option>
                 <option value="openai_compatible">
-                  {imageBase64
+                  {currentEntry.imageBase64
                     ? config.llm.customVisionModel || config.llm.customTextModel
                     : config.llm.customTextModel}
                 </option>
@@ -336,198 +786,282 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
             </div>
           )}
 
-          <details className="border border-[var(--border-subtle)] rounded-xl p-3.5 bg-[var(--bg-subtle)]">
-            <summary className="text-xs font-medium text-[var(--text-secondary)] cursor-pointer select-none">
-              附带上传手写答题卡照片（可选）
-            </summary>
-            <div className="mt-3 space-y-2.5">
-              <div className="grid grid-cols-2 gap-3">
-                <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
-                  <Camera className="w-4 h-4 text-[var(--accent-text)]" />
-                  手机拍照
-                  <input
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    onChange={handleImagePick}
-                    className="hidden"
-                  />
-                </label>
-                <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
-                  <Upload className="w-4 h-4 text-[var(--accent-text)]" />
-                  选择图片
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleImagePick}
-                    className="hidden"
-                  />
-                </label>
-              </div>
-
-              {imagePreview && (
-                <div className="relative border border-[var(--border-subtle)] rounded-xl overflow-hidden bg-[var(--bg-surface)]">
-                  <img
-                    src={imagePreview}
-                    alt="手写答卷预览"
-                    className="w-full max-h-60 object-contain mx-auto"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setImagePreview('');
-                      setImageBase64('');
-                    }}
-                    className="absolute top-2 right-2 px-2.5 py-1 text-xs bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                  >
-                    移除图片
-                  </button>
-                </div>
-              )}
+          {/* Accessible Mobile-Friendly Photo / File Picker */}
+          <div className="border border-[var(--border-subtle)] rounded-xl p-3.5 bg-[var(--bg-subtle)] space-y-3">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-[var(--text-secondary)]">
+                手写答题卡拍照 / 多图拼接上传（可选）
+              </span>
+              <span className="text-[11px] text-[var(--text-muted)]">
+                支持一次选最多 4 张竖向拼接
+              </span>
             </div>
-          </details>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="relative flex items-center justify-center gap-2 min-h-[44px] py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+                {compressingImage ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-text)]" />
+                ) : (
+                  <Camera className="w-4 h-4 text-[var(--accent-text)]" />
+                )}
+                {compressingImage ? '处理中...' : '后置相机拍照'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  disabled={compressingImage || grading}
+                  onChange={handleImagePick}
+                  className="sr-only"
+                />
+              </label>
+              <label className="relative flex items-center justify-center gap-2 min-h-[44px] py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+                <Upload className="w-4 h-4 text-[var(--accent-text)]" />
+                从相册/文件选图
+                <input
+                  type="file"
+                  multiple
+                  accept="image/*,.png,.jpg,.jpeg,.webp"
+                  disabled={compressingImage || grading}
+                  onChange={handleImagePick}
+                  className="sr-only"
+                />
+              </label>
+            </div>
+
+            {currentEntry.imagePreview && (
+              <div className="relative border border-[var(--border-subtle)] rounded-xl overflow-hidden bg-[var(--bg-surface)]">
+                <img
+                  src={currentEntry.imagePreview}
+                  alt="手写答卷预览"
+                  className="w-full max-h-60 object-contain mx-auto"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateCurrentEntry((prev) => ({
+                      ...prev,
+                      imagePreview: undefined,
+                      imageBase64: undefined,
+                      imageMime: undefined,
+                    }))
+                  }
+                  className="absolute top-2 right-2 px-2.5 py-1 text-xs bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  移除图片
+                </button>
+              </div>
+            )}
+          </div>
 
           {error && (
-            <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
+            <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 leading-relaxed">
               {error}
             </div>
           )}
 
-          <button
-            type="submit"
-            disabled={grading || !selectedQuestionId || (!answerText.trim() && !imageBase64)}
-            className="w-full py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
-          >
-            {grading ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                AI 逐步骤判分中...
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-4 h-4" />
-                AI 采分点批改
-              </>
-            )}
-          </button>
+          {batchProgress && (
+            <div className="p-3 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 text-xs text-[var(--accent-text)] flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>{batchProgress}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="submit"
+              disabled={
+                grading ||
+                !currentQuestion ||
+                (!currentEntry.answerText.trim() && !currentEntry.imageBase64)
+              }
+              className="min-h-[44px] py-2.5 px-4 rounded-xl border border-[var(--accent)] bg-[var(--bg-surface)] hover:bg-[var(--accent-soft)] disabled:opacity-50 text-[var(--accent-text)] text-xs sm:text-sm font-medium transition-colors inline-flex items-center justify-center gap-2"
+            >
+              {grading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+              批改当前第 {currentQuestion?.q_num || '-'} 题
+            </button>
+
+            <button
+              type="button"
+              onClick={handleBatchGrade}
+              disabled={grading || targetBatchIds.length === 0}
+              className="min-h-[44px] py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs sm:text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
+            >
+              {grading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  批量采分判分中...
+                </>
+              ) : (
+                <>
+                  <Layers className="w-4 h-4" />
+                  批量批改（{targetBatchIds.length} 题）
+                </>
+              )}
+            </button>
+          </div>
         </form>
       </div>
 
-      {/* Right: AI Rubric Feedback Panel */}
-      <div className="lg:col-span-6 academic-card rounded-2xl p-6 sm:p-7 space-y-5">
-        <div className="border-b border-[var(--border-subtle)] pb-4 flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
-              逐步骤采分点批改报告
-            </h2>
-            <p className="text-xs text-[var(--text-muted)] mt-1">
-              比对标准答案与步骤采分细则，自动识别扣分节点
-            </p>
-          </div>
-          {result && (
-            <span className="text-xs text-[var(--text-muted)] px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)]">
-              {result.usedProvider}
-            </span>
-          )}
-        </div>
-
-        {result ? (
-          <div className="space-y-5 max-w-3xl">
-            <div
-              className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${
-                result.isFullScore
-                  ? 'bg-emerald-500/10 border-emerald-500/25'
-                  : 'bg-amber-500/10 border-amber-500/25'
-              }`}
-            >
-              <div className="flex items-center gap-3">
-                {result.isFullScore ? (
-                  <CheckCircle2 className="w-6 h-6 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                ) : (
-                  <FileWarning className="w-6 h-6 text-amber-600 dark:text-amber-400 shrink-0" />
-                )}
-                <div>
-                  <div className="text-sm font-semibold text-[var(--text-primary)]">
-                    {result.isFullScore
-                      ? '作答完整 · 全部采分点命中'
-                      : `已自动归档错题本 · 归因：${result.errorReason}`}
-                  </div>
-                  <div className="text-xs text-[var(--text-secondary)] mt-0.5">
-                    关联考点：{result.knowledgePoint}
-                  </div>
-                </div>
-              </div>
-              <div className="text-right shrink-0">
-                <div className="text-2xl font-bold font-mono tabular-nums text-[var(--text-primary)]">
-                  {result.score}{' '}
-                  <span className="text-sm font-normal text-[var(--text-muted)]">
-                    / {result.maxScore}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {result.recognizedWork && (
-              <div className="space-y-1.5">
-                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">作答内容摘要</h3>
-                <div className="p-4 rounded-xl academic-subtle text-sm">
-                  <MathText content={result.recognizedWork} className="text-sm" />
-                </div>
-              </div>
-            )}
-
-            <div className="space-y-1.5">
-              <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
-                逐步骤纠错与采分反馈
+      {/* Right: Batch Overview + Focused AI Rubric Feedback Panel */}
+      <div className="lg:col-span-6 space-y-5">
+        {batchSummary.count > 0 && (
+          <div className="academic-card rounded-2xl p-5 space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                本卷累计批改概览（已持久化保存）
               </h3>
-              <div className="p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-sm">
-                <MathText content={result.stepFeedback} className="text-sm" />
+              <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                <span className="text-[var(--accent-text)] font-semibold">
+                  {batchSummary.earned} / {batchSummary.possible} 分
+                </span>
+                {batchSummary.wrongCount > 0 && (
+                  <span className="text-amber-700 dark:text-amber-300">
+                    · 已归档 {batchSummary.wrongCount} 道错题
+                  </span>
+                )}
               </div>
             </div>
-
-            {result.pitfallNote && (
-              <div className="p-4 rounded-xl academic-subtle space-y-1.5">
-                <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  已沉淀避坑笔记（同步至薄弱点记忆）
-                </div>
-                <MathText
-                  content={result.pitfallNote}
-                  className="text-xs text-[var(--text-secondary)]"
-                />
-              </div>
-            )}
-
-            {currentQuestion && (
-              <details className="pt-3 border-t border-[var(--border-subtle)]">
-                <summary className="text-xs font-medium text-[var(--accent-text)] cursor-pointer hover:underline select-none">
-                  查看本题标准参考答案与完整解析
-                </summary>
-                <div className="mt-3 p-4 rounded-xl academic-subtle space-y-2.5 text-sm">
-                  <div className="text-xs font-semibold text-[var(--accent-text)]">参考答案</div>
-                  <MathText content={currentQuestion.answer} className="text-sm" />
-                  <div className="text-xs font-semibold text-[var(--text-secondary)] pt-2">
-                    解析
-                  </div>
-                  <MathText content={currentQuestion.analysis} className="text-sm" />
-                </div>
-              </details>
-            )}
-          </div>
-        ) : (
-          <div className="py-16 px-4 text-center space-y-4">
-            <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
-              <Sparkles className="w-6 h-6" />
-            </div>
-            <div className="space-y-1.5 max-w-sm mx-auto">
-              <p className="text-sm font-semibold text-[var(--text-primary)]">
-                等待提交作答并批改
-              </p>
-              <p className="text-xs text-[var(--text-muted)] leading-[1.75]">
-                在左侧选择试卷题号、点击选项卡片或输入推导步骤后点击「AI 采分点批改」，即可获得逐步骤得分反馈与错题归因。
-              </p>
+            <div className="flex flex-wrap gap-2">
+              {batchSummary.items.map(({ q, res }) => {
+                const active = q.id === focusedQuestionId;
+                return (
+                  <button
+                    key={q.id}
+                    type="button"
+                    onClick={() => setFocusedQuestionId(q.id)}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-mono tabular-nums transition-colors ${
+                      active
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                        : res.isFullScore
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    #{q.q_num}: {res.score}/{res.maxScore}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
+
+        <div className="academic-card rounded-2xl p-5 sm:p-7 space-y-5">
+          <div className="border-b border-[var(--border-subtle)] pb-4 flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                第 {currentQuestion?.q_num || '-'} 题 · 逐步骤采分点批改报告
+              </h2>
+              <p className="text-xs text-[var(--text-muted)] mt-1">
+                点击左侧或上方题号徽章可随时回看任意已批改题目的纠错细节
+              </p>
+            </div>
+            {currentResult && (
+              <span className="text-xs text-[var(--text-muted)] px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] shrink-0">
+                {currentResult.usedProvider}
+              </span>
+            )}
+          </div>
+
+          {currentResult ? (
+            <div className="space-y-5 max-w-3xl">
+              <div
+                className={`p-4 rounded-xl border flex items-center justify-between gap-4 ${
+                  currentResult.isFullScore
+                    ? 'bg-emerald-500/10 border-emerald-500/25'
+                    : 'bg-amber-500/10 border-amber-500/25'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  {currentResult.isFullScore ? (
+                    <CheckCircle2 className="w-6 h-6 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <FileWarning className="w-6 h-6 text-amber-600 dark:text-amber-400 shrink-0" />
+                  )}
+                  <div>
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">
+                      {currentResult.isFullScore
+                        ? '作答完整 · 全部采分点命中'
+                        : `已自动归档错题本 · 归因：${currentResult.errorReason}`}
+                    </div>
+                    <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                      关联考点：{currentResult.knowledgePoint}
+                    </div>
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <div className="text-2xl font-bold font-mono tabular-nums text-[var(--text-primary)]">
+                    {currentResult.score}{' '}
+                    <span className="text-sm font-normal text-[var(--text-muted)]">
+                      / {currentResult.maxScore}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {currentResult.recognizedWork && (
+                <div className="space-y-1.5">
+                  <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                    作答内容摘要
+                  </h3>
+                  <div className="p-4 rounded-xl academic-subtle text-sm">
+                    <MathText content={currentResult.recognizedWork} className="text-sm" />
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                  逐步骤纠错与采分反馈
+                </h3>
+                <div className="p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-sm">
+                  <MathText content={currentResult.stepFeedback} className="text-sm" />
+                </div>
+              </div>
+
+              {currentResult.pitfallNote && (
+                <div className="p-4 rounded-xl academic-subtle space-y-1.5">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    已沉淀避坑笔记（同步至薄弱点记忆）
+                  </div>
+                  <MathText
+                    content={currentResult.pitfallNote}
+                    className="text-xs text-[var(--text-secondary)]"
+                  />
+                </div>
+              )}
+
+              {currentQuestion && (
+                <details className="pt-3 border-t border-[var(--border-subtle)]">
+                  <summary className="text-xs font-medium text-[var(--accent-text)] cursor-pointer hover:underline select-none">
+                    查看本题标准参考答案与完整解析
+                  </summary>
+                  <div className="mt-3 p-4 rounded-xl academic-subtle space-y-2.5 text-sm">
+                    <div className="text-xs font-semibold text-[var(--accent-text)]">参考答案</div>
+                    <MathText content={currentQuestion.answer} className="text-sm" />
+                    <div className="text-xs font-semibold text-[var(--text-secondary)] pt-2">
+                      解析
+                    </div>
+                    <MathText content={currentQuestion.analysis} className="text-sm" />
+                  </div>
+                </details>
+              )}
+            </div>
+          ) : (
+            <div className="py-14 px-4 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
+                <Sparkles className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5 max-w-sm mx-auto">
+                <p className="text-sm font-semibold text-[var(--text-primary)]">
+                  等待提交作答并批改
+                </p>
+                <p className="text-xs text-[var(--text-muted)] leading-[1.75]">
+                  你可以连续填答或拍照上传多道题目，然后点击「批量批改」一次性并发判分；切去错题本复盘后再切回来，结果依然完整保留。
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

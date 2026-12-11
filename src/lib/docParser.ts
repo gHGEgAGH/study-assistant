@@ -34,6 +34,68 @@ function cleanTextStr(input: string): string {
   return input.replace(/\u0000/g, '').trim();
 }
 
+async function readTextFileSafely(
+  file: File,
+  onProgress?: (message: string) => void
+): Promise<string> {
+  if (file.size <= 16 * 1024 * 1024 || typeof file.stream !== 'function') {
+    return cleanTextStr(await file.text());
+  }
+
+  const reader = file.stream().getReader();
+  const decoder = new TextDecoder('utf-8');
+  const pieces: string[] = [];
+  let loaded = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      loaded += value.byteLength;
+      pieces.push(decoder.decode(value, { stream: true }));
+      const pct = Math.min(99, Math.round((loaded / Math.max(1, file.size)) * 100));
+      onProgress?.(`正在流式读取超大文本（${pct}%）...`);
+    }
+  }
+  const tail = decoder.decode();
+  if (tail) pieces.push(tail);
+  return cleanTextStr(pieces.join(''));
+}
+
+class FileSliceRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+  private file: File;
+  private aborted = false;
+
+  constructor(file: File, initialData: Uint8Array) {
+    super(file.size, initialData, false, file.name);
+    this.file = file;
+  }
+
+  override requestDataRange(begin: number, end: number): void {
+    if (this.aborted) return;
+    const safeBegin = Math.max(0, begin);
+    const safeEnd = Math.min(this.file.size, end);
+    this.file
+      .slice(safeBegin, safeEnd)
+      .arrayBuffer()
+      .then((buf) => {
+        if (!this.aborted) {
+          this.onDataRange(safeBegin, new Uint8Array(buf));
+        }
+      })
+      .catch(() => {
+        if (!this.aborted) {
+          this.onDataRange(safeBegin, null);
+        }
+      });
+  }
+
+  override abort(): void {
+    this.aborted = true;
+    super.abort();
+  }
+}
+
 export function parsePageRange(rangeInput: string | undefined, totalPages: number): number[] {
   const clean = (rangeInput || '').trim();
   if (!clean) {
@@ -256,7 +318,7 @@ export async function extractDocumentInBrowser(
 
   if (lower.endsWith('.txt') || lower.endsWith('.md') || file.type.startsWith('text/')) {
     options.onProgress?.('正在本地读取文本并按章节整理...');
-    const raw = cleanTextStr(await file.text());
+    const raw = await readTextFileSafely(file, options.onProgress);
     const chapters = splitPlainTextByChapters(raw, fallbackChapter);
     const totalChars = chapters.reduce((sum, c) => sum + c.text.length, 0);
     return {
@@ -288,15 +350,39 @@ export async function extractDocumentInBrowser(
   }
 
   if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
-    options.onProgress?.('正在本地加载 PDF（使用本地字库 · 原文件不上传云端）...');
-    const arrayBuffer = await file.arrayBuffer();
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(arrayBuffer),
-      cMapUrl: '/pdfjs-cmaps/',
-      cMapPacked: true,
-      standardFontDataUrl: '/pdfjs-fonts/',
-      verbosity: 0,
-    });
+    const useStreamingRange = file.size > 48 * 1024 * 1024;
+    options.onProgress?.(
+      useStreamingRange
+        ? `正在分片流式加载大体积 PDF（${(file.size / (1024 * 1024)).toFixed(1)}MB · 节省内存不上传云端）...`
+        : '正在本地加载 PDF（使用本地字库 · 原文件不上传云端）...'
+    );
+
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask;
+    if (useStreamingRange) {
+      const headLen = Math.min(file.size, 131072);
+      const headBuf = await file.slice(0, headLen).arrayBuffer();
+      const transport = new FileSliceRangeTransport(file, new Uint8Array(headBuf));
+      loadingTask = pdfjsLib.getDocument({
+        length: file.size,
+        range: transport,
+        rangeChunkSize: 524288,
+        disableAutoFetch: true,
+        disableStream: true,
+        cMapUrl: '/pdfjs-cmaps/',
+        cMapPacked: true,
+        standardFontDataUrl: '/pdfjs-fonts/',
+        verbosity: 0,
+      });
+    } else {
+      const arrayBuffer = await file.arrayBuffer();
+      loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(arrayBuffer),
+        cMapUrl: '/pdfjs-cmaps/',
+        cMapPacked: true,
+        standardFontDataUrl: '/pdfjs-fonts/',
+        verbosity: 0,
+      });
+    }
 
     const doc = await loadingTask.promise;
     const totalPages = doc.numPages;

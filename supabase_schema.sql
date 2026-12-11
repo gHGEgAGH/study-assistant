@@ -1,5 +1,5 @@
 -- ============================================================================
--- 研途智测 · 考研（数学一 / 英语一 / 408）阶段模拟与查漏补缺系统
+-- day in and day out · 考研（数学一 / 英语一 / 408）阶段模拟与查漏补缺系统
 -- Supabase PostgreSQL + RLS 多账号隔离 + Storage 初始化脚本
 -- 请在 Supabase Dashboard -> SQL Editor 中粘贴全部内容并点击 Run 执行
 -- ============================================================================
@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS public.weak_points (
   UNIQUE(user_id, subject, knowledge_point)
 );
 
+-- 7. 做题批改持久化草稿表 (grading_drafts)
+CREATE TABLE IF NOT EXISTS public.grading_drafts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  exam_id UUID NOT NULL REFERENCES public.exams(id) ON DELETE CASCADE,
+  draft_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(user_id, exam_id)
+);
+
 -- 索引优化
 CREATE INDEX IF NOT EXISTS idx_materials_user_subject ON public.materials(user_id, subject);
 CREATE INDEX IF NOT EXISTS idx_chunks_user_subject ON public.material_chunks(user_id, subject);
@@ -113,6 +123,7 @@ CREATE INDEX IF NOT EXISTS idx_exams_user_created ON public.exams(user_id, creat
 CREATE INDEX IF NOT EXISTS idx_questions_exam_num ON public.questions(exam_id, q_num);
 CREATE INDEX IF NOT EXISTS idx_wrong_user_status ON public.wrong_questions(user_id, subject, mastery_status);
 CREATE INDEX IF NOT EXISTS idx_weak_user_subject ON public.weak_points(user_id, subject, mastery_score);
+CREATE INDEX IF NOT EXISTS idx_grading_drafts_user_exam ON public.grading_drafts(user_id, exam_id);
 
 -- 启用行级安全策略 (Row Level Security) 确保多账号严格隔离
 ALTER TABLE public.materials ENABLE ROW LEVEL SECURITY;
@@ -121,6 +132,7 @@ ALTER TABLE public.exams ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wrong_questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.weak_points ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.grading_drafts ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "materials_user_isolation" ON public.materials;
 CREATE POLICY "materials_user_isolation" ON public.materials
@@ -146,7 +158,11 @@ DROP POLICY IF EXISTS "weak_points_user_isolation" ON public.weak_points;
 CREATE POLICY "weak_points_user_isolation" ON public.weak_points
   FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
--- 7. 私有 Storage 存储桶（存放手写答题卡照片与难题截图）
+DROP POLICY IF EXISTS "grading_drafts_user_isolation" ON public.grading_drafts;
+CREATE POLICY "grading_drafts_user_isolation" ON public.grading_drafts
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 8. 私有 Storage 存储桶（存放手写答题卡照片、难题截图与自定义 PWA 图标）
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'kaoyan-uploads',

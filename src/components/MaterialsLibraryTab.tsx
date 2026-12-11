@@ -25,12 +25,24 @@ import {
 import { apiFetch } from '../lib/api';
 import { MathText } from './MathText';
 
+export interface UploadQueueItem {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  bookLabel: string;
+  subject: Subject;
+  status: 'pending' | 'uploading' | 'done' | 'error';
+  progress: string;
+  error?: string;
+}
+
 export interface GlobalUploadState {
   uploading: boolean;
   bookLabel: string;
   progress: string;
   notice: string;
   error: string;
+  queue: UploadQueueItem[];
 }
 
 interface MaterialsLibraryTabProps {
@@ -39,7 +51,7 @@ interface MaterialsLibraryTabProps {
   materials: StudyMaterial[];
   uploadState: GlobalUploadState;
   onStartUpload: (params: {
-    file: File;
+    files: File[];
     subject: Subject;
     bookName: string;
     defaultChapter: string;
@@ -48,6 +60,7 @@ interface MaterialsLibraryTabProps {
     providerChoice?: ProviderChoice;
   }) => Promise<boolean>;
   onClearUploadFeedback: () => void;
+  onClearUploadQueue?: () => void;
   onMaterialsChanged: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
   onGoToExamTab?: () => void;
@@ -117,11 +130,13 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   uploadState,
   onStartUpload,
   onClearUploadFeedback,
+  onClearUploadQueue,
   onMaterialsChanged,
   onRefreshConfig,
   onGoToExamTab,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
 
   // Upload form state (upload execution & progress live in App.tsx so tab switches never cancel)
   const [uploadSubject, setUploadSubject] = useState<Subject>('数学一');
@@ -130,11 +145,13 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   const [pageRange, setPageRange] = useState('');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [skipOcr, setSkipOcr] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
 
   const uploading = uploadState.uploading;
   const uploadProgress = uploadState.progress;
   const uploadNotice = uploadState.notice;
   const uploadError = uploadState.error;
+  const uploadQueue = uploadState.queue || [];
 
   // Migration SQL copy state
   const [copiedSql, setCopiedSql] = useState(false);
@@ -210,27 +227,81 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
     fileInputRef.current?.click();
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const enqueueFiles = async (fileList: FileList | File[] | null) => {
+    const rawFiles = fileList ? Array.from(fileList) : [];
+    if (rawFiles.length === 0) return;
+
+    const supported = rawFiles.filter(
+      (f) =>
+        /\.(pdf|docx|txt|md)$/i.test(f.name) ||
+        f.type === 'application/pdf' ||
+        f.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        f.type.startsWith('text/')
+    );
+
+    if (supported.length === 0) {
+      setActionError('未检测到支持的文档格式，请拖拽或选择 PDF、Word (.docx)、Markdown (.md) 或 TXT 文件。');
+      return;
+    }
+
+    const oversized = supported.find((f) => f.size > 500 * 1024 * 1024);
+    if (oversized) {
+      setActionError(`文件《${oversized.name}》超过 500MB 浏览器分片解析上限，请拆分后再导入。`);
+      return;
+    }
 
     setActionError('');
     onClearUploadFeedback();
-    e.target.value = '';
 
     const ok = await onStartUpload({
-      file,
+      files: supported,
       subject: uploadSubject,
-      bookName,
+      bookName: supported.length === 1 ? bookName : '',
       defaultChapter,
       skipOcr,
-      pageRange: pageRange.trim() || undefined,
+      pageRange: supported.length === 1 ? pageRange.trim() || undefined : undefined,
       providerChoice,
     });
     if (ok) {
       setBookName('');
       setPageRange('');
     }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    await enqueueFiles(files);
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setIsDragging(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isDragging) setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    await enqueueFiles(e.dataTransfer.files);
   };
 
   const loadMaterialChapters = async (materialId: string) => {
@@ -560,12 +631,37 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
             </label>
           </div>
 
-          <label className="flex flex-col items-center justify-center gap-2.5 px-4 py-6 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--accent)]/60 text-center cursor-pointer transition-all">
-            {uploading ? (
+          <label
+            onDragEnter={handleDragEnter}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={`relative flex flex-col items-center justify-center gap-2.5 px-4 py-7 rounded-2xl border-2 border-dashed text-center cursor-pointer transition-all min-h-[140px] ${
+              isDragging
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-2 ring-[var(--accent)]/25 scale-[1.01]'
+                : 'border-[var(--border-strong)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--accent)]/60'
+            }`}
+          >
+            {isDragging ? (
+              <>
+                <div className="w-11 h-11 rounded-xl bg-[var(--accent)] text-white flex items-center justify-center shadow-xs">
+                  <Upload className="w-5 h-5" />
+                </div>
+                <span className="text-sm font-semibold text-[var(--accent-text)]">
+                  松开鼠标即可加入解析导入队列
+                </span>
+                <span className="text-xs text-[var(--text-secondary)]">
+                  支持一次拖入多本教辅（单个上限 500MB）
+                </span>
+              </>
+            ) : uploading ? (
               <>
                 <Loader2 className="w-5 h-5 animate-spin text-[var(--accent)]" />
                 <span className="text-xs font-medium text-[var(--text-primary)] leading-relaxed">
                   {uploadProgress || '正在本地解析并分块入库...'}
+                </span>
+                <span className="text-[11px] text-[var(--accent-text)]">
+                  点击或拖拽新文件可追加到后台导入队列
                 </span>
               </>
             ) : (
@@ -574,22 +670,82 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                   <Upload className="w-5 h-5" />
                 </div>
                 <span className="text-sm font-medium text-[var(--text-primary)]">
-                  选择 PDF / Word(.docx) / Markdown / TXT
+                  拖拽文件到此，或点击选择教辅（支持多选）
                 </span>
                 <span className="text-xs text-[var(--text-muted)]">
-                  支持最大 150MB 整本电子书 · 仅保留 1400 字大块文本索引
+                  支持 PDF / Word(.docx) / Markdown / TXT · 单文件最高 500MB
                 </span>
               </>
             )}
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,.docx,.txt,.md"
+              multiple
+              accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
               onChange={handleFileUpload}
-              disabled={uploading}
-              className="hidden"
+              className="sr-only"
             />
           </label>
+
+          {uploadQueue.length > 0 && (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  导入队列（{uploadQueue.filter((q) => q.status === 'done').length} / {uploadQueue.length} 完成）
+                </span>
+                {!uploading && onClearUploadQueue && (
+                  <button
+                    type="button"
+                    onClick={onClearUploadQueue}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline"
+                  >
+                    清空记录
+                  </button>
+                )}
+              </div>
+              <div className="space-y-2 max-h-44 overflow-y-auto pr-0.5">
+                {uploadQueue.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-3 py-2 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-[var(--text-primary)] truncate">
+                        {item.bookLabel}
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium shrink-0 ${
+                          item.status === 'done'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : item.status === 'error'
+                            ? 'text-red-600 dark:text-red-400'
+                            : item.status === 'uploading'
+                            ? 'text-[var(--accent-text)]'
+                            : 'text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {item.status === 'done'
+                          ? '已入库'
+                          : item.status === 'error'
+                          ? '失败'
+                          : item.status === 'uploading'
+                          ? '解析中'
+                          : '等待中'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)] flex items-center justify-between gap-2">
+                      <span className="truncate">
+                        {item.error || item.progress || `${item.subject} · 排队等待解析`}
+                      </span>
+                      <span className="font-mono tabular-nums shrink-0">
+                        {(item.fileSize / (1024 * 1024)).toFixed(1)} MB
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {uploading && (
             <div className="text-xs text-[var(--accent-text)] bg-[var(--accent-soft)] border border-[var(--accent)]/25 rounded-xl p-3 leading-relaxed">

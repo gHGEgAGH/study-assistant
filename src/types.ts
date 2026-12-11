@@ -12,6 +12,7 @@ export interface PublicConfig {
   supabaseAnonKey: string;
   schemaReady: boolean;
   materialColsReady: boolean;
+  gradingDraftsReady?: boolean;
   schemaCheckError: string;
   llm: {
     geminiReady: boolean;

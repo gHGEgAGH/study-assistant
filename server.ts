@@ -10,10 +10,15 @@ import {
   requireAuth,
   AuthenticatedRequest,
 } from './server/supabase.ts';
-import { getLlmCapabilities, ProviderChoice } from './server/llm.ts';
+import {
+  getLlmCapabilities,
+  generateWithVision,
+  parseJsonSafely,
+  ProviderChoice,
+} from './server/llm.ts';
 import { ocrPdfPageImage, ocrPdfPageBatch, chunkDocument } from './server/rag.ts';
 import { generateExamWorkflow } from './server/examAgent.ts';
-import { gradeAnswerWorkflow } from './server/gradingAgent.ts';
+import { gradeAnswerWorkflow, upsertWeakPoint } from './server/gradingAgent.ts';
 import {
   analyzeExternalProblemWorkflow,
   generateTargetedReviewWorkflow,
@@ -21,6 +26,8 @@ import {
 
 const PORT = Number(process.env.PORT) || 3000;
 const VALID_SUBJECTS = new Set(['数学一', '英语一', '408']);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_ICON_FILES = new Set(['180.png', '192.png', '512.png', 'maskable-512.png']);
 
 function sanitizeProvider(val: unknown): ProviderChoice {
   if (val === 'gemini' || val === 'openai_compatible') return val;
@@ -29,7 +36,7 @@ function sanitizeProvider(val: unknown): ProviderChoice {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   // Serve local pdf.js CMaps & standard fonts so PDF parsing never stalls on external CDNs
   app.use(
@@ -53,6 +60,7 @@ async function startServer() {
     const llm = getLlmCapabilities();
     let schemaReady = false;
     let materialColsReady = false;
+    let gradingDraftsReady = false;
     let schemaCheckError = '';
 
     if (sb.configured) {
@@ -61,11 +69,13 @@ async function startServer() {
         const { error } = await admin.from('exams').select('id').limit(1);
         if (!error) {
           schemaReady = true;
-          const [matCheck, chunkCheck] = await Promise.all([
+          const [matCheck, chunkCheck, draftCheck] = await Promise.all([
             admin.from('materials').select('id, book_name, char_count').limit(1),
             admin.from('material_chunks').select('id, chapter').limit(1),
+            admin.from('grading_drafts').select('id').limit(1),
           ]);
           materialColsReady = !matCheck.error && !chunkCheck.error;
+          gradingDraftsReady = !draftCheck.error;
         } else {
           schemaCheckError = error.message;
         }
@@ -81,6 +91,7 @@ async function startServer() {
       supabaseAnonKey: sb.anonKey,
       schemaReady,
       materialColsReady,
+      gradingDraftsReady,
       schemaCheckError,
       llm,
     });
@@ -352,7 +363,7 @@ async function startServer() {
         .select('content')
         .eq('material_id', materialRow.id)
         .eq('user_id', req.authUser!.id)
-        .limit(5000);
+        .limit(25000);
 
       if (countErr) throw new Error(countErr.message);
 
@@ -543,6 +554,7 @@ async function startServer() {
         .from('exams')
         .select('*')
         .eq('user_id', req.authUser!.id)
+        .neq('units', '手动录入')
         .order('created_at', { ascending: false });
 
       if (error) throw new Error(error.message);
@@ -713,6 +725,70 @@ async function startServer() {
     }
   });
 
+  // Persistent Grading Drafts (gracefully falls back to client sessionStorage if table not migrated yet)
+  app.get('/api/grading-drafts', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const examId = typeof req.query.examId === 'string' ? req.query.examId.trim() : '';
+      if (!examId) {
+        res.status(400).json({ error: '缺少 examId 参数。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const { data, error } = await admin
+        .from('grading_drafts')
+        .select('draft_json, updated_at')
+        .eq('user_id', req.authUser!.id)
+        .eq('exam_id', examId)
+        .maybeSingle();
+
+      if (error) {
+        if (error.code === '42P01' || error.code === 'PGRST205' || error.message.includes('grading_drafts')) {
+          res.json({ draft: null, tableMissing: true });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ draft: data?.draft_json || null, updatedAt: data?.updated_at || null });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取批改草稿失败' });
+    }
+  });
+
+  app.put('/api/grading-drafts', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { examId, draft } = req.body as { examId?: string; draft?: unknown };
+      if (!examId || !draft || typeof draft !== 'object') {
+        res.status(400).json({ error: '缺少草稿参数。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const { error } = await admin.from('grading_drafts').upsert(
+        {
+          user_id: req.authUser!.id,
+          exam_id: examId,
+          draft_json: draft,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id,exam_id' }
+      );
+
+      if (error) {
+        if (error.code === '42P01' || error.code === 'PGRST205' || error.message.includes('grading_drafts')) {
+          res.json({ ok: true, tableMissing: true });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存批改草稿失败' });
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // Tab 3: Wrong Questions Notebook & Variant Re-Practice Exam
   // ---------------------------------------------------------------------------
@@ -845,6 +921,528 @@ async function startServer() {
       res.json(generated);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '生成变式重练卷失败' });
+    }
+  });
+
+  // Extract structured wrong-question fields from a photo screenshot
+  app.post('/api/wrong-questions/extract-image', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { subject, imageBase64, mimeType, providerChoice } = req.body as {
+        subject?: string;
+        imageBase64?: string;
+        mimeType?: string;
+        providerChoice?: unknown;
+      };
+
+      const subj = VALID_SUBJECTS.has(String(subject)) ? String(subject) : '数学一';
+      if (!imageBase64 || !mimeType) {
+        res.status(400).json({ error: '请先上传题目图片。' });
+        return;
+      }
+
+      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
+      const visionRes = await generateWithVision({
+        systemInstruction: `你是考研【${subj}】错题录入整理助手。请精准识别图片中的题目与已知解答/笔记，整理为规范文本（数学公式使用 LaTeX $...$ / $$...$$，408 代码使用代码块）。
+必须严格返回合法 JSON：
+{
+  "stem": "完整清晰的题干文本（含选项，如有）",
+  "knowledgePoint": "核心考点名称（简明精准，15字以内）",
+  "answer": "参考答案（若图片中未包含可留空或简写）",
+  "analysis": "解题思路或已知解析（若图片中未包含可留空）"
+}`,
+        prompt: `请识别这张考研【${subj}】错题图片，提取题干、核心考点及答案解析（如有）：`,
+        base64Data: cleanBase64,
+        mimeType,
+        provider: sanitizeProvider(providerChoice),
+        jsonMode: true,
+      });
+
+      const parsed = parseJsonSafely<{
+        stem?: string;
+        knowledgePoint?: string;
+        answer?: string;
+        analysis?: string;
+      }>(visionRes.text);
+
+      res.json({
+        stem: parsed.stem || '',
+        knowledgePoint: parsed.knowledgePoint || '',
+        answer: parsed.answer || '',
+        analysis: parsed.analysis || '',
+        usedProvider: visionRes.usedProvider,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '拍照识图提取错题失败' });
+    }
+  });
+
+  // Manual Wrong Question Entry (supports text, LaTeX, photo attachment, or file-parsed stem)
+  app.post('/api/wrong-questions/manual', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const {
+        subject,
+        unitTag,
+        knowledgePoint,
+        qType,
+        stem,
+        answer,
+        analysis,
+        errorReason,
+        imageBase64,
+        mimeType,
+      } = req.body as {
+        subject?: string;
+        unitTag?: string;
+        knowledgePoint?: string;
+        qType?: string;
+        stem?: string;
+        answer?: string;
+        analysis?: string;
+        errorReason?: string;
+        imageBase64?: string;
+        mimeType?: string;
+      };
+
+      const subj = String(subject || '').trim() as '数学一' | '英语一' | '408';
+      if (!VALID_SUBJECTS.has(subj)) {
+        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
+        return;
+      }
+
+      const cleanStem = String(stem || '').trim();
+      if (!cleanStem) {
+        res.status(400).json({ error: '请填写或提取错题题干内容。' });
+        return;
+      }
+
+      const cleanKnowledge = String(knowledgePoint || unitTag || '手动录入考点').trim().slice(0, 80);
+      const cleanUnit = String(unitTag || cleanKnowledge || '手动录入').trim().slice(0, 80);
+      const cleanAnswer = String(answer || '待补充参考答案').trim();
+      const cleanAnalysis = String(analysis || '手动录入错题，建议结合教辅与变式重练复盘。').trim();
+      const cleanReason = String(errorReason || '手动录入重点复盘').trim().slice(0, 60);
+      const cleanQType = String(qType || '综合题').trim().slice(0, 24);
+
+      const admin = getAdminSupabase();
+
+      // Lazily find or create a container exam for manual wrong-book entries (no SQL schema migration required)
+      const containerTitle = `手动录入错题集（${subj}）`;
+      let { data: containerExam } = await admin
+        .from('exams')
+        .select('*')
+        .eq('user_id', req.authUser!.id)
+        .eq('subject', subj)
+        .eq('units', '手动录入')
+        .maybeSingle();
+
+      if (!containerExam) {
+        const { data: createdExam, error: examErr } = await admin
+          .from('exams')
+          .insert({
+            user_id: req.authUser!.id,
+            title: containerTitle,
+            subject: subj,
+            units: '手动录入',
+            mode: '错题回顾',
+            difficulty: '强化',
+            duration_min: 60,
+            knowledge_checklist: [],
+            web_sources: [],
+          })
+          .select()
+          .single();
+
+        if (examErr || !createdExam) {
+          throw new Error(examErr?.message || '初始化手动错题容器失败');
+        }
+        containerExam = createdExam;
+      }
+
+      const { data: lastQ } = await admin
+        .from('questions')
+        .select('q_num')
+        .eq('exam_id', containerExam.id)
+        .order('q_num', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      const nextQNum = (lastQ?.q_num || 0) + 1;
+
+      const { data: insertedQuestion, error: qErr } = await admin
+        .from('questions')
+        .insert({
+          user_id: req.authUser!.id,
+          exam_id: containerExam.id,
+          q_num: nextQNum,
+          q_type: cleanQType,
+          knowledge_point: cleanKnowledge,
+          difficulty: '强化',
+          score_points: 10,
+          stem: cleanStem,
+          options_json: null,
+          answer: cleanAnswer,
+          analysis: cleanAnalysis,
+        })
+        .select()
+        .single();
+
+      if (qErr || !insertedQuestion) {
+        throw new Error(qErr?.message || '保存错题题干失败');
+      }
+
+      let storedImagePath = '';
+      if (imageBase64 && mimeType) {
+        const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
+        const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+        const filePath = `${req.authUser!.id}/manual-wrong/${Date.now()}_${insertedQuestion.id}.${ext}`;
+        const { error: upErr } = await admin.storage
+          .from('kaoyan-uploads')
+          .upload(filePath, Buffer.from(cleanBase64, 'base64'), {
+            contentType: mimeType,
+            upsert: false,
+          });
+        if (!upErr) storedImagePath = filePath;
+      }
+
+      const { data: wrongRow, error: wErr } = await admin
+        .from('wrong_questions')
+        .insert({
+          user_id: req.authUser!.id,
+          question_id: insertedQuestion.id,
+          subject: subj,
+          unit_tag: cleanUnit,
+          user_image_path: storedImagePath,
+          score: 0,
+          max_score: 10,
+          ai_feedback: `【手动录入错题】\n考点：${cleanKnowledge}\n错因归类：${cleanReason}`,
+          error_reason: cleanReason,
+          mastery_status: '待巩固',
+        })
+        .select()
+        .single();
+
+      if (wErr || !wrongRow) {
+        throw new Error(wErr?.message || '写入错题本失败');
+      }
+
+      await upsertWeakPoint({
+        userId: req.authUser!.id,
+        subject: subj,
+        subModule: cleanUnit,
+        knowledgePoint: cleanKnowledge,
+        pitfallNote: `手动录入错题（${cleanReason}）：${cleanStem.slice(0, 90)}`,
+        deltaMastery: -8,
+      });
+
+      res.json({ wrongQuestion: wrongRow, question: insertedQuestion });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '手动录入错题失败' });
+    }
+  });
+
+  // Bulk Mark Questions from Generated Exam Paper into Wrong Book
+  app.post('/api/wrong-questions/bulk-from-exam', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { examId, questionIds, errorReason } = req.body as {
+        examId?: string;
+        questionIds?: string[];
+        errorReason?: string;
+      };
+
+      if (!examId || !Array.isArray(questionIds) || questionIds.length === 0) {
+        res.status(400).json({ error: '请先勾选至少一道试卷题目。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const { data: exam, error: examErr } = await admin
+        .from('exams')
+        .select('*')
+        .eq('id', examId)
+        .eq('user_id', req.authUser!.id)
+        .single();
+
+      if (examErr || !exam) {
+        res.status(404).json({ error: '未找到对应试卷或无权操作。' });
+        return;
+      }
+
+      const { data: questions, error: qErr } = await admin
+        .from('questions')
+        .select('*')
+        .eq('exam_id', exam.id)
+        .eq('user_id', req.authUser!.id)
+        .in('id', questionIds);
+
+      if (qErr || !questions || questions.length === 0) {
+        res.status(404).json({ error: '未找到选中的题目。' });
+        return;
+      }
+
+      const { data: existingRows } = await admin
+        .from('wrong_questions')
+        .select('question_id')
+        .eq('user_id', req.authUser!.id)
+        .in('question_id', questionIds);
+
+      const existingSet = new Set((existingRows || []).map((r) => r.question_id));
+      const toInsert = questions.filter((q) => !existingSet.has(q.id));
+      const cleanReason = String(errorReason || '试卷批量标记重点复盘').trim().slice(0, 60);
+
+      if (toInsert.length > 0) {
+        const rows = toInsert.map((q) => ({
+          user_id: req.authUser!.id,
+          question_id: q.id,
+          subject: exam.subject,
+          unit_tag: q.knowledge_point || exam.units || '阶段测验',
+          user_image_path: '',
+          score: 0,
+          max_score: Number(q.score_points) || 10,
+          ai_feedback: `【从试卷《${exam.title}》第 ${q.q_num} 题批量加入错题本】\n考查重点：${q.knowledge_point || exam.units}\n标记说明：${cleanReason}`,
+          error_reason: cleanReason,
+          mastery_status: '待巩固',
+        }));
+
+        const { error: insErr } = await admin.from('wrong_questions').insert(rows);
+        if (insErr) {
+          throw new Error(`批量写入错题本失败：${insErr.message}`);
+        }
+
+        for (const q of toInsert) {
+          await upsertWeakPoint({
+            userId: req.authUser!.id,
+            subject: exam.subject,
+            subModule: exam.units || '阶段测验',
+            knowledgePoint: q.knowledge_point || '核心考点',
+            pitfallNote: `从试卷《${exam.title}》第 ${q.q_num} 题手动标记待巩固（${cleanReason}）`,
+            deltaMastery: -8,
+          });
+        }
+      }
+
+      res.json({
+        addedCount: toInsert.length,
+        skippedCount: questions.length - toInsert.length,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '批量标记错题失败' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Custom PWA App Icon Storage & Dynamic Web App Manifest (for PWABuilder / iOS)
+  // ---------------------------------------------------------------------------
+  app.get('/api/pwa/icon', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+      const { data: files } = await admin.storage
+        .from('kaoyan-uploads')
+        .list(`${userId}/pwa-icons`, { limit: 10 });
+
+      const hasCustomIcon = Array.isArray(files) && files.some((f) => f.name === '192.png');
+      const version =
+        files?.find((f) => f.name === '192.png')?.updated_at ||
+        files?.find((f) => f.name === '192.png')?.created_at ||
+        Date.now().toString();
+      const vParam = encodeURIComponent(version);
+
+      res.json({
+        hasCustomIcon,
+        manifestUrl: hasCustomIcon
+          ? `/api/pwa/manifest/${userId}.webmanifest?v=${vParam}`
+          : '/manifest.webmanifest',
+        icons: {
+          icon180: hasCustomIcon
+            ? `/api/pwa/icon-asset/${userId}/180.png?v=${vParam}`
+            : '/apple-touch-icon.png',
+          icon192: hasCustomIcon
+            ? `/api/pwa/icon-asset/${userId}/192.png?v=${vParam}`
+            : '/pwa-192x192.png',
+          icon512: hasCustomIcon
+            ? `/api/pwa/icon-asset/${userId}/512.png?v=${vParam}`
+            : '/pwa-512x512.png',
+          maskable512: hasCustomIcon
+            ? `/api/pwa/icon-asset/${userId}/maskable-512.png?v=${vParam}`
+            : '/pwa-maskable-512x512.png',
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取自定义图标失败' });
+    }
+  });
+
+  app.post('/api/pwa/icon', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { icon180Base64, icon192Base64, icon512Base64, maskable512Base64 } = req.body as {
+        icon180Base64?: string;
+        icon192Base64?: string;
+        icon512Base64?: string;
+        maskable512Base64?: string;
+      };
+
+      if (!icon180Base64 || !icon192Base64 || !icon512Base64 || !maskable512Base64) {
+        res.status(400).json({ error: '缺少完整尺寸的 PNG 图标数据。' });
+        return;
+      }
+
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+      const entries: Array<[string, string]> = [
+        ['180.png', icon180Base64],
+        ['192.png', icon192Base64],
+        ['512.png', icon512Base64],
+        ['maskable-512.png', maskable512Base64],
+      ];
+
+      await Promise.all(
+        entries.map(async ([filename, rawB64]) => {
+          const clean = rawB64.replace(/^data:image\/\w+;base64,/, '');
+          const { error } = await admin.storage
+            .from('kaoyan-uploads')
+            .upload(`${userId}/pwa-icons/${filename}`, Buffer.from(clean, 'base64'), {
+              contentType: 'image/png',
+              upsert: true,
+            });
+          if (error) {
+            throw new Error(`上传图标 ${filename} 失败：${error.message}`);
+          }
+        })
+      );
+
+      const vParam = Date.now().toString();
+      res.json({
+        hasCustomIcon: true,
+        manifestUrl: `/api/pwa/manifest/${userId}.webmanifest?v=${vParam}`,
+        icons: {
+          icon180: `/api/pwa/icon-asset/${userId}/180.png?v=${vParam}`,
+          icon192: `/api/pwa/icon-asset/${userId}/192.png?v=${vParam}`,
+          icon512: `/api/pwa/icon-asset/${userId}/512.png?v=${vParam}`,
+          maskable512: `/api/pwa/icon-asset/${userId}/maskable-512.png?v=${vParam}`,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存自定义应用图标失败' });
+    }
+  });
+
+  app.delete('/api/pwa/icon', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+      const paths = Array.from(VALID_ICON_FILES).map((name) => `${userId}/pwa-icons/${name}`);
+      await admin.storage.from('kaoyan-uploads').remove(paths);
+      res.json({
+        hasCustomIcon: false,
+        manifestUrl: '/manifest.webmanifest',
+        icons: {
+          icon180: '/apple-touch-icon.png',
+          icon192: '/pwa-192x192.png',
+          icon512: '/pwa-512x512.png',
+          maskable512: '/pwa-maskable-512x512.png',
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '恢复默认图标失败' });
+    }
+  });
+
+  app.get('/api/pwa/icon-asset/:userId/:filename', async (req, res) => {
+    try {
+      const { userId, filename } = req.params;
+      if (!UUID_REGEX.test(userId) || !VALID_ICON_FILES.has(filename)) {
+        res.status(404).end();
+        return;
+      }
+      const admin = getAdminSupabase();
+      const { data, error } = await admin.storage
+        .from('kaoyan-uploads')
+        .download(`${userId}/pwa-icons/${filename}`);
+
+      if (error || !data) {
+        const fallbackMap: Record<string, string> = {
+          '180.png': 'apple-touch-icon.png',
+          '192.png': 'pwa-192x192.png',
+          '512.png': 'pwa-512x512.png',
+          'maskable-512.png': 'pwa-maskable-512x512.png',
+        };
+        res.redirect(302, `/${fallbackMap[filename]}`);
+        return;
+      }
+
+      const buf = Buffer.from(await data.arrayBuffer());
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(buf);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  app.get('/api/pwa/manifest/:manifestFile', async (req, res) => {
+    try {
+      const raw = req.params.manifestFile || '';
+      const userId = raw.replace(/\.webmanifest$/i, '');
+      const v = typeof req.query.v === 'string' ? `?v=${encodeURIComponent(req.query.v)}` : '';
+      let hasCustom = false;
+
+      if (UUID_REGEX.test(userId)) {
+        const admin = getAdminSupabase();
+        const { data: files } = await admin.storage
+          .from('kaoyan-uploads')
+          .list(`${userId}/pwa-icons`, { limit: 10 });
+        hasCustom = Array.isArray(files) && files.some((f) => f.name === '192.png');
+      }
+
+      const icons = hasCustom
+        ? [
+            {
+              src: `/api/pwa/icon-asset/${userId}/192.png${v}`,
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: `/api/pwa/icon-asset/${userId}/512.png${v}`,
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: `/api/pwa/icon-asset/${userId}/maskable-512.png${v}`,
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ]
+        : [
+            { src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+            { src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ];
+
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.json({
+        id: '/',
+        name: 'day in and day out · 考研模拟与查漏补缺',
+        short_name: 'day in and day out',
+        description:
+          '面向数学一、英语一与408的智能阶段出卷、批量批改、错题归档与查漏补缺系统。',
+        theme_color: '#4F46E5',
+        background_color: '#FAF9F6',
+        display: 'standalone',
+        orientation: 'any',
+        start_url: '/',
+        scope: '/',
+        icons,
+      });
+    } catch {
+      res.status(500).json({ error: '生成 Manifest 失败' });
     }
   });
 

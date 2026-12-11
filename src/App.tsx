@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Session, SupabaseClient } from '@supabase/supabase-js';
 import {
   AlertCircle,
@@ -7,6 +7,7 @@ import {
   BrainCircuit,
   CheckCircle2,
   FileText,
+  ImagePlus,
   Library,
   Loader2,
   LogOut,
@@ -29,19 +30,38 @@ import { getBrowserSupabase } from './lib/supabaseClient';
 import { apiFetch } from './lib/api';
 import { ingestStudyMaterial } from './lib/materialIngest';
 import { applyThemeMode, getStoredTheme, ThemeMode } from './lib/theme';
+import {
+  applyPwaIconToDocument,
+  loadCachedPwaIconState,
+  PwaIconState,
+  saveCachedPwaIconState,
+} from './lib/pwaIconManager';
 import { AuthGate } from './components/AuthGate';
 import { ExamGeneratorTab } from './components/ExamGeneratorTab';
 import {
   GlobalUploadState,
   MaterialsLibraryTab,
+  UploadQueueItem,
 } from './components/MaterialsLibraryTab';
 import { VisionGraderTab } from './components/VisionGraderTab';
 import { WrongBookTab } from './components/WrongBookTab';
 import { ReviewAdvisorTab } from './components/ReviewAdvisorTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { CustomIconModal } from './components/CustomIconModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
 type ActiveTab = 'exam' | 'materials' | 'grade' | 'wrong' | 'advisor';
+
+const DEFAULT_PWA_ICON_STATE: PwaIconState = {
+  hasCustomIcon: false,
+  manifestUrl: '/manifest.webmanifest',
+  icons: {
+    icon180: '/apple-touch-icon.png',
+    icon192: '/pwa-192x192.png',
+    icon512: '/pwa-512x512.png',
+    maskable512: '/pwa-maskable-512x512.png',
+  },
+};
 
 const NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -65,13 +85,58 @@ const THEME_OPTIONS: Array<{
   { id: 'dark', label: '深色', Icon: Moon },
 ];
 
+interface QueuedTask {
+  id: string;
+  file: File;
+  subject: Subject;
+  bookName: string;
+  defaultChapter: string;
+  skipOcr: boolean;
+  pageRange?: string;
+  providerChoice?: ProviderChoice;
+}
+
+function getInitialActiveTab(): ActiveTab {
+  try {
+    const urlTab = new URLSearchParams(window.location.search).get('tab');
+    if (
+      urlTab === 'exam' ||
+      urlTab === 'materials' ||
+      urlTab === 'grade' ||
+      urlTab === 'wrong' ||
+      urlTab === 'advisor'
+    ) {
+      return urlTab;
+    }
+    const stored = sessionStorage.getItem('day_in_day_out_active_tab');
+    if (
+      stored === 'exam' ||
+      stored === 'materials' ||
+      stored === 'grade' ||
+      stored === 'wrong' ||
+      stored === 'advisor'
+    ) {
+      return stored;
+    }
+  } catch {
+    // Ignore storage/URL errors
+  }
+  return 'exam';
+}
+
 export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => getStoredTheme());
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [booting, setBooting] = useState(true);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('exam');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(getInitialActiveTab);
+
+  // Custom PWA App Icon state
+  const [pwaIconState, setPwaIconState] = useState<PwaIconState>(
+    () => loadCachedPwaIconState() || DEFAULT_PWA_ICON_STATE
+  );
+  const [showIconModal, setShowIconModal] = useState(false);
 
   // Cloud-synced user workspace state
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
@@ -81,18 +146,36 @@ export default function App() {
   const [wrongQuestions, setWrongQuestions] = useState<WrongQuestionRecord[]>([]);
   const [weakPoints, setWeakPoints] = useState<WeakPointRecord[]>([]);
 
-  // Persistent background material upload state (survives tab switches)
+  // Persistent multi-file background material upload queue (survives tab switches)
   const [uploadState, setUploadState] = useState<GlobalUploadState>({
     uploading: false,
     bookLabel: '',
     progress: '',
     notice: '',
     error: '',
+    queue: [],
   });
+  const pendingTasksRef = useRef<QueuedTask[]>([]);
+  const processingQueueRef = useRef(false);
 
   useEffect(() => {
     applyThemeMode(theme);
   }, [theme]);
+
+  useEffect(() => {
+    applyPwaIconToDocument(pwaIconState);
+  }, [pwaIconState]);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('day_in_day_out_active_tab', activeTab);
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', activeTab);
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore storage/history errors
+    }
+  }, [activeTab]);
 
   const loadConfig = useCallback(async () => {
     const res = await fetch('/api/public-config');
@@ -175,6 +258,20 @@ export default function App() {
     setWeakPoints(res.weakPoints);
   }, [token]);
 
+  const syncCustomPwaIcon = useCallback(async () => {
+    if (!token) return;
+    try {
+      const state = await apiFetch<PwaIconState>('/api/pwa/icon', token);
+      if (state && state.icons) {
+        setPwaIconState(state);
+        saveCachedPwaIconState(state);
+        applyPwaIconToDocument(state);
+      }
+    } catch {
+      // Ignore non-fatal icon sync errors
+    }
+  }, [token]);
+
   useEffect(() => {
     if (!token || !config?.schemaReady) return;
     Promise.all([
@@ -182,8 +279,17 @@ export default function App() {
       refreshExams(),
       refreshWrongBook(),
       refreshWeakPoints(),
+      syncCustomPwaIcon(),
     ]).catch(() => {});
-  }, [token, config?.schemaReady, refreshMaterials, refreshExams, refreshWrongBook, refreshWeakPoints]);
+  }, [
+    token,
+    config?.schemaReady,
+    refreshMaterials,
+    refreshExams,
+    refreshWrongBook,
+    refreshWeakPoints,
+    syncCustomPwaIcon,
+  ]);
 
   const handleExamCreated = (exam: ExamRecord, questions: QuestionRecord[]) => {
     setExams((prev) => [exam, ...prev]);
@@ -213,9 +319,93 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [uploadState.uploading]);
 
+  const processUploadQueue = useCallback(async (): Promise<boolean> => {
+    if (processingQueueRef.current || !token) return true;
+    processingQueueRef.current = true;
+    let allSucceeded = true;
+    let completedCount = 0;
+
+    try {
+      while (pendingTasksRef.current.length > 0) {
+        const task = pendingTasksRef.current.shift()!;
+        const label = task.bookName.trim() || task.file.name.replace(/\.[^.]+$/, '') || task.file.name;
+
+        setUploadState((prev) => ({
+          ...prev,
+          uploading: true,
+          bookLabel: label,
+          progress: '正在准备本地分片解析文档...',
+          queue: prev.queue.map((q) =>
+            q.id === task.id ? { ...q, status: 'uploading', progress: '开始解析...' } : q
+          ),
+        }));
+
+        try {
+          const result = await ingestStudyMaterial({
+            file: task.file,
+            token,
+            subject: task.subject,
+            bookName: task.bookName,
+            defaultChapter: task.defaultChapter,
+            skipOcr: task.skipOcr,
+            pageRange: task.pageRange,
+            providerChoice: task.providerChoice,
+            onProgress: (msg) =>
+              setUploadState((prev) => ({
+                ...prev,
+                progress: msg,
+                queue: prev.queue.map((q) => (q.id === task.id ? { ...q, progress: msg } : q)),
+              })),
+          });
+
+          const title = result?.material?.book_name || result?.material?.filename || label;
+          const chunkTotal = result?.material?.chunk_count ?? 0;
+          completedCount += 1;
+          await refreshMaterials();
+
+          const doneSummary = `已入库《${title}》· ${result.chapterCount} 章 / ${chunkTotal} 切片${
+            result.ocrPageCount > 0 ? `（含识图 ${result.ocrPageCount} 页）` : ''
+          }`;
+
+          setUploadState((prev) => ({
+            ...prev,
+            notice:
+              completedCount > 1
+                ? `队列已完成 ${completedCount} 本教辅入库，最新：${doneSummary}`
+                : `${doneSummary}，原文件已本地丢弃。`,
+            queue: prev.queue.map((q) =>
+              q.id === task.id
+                ? { ...q, status: 'done', bookLabel: title, progress: doneSummary }
+                : q
+            ),
+          }));
+        } catch (err) {
+          allSucceeded = false;
+          const errMsg = err instanceof Error ? err.message : '教辅解析入库失败';
+          setUploadState((prev) => ({
+            ...prev,
+            error: `《${label}》入库失败：${errMsg}`,
+            queue: prev.queue.map((q) =>
+              q.id === task.id ? { ...q, status: 'error', progress: '', error: errMsg } : q
+            ),
+          }));
+        }
+      }
+    } finally {
+      processingQueueRef.current = false;
+      setUploadState((prev) => ({
+        ...prev,
+        uploading: false,
+        progress: '',
+      }));
+    }
+
+    return allSucceeded;
+  }, [token, refreshMaterials]);
+
   const startMaterialUpload = useCallback(
     async (params: {
-      file: File;
+      files: File[];
       subject: Subject;
       bookName: string;
       defaultChapter: string;
@@ -223,61 +413,44 @@ export default function App() {
       pageRange?: string;
       providerChoice?: ProviderChoice;
     }): Promise<boolean> => {
-      if (!token) return false;
-      const label = params.bookName.trim() || params.file.name;
-      setUploadState({
-        uploading: true,
-        bookLabel: label,
-        progress: '正在准备本地解析文档...',
-        notice: '',
-        error: '',
-      });
+      if (!token || params.files.length === 0) return false;
 
-      try {
-        const result = await ingestStudyMaterial({
-          file: params.file,
-          token,
+      const newTasks: QueuedTask[] = params.files.map((file, idx) => {
+        const useCustomName = params.files.length === 1 && params.bookName.trim();
+        const derivedName = file.name.replace(/\.[^.]+$/, '').trim() || file.name;
+        return {
+          id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+          file,
           subject: params.subject,
-          bookName: params.bookName,
+          bookName: useCustomName ? params.bookName.trim() : derivedName,
           defaultChapter: params.defaultChapter,
           skipOcr: params.skipOcr,
           pageRange: params.pageRange,
           providerChoice: params.providerChoice,
-          onProgress: (msg) =>
-            setUploadState((prev) => ({
-              ...prev,
-              progress: msg,
-            })),
-        });
+        };
+      });
 
-        const title =
-          result?.material?.book_name ||
-          result?.material?.filename ||
-          params.bookName.trim() ||
-          params.file.name;
-        const chunkTotal = result?.material?.chunk_count ?? 0;
-        await refreshMaterials();
-        setUploadState({
-          uploading: false,
-          bookLabel: title,
-          progress: '',
-          notice: `已纯文本入库《${title}》· 共 ${result.chapterCount} 个章节、${chunkTotal} 个大块切片${
-            result.ocrPageCount > 0 ? `（含识别扫描/公式页 ${result.ocrPageCount} 页）` : ''
-          }，原文件已本地丢弃。`,
-          error: '',
-        });
-        return true;
-      } catch (err) {
-        setUploadState((prev) => ({
-          ...prev,
-          uploading: false,
-          progress: '',
-          error: err instanceof Error ? err.message : '教辅解析入库失败',
-        }));
-        return false;
-      }
+      const queueEntries: UploadQueueItem[] = newTasks.map((t) => ({
+        id: t.id,
+        fileName: t.file.name,
+        fileSize: t.file.size,
+        bookLabel: t.bookName,
+        subject: t.subject,
+        status: 'pending',
+        progress: '排队等待本地解析...',
+      }));
+
+      pendingTasksRef.current.push(...newTasks);
+      setUploadState((prev) => ({
+        ...prev,
+        uploading: true,
+        error: '',
+        queue: [...prev.queue, ...queueEntries],
+      }));
+
+      return processUploadQueue();
     },
-    [token, refreshMaterials]
+    [token, processUploadQueue]
   );
 
   const clearUploadFeedback = useCallback(() => {
@@ -288,9 +461,17 @@ export default function App() {
     }));
   }, []);
 
+  const clearUploadQueue = useCallback(() => {
+    setUploadState((prev) => ({
+      ...prev,
+      queue: prev.uploading ? prev.queue : [],
+    }));
+  }, []);
+
   const handleSignOut = async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
+    pendingTasksRef.current = [];
     setMaterials([]);
     setExams([]);
     setActiveExam(null);
@@ -303,6 +484,7 @@ export default function App() {
       progress: '',
       notice: '',
       error: '',
+      queue: [],
     });
   };
 
@@ -333,16 +515,21 @@ export default function App() {
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col">
       {/* Three-Zone Top Bar */}
       <header className="bg-[var(--bg-surface)]/95 backdrop-blur-sm border-b border-[var(--border-subtle)] sticky top-0 z-30 no-print">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-15 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-15 flex items-center justify-between gap-3 sm:gap-6">
           <button
             type="button"
             onClick={() => setActiveTab('exam')}
-            className="text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
-            研途智测
+            <img
+              src={pwaIconState.hasCustomIcon ? pwaIconState.icons.icon192 : '/icon.svg'}
+              alt=""
+              className="w-6 h-6 rounded-md object-cover border border-[var(--border-subtle)] shrink-0"
+            />
+            <span>day in and day out</span>
           </button>
 
-          <nav className="hidden md:flex items-center gap-1.5 h-full" aria-label="主导航">
+          <nav className="hidden md:flex items-center gap-1 h-full" aria-label="主导航">
             {NAV_ITEMS.map(({ id, label, Icon }) => {
               const isActive = activeTab === id;
               return (
@@ -350,7 +537,7 @@ export default function App() {
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
-                  className={`relative h-full px-3.5 inline-flex items-center gap-2 text-sm transition-colors whitespace-nowrap shrink-0 ${
+                  className={`relative h-full px-3 inline-flex items-center gap-2 text-sm transition-colors whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'text-[var(--accent-text)] font-semibold'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'
@@ -375,7 +562,7 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {/* Three-Mode Theme Switcher */}
             <div
               className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)]"
@@ -397,22 +584,32 @@ export default function App() {
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">{label}</span>
+                    <span className="hidden lg:inline">{label}</span>
                   </button>
                 );
               })}
             </div>
 
+            <button
+              type="button"
+              onClick={() => setShowIconModal(true)}
+              title="自定义应用图标与桌面 App 设置"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+              <span className="hidden lg:inline">应用图标</span>
+            </button>
+
             <PWAInstallButton />
 
-            <span className="hidden xl:inline text-xs text-[var(--text-muted)] max-w-[150px] truncate">
+            <span className="hidden xl:inline text-xs text-[var(--text-muted)] max-w-[130px] truncate">
               {session.user.email}
             </span>
 
             <button
               type="button"
               onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] rounded-lg hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] rounded-lg hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">退出</span>
@@ -422,7 +619,7 @@ export default function App() {
 
         {/* Mobile Compact Tab Strip */}
         <nav
-          className="md:hidden border-t border-[var(--border-subtle)] px-2 py-1.5 flex items-center justify-around gap-1 overflow-x-auto"
+          className="md:hidden border-t border-[var(--border-subtle)] px-2 py-1.5 flex items-center justify-between gap-1 overflow-x-auto"
           aria-label="移动端主导航"
         >
           {NAV_ITEMS.map(({ id, label, Icon }) => {
@@ -432,7 +629,7 @@ export default function App() {
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
+                className={`min-h-[38px] inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors ${
                   isActive
                     ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                     : 'text-[var(--text-secondary)]'
@@ -440,6 +637,9 @@ export default function App() {
               >
                 <Icon className="w-3.5 h-3.5" />
                 <span>{label}</span>
+                {id === 'materials' && uploadState.uploading && (
+                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)]" />
+                )}
               </button>
             );
           })}
@@ -461,7 +661,7 @@ export default function App() {
                   {uploadState.progress || '解析入库中...'}
                 </span>
                 <span className="hidden md:inline-block px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium shrink-0">
-                  切换页面不会中断上传
+                  切换页面不会中断队列
                 </span>
               </div>
             ) : uploadState.notice ? (
@@ -502,7 +702,7 @@ export default function App() {
       )}
 
       {/* Main Content Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-7">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-6 sm:py-7">
         {activeTab === 'exam' && (
           <ExamGeneratorTab
             token={token}
@@ -516,6 +716,9 @@ export default function App() {
             onSelectExam={loadExamDetail}
             onExamCreated={handleExamCreated}
             onDeleteExam={handleDeleteExam}
+            onMarkedWrongQuestions={async () => {
+              await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
+            }}
           />
         )}
 
@@ -527,6 +730,7 @@ export default function App() {
             uploadState={uploadState}
             onStartUpload={startMaterialUpload}
             onClearUploadFeedback={clearUploadFeedback}
+            onClearUploadQueue={clearUploadQueue}
             onMaterialsChanged={refreshMaterials}
             onRefreshConfig={loadConfig}
             onGoToExamTab={() => setActiveTab('exam')}
@@ -554,6 +758,7 @@ export default function App() {
             config={config}
             wrongQuestions={wrongQuestions}
             onRefreshWrongBook={refreshWrongBook}
+            onRefreshWeakPoints={refreshWeakPoints}
             onVariantExamGenerated={handleExamCreated}
             onGoToGradeTab={() => setActiveTab('grade')}
           />
@@ -568,6 +773,15 @@ export default function App() {
           />
         )}
       </main>
+
+      <CustomIconModal
+        open={showIconModal}
+        token={token}
+        iconState={pwaIconState}
+        onIconStateChange={setPwaIconState}
+        onClose={() => setShowIconModal(false)}
+      />
+
       <OfflineIndicator />
     </div>
   );

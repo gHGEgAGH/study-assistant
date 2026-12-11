@@ -283,7 +283,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
             />
 
             <div className="grid grid-cols-2 gap-3">
-              <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+              <label className="relative flex items-center justify-center gap-2 min-h-[44px] py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
                 {compressingImage ? (
                   <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-text)]" />
                 ) : (
@@ -296,23 +296,23 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                   capture="environment"
                   disabled={compressingImage || analyzing}
                   onChange={handleImagePick}
-                  className="hidden"
+                  className="sr-only"
                 />
               </label>
-              <label className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+              <label className="relative flex items-center justify-center gap-2 min-h-[44px] py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
                 <Upload className="w-4 h-4 text-[var(--accent-text)]" />
-                上传习题截图
+                从相册/文件选图
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/*,.png,.jpg,.jpeg,.webp"
                   disabled={compressingImage || analyzing}
                   onChange={handleImagePick}
-                  className="hidden"
+                  className="sr-only"
                 />
               </label>
             </div>
             <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-              手机端部署在 HTTPS 网址时可直接调用后置相机拍题并自动压缩上传；当前识图引擎：
+              若浏览器或桌面 App 模式未授权相机，可点击右侧「从相册/文件选图」直接拉取本地照片；当前识图引擎：
               <span className="font-medium text-[var(--text-secondary)]">
                 {providerChoice === 'gemini'
                   ? 'Gemini Vision'
