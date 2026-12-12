@@ -20,6 +20,7 @@ export async function analyzeExternalProblemWorkflow(params: {
   problemText?: string;
   imageBase64?: string;
   mimeType?: string;
+  usePastExams?: boolean;
   providerChoice?: ProviderChoice;
 }) {
   const admin = getAdminSupabase();
@@ -44,8 +45,8 @@ export async function analyzeExternalProblemWorkflow(params: {
     throw new Error('请输入难题文字描述或上传习题截图。');
   }
 
-  // 2. Local RAG retrieval + Web search in parallel
-  const [{ data: chunkRows }, webRes] = await Promise.all([
+  // 2. Local RAG retrieval + Web search (+ optional past real exams) in parallel
+  const [{ data: chunkRows }, webRes, pastExamRes] = await Promise.all([
     admin
       .from('material_chunks')
       .select('id, filename, unit_tag, chapter, content, keywords')
@@ -53,6 +54,15 @@ export async function analyzeExternalProblemWorkflow(params: {
       .eq('subject', params.subject)
       .limit(300),
     searchKaoyanRefs(params.subject, combinedProblemText.slice(0, 90), 'problem_analysis'),
+    params.usePastExams
+      ? admin
+          .from('past_exam_papers')
+          .select('exam_year, title, paper_content, answer_content')
+          .eq('user_id', params.userId)
+          .eq('subject', params.subject)
+          .order('exam_year', { ascending: false })
+          .limit(3)
+      : Promise.resolve({ data: null, error: null }),
   ]);
 
   const relevantChunks = rankRelevantChunks(
@@ -68,6 +78,21 @@ export async function analyzeExternalProblemWorkflow(params: {
           .map((c, i) => `[本地教辅 ${i + 1} · ${c.filename} (${c.chapter || c.unit_tag})]\n${c.content}`)
           .join('\n\n')
       : '（暂无匹配的本地教辅片段）';
+
+  const pastExamRows =
+    !pastExamRes.error && Array.isArray(pastExamRes.data) ? pastExamRes.data : [];
+  const pastExamContext =
+    pastExamRows.length > 0
+      ? pastExamRows
+          .map(
+            (p) =>
+              `[${p.exam_year}年真题 · ${p.title}]\n真题节选：${String(p.paper_content || '').slice(
+                0,
+                900
+              )}${p.answer_content ? `\n参考解析节选：${String(p.answer_content).slice(0, 500)}` : ''}`
+          )
+          .join('\n\n')
+      : '';
 
   // 3. Joint deep analysis
   const systemInstruction = `你是考研【${params.subject}】名师顾问。请结合“学生本地教辅片段”与“联网检索资料”，对外部难题进行深度剖析，并提炼结构化弱点记忆。
@@ -89,7 +114,7 @@ ${combinedProblemText}
 
 【学生本地教辅参考】：
 ${ragContext}
-
+${pastExamContext ? `\n【历年真题库考法对照】：\n${pastExamContext}\n` : ''}
 【联网检索参考】：
 ${webRes.summary || '（无额外联网摘要）'}`;
 
@@ -174,6 +199,7 @@ export async function generateTargetedReviewWorkflow(params: {
 
   const systemInstruction = `你是考研【${params.subject}】冲刺查漏补缺导师。
 请基于学生长期暴露的薄弱知识点与历史避坑笔记，结合考研最新考法，生成一份“专属串讲笔记 + 3~4 道定点验收微测验”。
+为了支持自动判分门禁，每道验收微测验题尽量设置为带 4 个选项（A/B/C/D）的单选题，"answer" 字段填写明确选项字母（如 "A" 或 "B"），并提供详细解析。
 数学公式请用 LaTeX $...$ / $$...$$，408 代码用 \`\`\`cpp 代码块。
 必须严格输出 JSON：
 {
@@ -185,7 +211,7 @@ export async function generateTargetedReviewWorkflow(params: {
       "knowledge_point": "对应薄弱知识点",
       "stem": "验收题干",
       "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
-      "answer": "参考答案",
+      "answer": "A",
       "analysis": "精炼解析"
     }
   ]
@@ -211,16 +237,68 @@ ${webRes.summary || '（按最新大纲要求）'}`;
     provider: params.providerChoice,
   });
 
+  const normalizedQuiz = Array.isArray(generated.data.verification_quiz)
+    ? generated.data.verification_quiz.map((q, idx) => ({
+        q_num: Number(q.q_num) || idx + 1,
+        knowledge_point: String(q.knowledge_point || weakRows[0]?.knowledge_point || '核心考点'),
+        stem: String(q.stem || ''),
+        options: Array.isArray(q.options) ? q.options : null,
+        answer: String(q.answer || ''),
+        analysis: String(q.analysis || ''),
+      }))
+    : [];
+
+  const cleanReview: TargetedReviewPayload = {
+    review_title: String(generated.data.review_title || `${params.subject} · 薄弱点专题串讲`).trim(),
+    lecture_markdown: String(generated.data.lecture_markdown || '').trim(),
+    verification_quiz: normalizedQuiz,
+  };
+
+  // Persist into dedicated targeted_reviews archive table with status = 'pending' (mastery stays gated until verification passes!)
+  let archiveRecord: Record<string, unknown> | null = null;
+  const weakSnapshot = weakRows.map((w) => ({
+    id: w.id,
+    sub_module: w.sub_module,
+    knowledge_point: w.knowledge_point,
+    mastery_score: w.mastery_score,
+  }));
+
+  const { data: savedArchive, error: archErr } = await admin
+    .from('targeted_reviews')
+    .insert({
+      user_id: params.userId,
+      subject: params.subject,
+      review_title: cleanReview.review_title,
+      lecture_markdown: cleanReview.lecture_markdown,
+      verification_quiz_json: cleanReview.verification_quiz,
+      weak_point_ids: weakRows.map((w) => w.id),
+      weak_points_snapshot_json: weakSnapshot,
+      web_sources_json: webRes.sources || [],
+      used_provider: generated.usedProvider,
+      status: 'pending',
+      quiz_answers_json: {},
+      pass_score: 0,
+    })
+    .select()
+    .single();
+
+  if (!archErr && savedArchive) {
+    archiveRecord = savedArchive;
+  } else if (archErr && !archErr.message.includes('targeted_reviews')) {
+    console.warn('[targeted_reviews] insert warning:', archErr.message);
+  }
+
   params.onProgress?.({
     stepIndex: 3,
-    stageLabel: '串讲与微测验生成完成',
+    stageLabel: '串讲与微测验已归档至独立验收区',
     pct: 100,
   });
 
   return {
-    review: generated.data,
+    review: cleanReview,
     webSources: webRes.sources,
     usedProvider: generated.usedProvider,
     targetWeakPoints: weakRows,
+    archiveRecord,
   };
 }

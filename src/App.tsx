@@ -3,12 +3,14 @@ import type { Session, SupabaseClient } from '@supabase/supabase-js';
 import {
   AlertCircle,
   BookMarked,
+  BookOpenCheck,
   BrainCircuit,
   CheckCircle2,
   FileText,
   Library,
   Loader2,
   PenLine,
+  ScrollText,
   Sliders,
   Sparkles,
   X,
@@ -28,6 +30,7 @@ import {
   QuestionRecord,
   StudyMaterial,
   Subject,
+  TargetedReviewArchiveRecord,
   TargetedReviewPayload,
   TargetedReviewResult,
   WeakPointRecord,
@@ -64,6 +67,8 @@ import {
   UploadQueueItem,
 } from './components/MaterialsLibraryTab';
 import { VisionGraderTab } from './components/VisionGraderTab';
+import { EssayGraderTab } from './components/EssayGraderTab';
+import { PastExamsTab } from './components/PastExamsTab';
 import { WrongBookTab } from './components/WrongBookTab';
 import { ReviewAdvisorTab } from './components/ReviewAdvisorTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -71,8 +76,8 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { GlobalAsyncToast } from './components/GlobalAsyncToast';
 
-type ActiveTab = 'exam' | 'wrong' | 'materials' | 'advisor';
-type ExamSubView = 'preview' | 'grade';
+type ActiveTab = 'exam' | 'wrong' | 'materials' | 'past_exams' | 'advisor';
+type ExamSubView = 'preview' | 'grade' | 'essay';
 
 const VARIANT_JOBS_STORAGE_KEY = 'day_in_day_out_variant_jobs_v1';
 const TARGETED_REVIEW_STORAGE_KEY = 'day_in_day_out_targeted_review_v1';
@@ -96,6 +101,7 @@ const NAV_ITEMS: Array<{
   { id: 'exam', label: '出卷练测', Icon: FileText },
   { id: 'wrong', label: '错题本', Icon: BookMarked },
   { id: 'materials', label: '资料库', Icon: Library },
+  { id: 'past_exams', label: '真题库', Icon: ScrollText },
   { id: 'advisor', label: '查漏补缺', Icon: BrainCircuit },
 ];
 
@@ -120,15 +126,19 @@ function getInitialNavState(): { tab: ActiveTab; view: ExamSubView } {
     if (urlTab === 'grade') {
       return { tab: 'exam', view: 'grade' };
     }
+    if (urlTab === 'essay') {
+      return { tab: 'exam', view: 'essay' };
+    }
     if (
       urlTab === 'exam' ||
       urlTab === 'wrong' ||
       urlTab === 'materials' ||
+      urlTab === 'past_exams' ||
       urlTab === 'advisor'
     ) {
       return {
         tab: urlTab,
-        view: urlView === 'grade' ? 'grade' : 'preview',
+        view: urlView === 'grade' ? 'grade' : urlView === 'essay' ? 'essay' : 'preview',
       };
     }
 
@@ -137,15 +147,19 @@ function getInitialNavState(): { tab: ActiveTab; view: ExamSubView } {
     if (storedTab === 'grade') {
       return { tab: 'exam', view: 'grade' };
     }
+    if (storedTab === 'essay') {
+      return { tab: 'exam', view: 'essay' };
+    }
     if (
       storedTab === 'exam' ||
       storedTab === 'wrong' ||
       storedTab === 'materials' ||
+      storedTab === 'past_exams' ||
       storedTab === 'advisor'
     ) {
       return {
         tab: storedTab,
-        view: storedView === 'grade' ? 'grade' : 'preview',
+        view: storedView === 'grade' ? 'grade' : storedView === 'essay' ? 'essay' : 'preview',
       };
     }
   } catch {
@@ -223,6 +237,7 @@ export default function App() {
   const [activeQuestions, setActiveQuestions] = useState<QuestionRecord[]>([]);
   const [wrongQuestions, setWrongQuestions] = useState<WrongQuestionRecord[]>([]);
   const [weakPoints, setWeakPoints] = useState<WeakPointRecord[]>([]);
+  const [targetedReviews, setTargetedReviews] = useState<TargetedReviewArchiveRecord[]>([]);
 
   // Persistent multi-file concurrent background upload queue
   const [uploadState, setUploadState] = useState<GlobalUploadState>({
@@ -386,6 +401,28 @@ export default function App() {
     setWeakPoints(res.weakPoints);
   }, [token]);
 
+  const refreshTargetedReviews = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await apiFetch<{ reviews?: TargetedReviewArchiveRecord[] }>(
+        '/api/targeted-reviews',
+        token
+      );
+      setTargetedReviews(Array.isArray(res?.reviews) ? res.reviews : []);
+    } catch {
+      // Non-fatal if targeted_reviews table not initialized yet
+    }
+  }, [token]);
+
+  const handleDeleteTargetedReview = useCallback(
+    async (reviewId: string) => {
+      if (!token) return;
+      await apiFetch(`/api/targeted-reviews/${reviewId}`, token, { method: 'DELETE' });
+      setTargetedReviews((prev) => prev.filter((r) => r.id !== reviewId));
+    },
+    [token]
+  );
+
   const syncCustomPwaIcon = useCallback(async () => {
     if (!token) return;
     try {
@@ -426,6 +463,7 @@ export default function App() {
       refreshExams(),
       refreshWrongBook(),
       refreshWeakPoints(),
+      refreshTargetedReviews(),
       syncCustomPwaIcon(),
       syncBackgroundJobs(),
     ]).catch(() => {});
@@ -436,6 +474,7 @@ export default function App() {
     refreshExams,
     refreshWrongBook,
     refreshWeakPoints,
+    refreshTargetedReviews,
     syncCustomPwaIcon,
     syncBackgroundJobs,
   ]);
@@ -1009,6 +1048,7 @@ export default function App() {
           lastPayload: payload,
           completedAt: Date.now(),
         });
+        void refreshTargetedReviews();
       } catch (err) {
         if (targetedReviewTaskIdRef.current !== taskId) return;
         const isAbort = err instanceof Error && err.name === 'AbortError';
@@ -1028,7 +1068,7 @@ export default function App() {
         );
       }
     },
-    [token]
+    [token, refreshTargetedReviews]
   );
 
   const cancelTargetedReview = useCallback(() => {
@@ -1529,9 +1569,9 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Compact 4-Tab Strip */}
+        {/* Mobile Compact 5-Tab Strip */}
         <nav
-          className="md:hidden border-t border-[var(--border-subtle)] px-2 py-1.5 grid grid-cols-4 gap-1"
+          className="md:hidden border-t border-[var(--border-subtle)] px-1.5 py-1.5 grid grid-cols-5 gap-1"
           aria-label="移动端主导航"
         >
           {NAV_ITEMS.map(({ id, label, Icon }) => {
@@ -1541,7 +1581,7 @@ export default function App() {
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
-                className={`min-h-[38px] inline-flex items-center justify-center gap-1 px-1.5 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap transition-colors ${
+                className={`min-h-[38px] inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded-lg whitespace-nowrap transition-colors ${
                   isActive
                     ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                     : 'text-[var(--text-secondary)]'
@@ -1559,9 +1599,10 @@ export default function App() {
                 {id === 'wrong' && runningJobs.length > 0 && (
                   <Loader2 className="w-3 h-3 animate-spin text-amber-500 shrink-0" />
                 )}
-                {id === 'advisor' && advisorTask?.status === 'running' && (
-                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
-                )}
+                {id === 'advisor' &&
+                  (advisorTask?.status === 'running' || targetedReviewTask?.status === 'running') && (
+                    <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
+                  )}
               </button>
             );
           })}
@@ -1715,13 +1756,13 @@ export default function App() {
       <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-6 sm:py-7">
         {activeTab === 'exam' && (
           <div className="space-y-5">
-            {/* Consolidated Exam & Grader Sub-View Switcher */}
+            {/* Consolidated Exam, Grader & English-1 Essay Sub-View Switcher */}
             <div className="no-print flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+              <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
                 <button
                   type="button"
                   onClick={() => setExamView('preview')}
-                  className={`min-h-[38px] px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-all ${
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
                     examView === 'preview'
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1733,7 +1774,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setExamView('grade')}
-                  className={`min-h-[38px] px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-all ${
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
                     examView === 'grade'
                       ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -1742,9 +1783,21 @@ export default function App() {
                   <PenLine className="w-3.5 h-3.5" />
                   作答与批量批改
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setExamView('essay')}
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                    examView === 'essay'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <BookOpenCheck className="w-3.5 h-3.5" />
+                  英语一作文批改
+                </button>
               </div>
 
-              {activeExam && (
+              {activeExam && examView !== 'essay' && (
                 <div className="text-xs text-[var(--text-muted)] truncate max-w-md">
                   当前试卷：{activeExam.subject} · {activeExam.title}
                 </div>
@@ -1777,7 +1830,7 @@ export default function App() {
                 }}
                 onGoToGrader={() => setExamView('grade')}
               />
-            ) : (
+            ) : examView === 'grade' ? (
               <VisionGraderTab
                 token={token}
                 config={config}
@@ -1790,6 +1843,8 @@ export default function App() {
                   await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
                 }}
               />
+            ) : (
+              <EssayGraderTab token={token} config={config} />
             )}
           </div>
         )}
@@ -1830,11 +1885,23 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'past_exams' && (
+          <PastExamsTab
+            token={token}
+            config={config}
+            onGoToExamTab={() => {
+              setActiveTab('exam');
+              setExamView('preview');
+            }}
+          />
+        )}
+
         {activeTab === 'advisor' && (
           <ReviewAdvisorTab
             token={token}
             config={config}
             weakPoints={weakPoints}
+            targetedReviews={targetedReviews}
             advisorTask={advisorTask}
             targetedReviewTask={targetedReviewTask}
             reviewLectureJumpSeq={reviewLectureJumpSeq}
@@ -1846,7 +1913,11 @@ export default function App() {
             onCancelTargetedReview={cancelTargetedReview}
             onRetryTargetedReview={retryTargetedReview}
             onDismissTargetedReview={() => setTargetedReviewTask(null)}
-            onRefreshWeakPoints={refreshWeakPoints}
+            onRefreshTargetedReviews={refreshTargetedReviews}
+            onDeleteTargetedReview={handleDeleteTargetedReview}
+            onVerificationSuccess={async () => {
+              await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
+            }}
           />
         )}
       </main>

@@ -18,6 +18,7 @@ import {
   Plus,
   Printer,
   RotateCcw,
+  ScrollText,
   Sparkles,
   Trash2,
   X,
@@ -211,6 +212,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [reviewStrategy, setReviewStrategy] = useState<ReviewStrategy>('original');
   const [selectedWrongIds, setSelectedWrongIds] = useState<string[]>([]);
   const [useWeb, setUseWeb] = useState(true);
+  const [usePastExams, setUsePastExams] = useState(false);
+  const [pastExamYearsInput, setPastExamYearsInput] = useState('');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [deletingExam, setDeletingExam] = useState(false);
   const [genError, setGenError] = useState('');
@@ -386,6 +389,13 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     setSelectedPracticeOptions({});
     setShowAnswers(false);
 
+    const parsedPastYears = pastExamYearsInput
+      .split(/[,，、\s]+/)
+      .map((s) => Number(s.trim()))
+      .filter((y) => Number.isInteger(y) && y >= 1995 && y <= 2035);
+
+    const allowPastExamRef = !(mode === '错题回顾' && reviewStrategy === 'original') && usePastExams;
+
     await onStartGenerateExam({
       subject,
       units: payloadUnits,
@@ -395,6 +405,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       allocationMode,
       questionCounts: activeCounts,
       useWeb: mode === '错题回顾' && reviewStrategy === 'original' ? false : useWeb,
+      usePastExams: allowPastExamRef,
+      pastExamYears: allowPastExamRef && parsedPastYears.length > 0 ? parsedPastYears : undefined,
       mode,
       reviewStrategy: mode === '错题回顾' ? reviewStrategy : undefined,
       wrongQuestionIds:
@@ -1059,6 +1071,42 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
                 />
               </label>
+            )}
+
+            {!(mode === '错题回顾' && reviewStrategy === 'original') && (
+              <div className="space-y-2 p-3.5 rounded-xl academic-subtle">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <div className="flex items-center gap-2.5">
+                    <ScrollText className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                    <div>
+                      <div className="text-xs font-medium text-[var(--text-primary)]">
+                        参考「历年真题库」命题风格
+                      </div>
+                      <div className="text-xs text-[var(--text-muted)]">
+                        从独立真题库调取【{subject}】历年真题风格与设问深度
+                      </div>
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={usePastExams}
+                    onChange={(e) => setUsePastExams(e.target.checked)}
+                    className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                  />
+                </label>
+
+                {usePastExams && (
+                  <div className="pt-1">
+                    <input
+                      type="text"
+                      value={pastExamYearsInput}
+                      onChange={(e) => setPastExamYearsInput(e.target.value)}
+                      placeholder="可选指定参考年份（如 2022, 2023, 2024），留空则自动引用近几年真题"
+                      className="w-full px-3 py-2 text-xs academic-input rounded-lg"
+                    />
+                  </div>
+                )}
+              </div>
             )}
 
             {genError && (

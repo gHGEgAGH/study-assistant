@@ -1,0 +1,818 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  BookOpenCheck,
+  Camera,
+  Check,
+  CheckCircle2,
+  Copy,
+  Crop,
+  FileText,
+  FileUp,
+  History,
+  Loader2,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import {
+  EssayGradingRecord,
+  EssayType,
+  ProviderChoice,
+  PublicConfig,
+} from '../types';
+import { apiFetch } from '../lib/api';
+import { extractDocumentInBrowser } from '../lib/docParser';
+import { compressImageToBase64 } from '../lib/imageUtils';
+import { ImageCropperModal } from './ImageCropperModal';
+
+interface EssayGraderTabProps {
+  token: string;
+  config: PublicConfig;
+}
+
+const SUB_SCORE_LABELS: Array<{
+  key: 'content' | 'language' | 'coherence' | 'format_and_prompt';
+  label: string;
+}> = [
+  { key: 'content', label: '内容要点与立意' },
+  { key: 'language', label: '语言准确与丰富度' },
+  { key: 'coherence', label: '段落结构与衔接' },
+  { key: 'format_and_prompt', label: '格式与审题契合度' },
+];
+
+function countEnglishWords(text: string): number {
+  const matches = text.trim().match(/[A-Za-z0-9'-]+/g);
+  return matches ? matches.length : 0;
+}
+
+export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config }) => {
+  const [essayType, setEssayType] = useState<EssayType>('large');
+  const [promptTitle, setPromptTitle] = useState('');
+  const [essayText, setEssayText] = useState('');
+  const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
+
+  const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
+  const [lastRawImageFile, setLastRawImageFile] = useState<File | null>(null);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [fileParsing, setFileParsing] = useState(false);
+  const [fileProgress, setFileProgress] = useState('');
+  const [grading, setGrading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
+
+  const [history, setHistory] = useState<EssayGradingRecord[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [tableMissing, setTableMissing] = useState(false);
+  const [activeRecord, setActiveRecord] = useState<EssayGradingRecord | null>(null);
+  const [copiedRewrite, setCopiedRewrite] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const wordCount = useMemo(() => countEnglishWords(essayText), [essayText]);
+
+  const loadHistory = useCallback(async () => {
+    if (!token) return;
+    setLoadingHistory(true);
+    try {
+      const res = await apiFetch<{ essays?: EssayGradingRecord[]; tableMissing?: boolean }>(
+        '/api/essays',
+        token
+      );
+      setTableMissing(Boolean(res?.tableMissing));
+      const list = Array.isArray(res?.essays) ? res.essays : [];
+      setHistory(list);
+      if (list.length > 0 && !activeRecord) {
+        setActiveRecord(list[0]);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [token, activeRecord]);
+
+  useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
+
+  const handleImagePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    setLastRawImageFile(file);
+    setPendingCropFile(file);
+  };
+
+  const handleCroppedImageOcr = async (croppedFile: File) => {
+    setPendingCropFile(null);
+    setOcrLoading(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const compressed = await compressImageToBase64(croppedFile);
+      const res = await apiFetch<{ text: string; usedProvider: string }>(
+        '/api/essays/ocr-image',
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            imageBase64: compressed.dataUrl,
+            mimeType: compressed.mimeType,
+            essayType,
+            providerChoice,
+          }),
+        }
+      );
+      const extracted = (res.text || '').trim();
+      if (!extracted) {
+        throw new Error('未能从图片中识别出英文作文文本，请调整裁切框或保持光线充足后重试。');
+      }
+      setEssayText((prev) => (prev.trim() ? `${prev.trim()}\n\n${extracted}` : extracted));
+      setNoticeMsg(`已完成作文拍照转录（${res.usedProvider}，保留原始拼写与表达以便精准扣分）。`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '作文拍照识别失败');
+    } finally {
+      setOcrLoading(false);
+    }
+  };
+
+  const handleDocumentPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setFileParsing(true);
+    setFileProgress('正在读取作文文档...');
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const parsed = await extractDocumentInBrowser(file, {
+        token,
+        bookName: file.name,
+        defaultChapter: '作文正文',
+        providerChoice,
+        onProgress: (msg) => setFileProgress(msg),
+      });
+      const combined = parsed.chapters.map((c) => c.text).join('\n\n').trim();
+      if (!combined) {
+        throw new Error('文档中未提取到有效文本内容。');
+      }
+      setEssayText(combined.slice(0, 18000));
+      setNoticeMsg(`已从《${file.name}》导入正文内容，请核对后点击开始批改。`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '导入作文文件失败');
+    } finally {
+      setFileParsing(false);
+      setFileProgress('');
+    }
+  };
+
+  const handleGradeEssay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (essayText.trim().length < 15) {
+      setErrorMsg('请先输入、拍照识别或导入至少 15 个字符的英文作文。');
+      return;
+    }
+
+    setGrading(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const res = await apiFetch<{ essay: EssayGradingRecord }>('/api/essays/grade', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          essayType,
+          promptTitle: promptTitle.trim(),
+          essayText: essayText.trim(),
+          providerChoice,
+        }),
+      });
+      if (res?.essay) {
+        setActiveRecord(res.essay);
+        setHistory((prev) => [res.essay, ...prev.filter((item) => item.id !== res.essay.id)]);
+        setTableMissing(false);
+        setNoticeMsg(
+          `批改完成！预估得分 ${res.essay.score}/${res.essay.max_score} 分（${res.essay.tier_label}）`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '作文批改失败，请稍后重试');
+    } finally {
+      setGrading(false);
+    }
+  };
+
+  const handleDeleteRecord = async (id: string) => {
+    setDeletingId(id);
+    try {
+      await apiFetch(`/api/essays/${id}`, token, { method: 'DELETE' });
+      const next = history.filter((item) => item.id !== id);
+      setHistory(next);
+      if (activeRecord?.id === id) {
+        setActiveRecord(next[0] || null);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '删除批改记录失败');
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const handleCopyRewrite = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedRewrite(true);
+      setTimeout(() => setCopiedRewrite(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {(tableMissing || config.essayGradingsReady === false) && (
+        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-1 leading-relaxed">
+            <div className="font-semibold">
+              检测到 Supabase 尚未创建「essay_gradings」作文批改表
+            </div>
+            <div>
+              请在 Supabase Dashboard → SQL Editor 中执行最新的{' '}
+              <code className="px-1.5 py-0.5 rounded bg-amber-500/15 font-mono">
+                supabase_schema.sql
+              </code>{' '}
+              （增量运行安全无副作用），完成后即可正常保存作文批改历史。
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
+        {/* Left: Essay Input & Controls */}
+        <div className="lg:col-span-5 space-y-5">
+          <section className="academic-card rounded-2xl p-5 sm:p-6 space-y-5">
+            <div className="border-b border-[var(--border-subtle)] pb-4">
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                考研英语一作文精批（大作文 + 小作文）
+              </h2>
+              <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                支持文字输入、拍照裁切转录与文件导入；自动检测热门套话模板并逐句扣分
+              </p>
+            </div>
+
+            <form onSubmit={handleGradeEssay} className="space-y-4">
+              {/* Type Switcher */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  选择作文题型与满分标准
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => setEssayType('small')}
+                    className={`py-2 px-3 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                      essayType === 'small'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    小作文 · 应用文（10分）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEssayType('large')}
+                    className={`py-2 px-3 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                      essayType === 'large'
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    大作文 · 图画/图表（20分）
+                  </button>
+                </div>
+              </div>
+
+              {/* Optional Prompt Title */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  题目要求 / 图画立意描述（选填）
+                </label>
+                <input
+                  type="text"
+                  value={promptTitle}
+                  onChange={(e) => setPromptTitle(e.target.value)}
+                  placeholder={
+                    essayType === 'small'
+                      ? '如：Write a letter of recommendation / 写一封邀请信或建议信...'
+                      : '如：图画内容为青年登山合作、人工智能与传统阅读等...'
+                  }
+                  className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
+                />
+              </div>
+
+              {/* Camera / Album / File Upload Actions */}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  快速导入作文（拍照接入裁切器 / 上传文档）
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="relative flex flex-col sm:flex-row items-center justify-center gap-1.5 min-h-[44px] py-2 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors text-center">
+                    {ocrLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-text)] shrink-0" />
+                    ) : (
+                      <Camera className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                    )}
+                    <span className="truncate">拍照裁切</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      disabled={ocrLoading || grading}
+                      onChange={handleImagePick}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  <label className="relative flex flex-col sm:flex-row items-center justify-center gap-1.5 min-h-[44px] py-2 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors text-center">
+                    <Upload className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                    <span className="truncate">相册选图</span>
+                    <input
+                      type="file"
+                      accept="image/*,.png,.jpg,.jpeg,.webp"
+                      disabled={ocrLoading || grading}
+                      onChange={handleImagePick}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  <label className="relative flex flex-col sm:flex-row items-center justify-center gap-1.5 min-h-[44px] py-2 px-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors text-center">
+                    {fileParsing ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-text)] shrink-0" />
+                    ) : (
+                      <FileUp className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                    )}
+                    <span className="truncate">导入文档</span>
+                    <input
+                      type="file"
+                      accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+                      disabled={fileParsing || grading}
+                      onChange={handleDocumentPick}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+
+                {lastRawImageFile && !ocrLoading && (
+                  <button
+                    type="button"
+                    onClick={() => setPendingCropFile(lastRawImageFile)}
+                    className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)] hover:underline"
+                  >
+                    <Crop className="w-3 h-3" />
+                    重新裁切上次上传的作文照片
+                  </button>
+                )}
+
+                {fileParsing && fileProgress && (
+                  <p className="text-[11px] text-[var(--accent-text)]">{fileProgress}</p>
+                )}
+              </div>
+
+              {/* Essay Textarea */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label className="font-medium text-[var(--text-secondary)]">
+                    英语作文正文
+                  </label>
+                  <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                    约 {wordCount} 词 · 建议{essayType === 'small' ? '100 词左右' : '160–200 词'}
+                  </span>
+                </div>
+                <textarea
+                  rows={10}
+                  value={essayText}
+                  onChange={(e) => setEssayText(e.target.value)}
+                  placeholder={
+                    essayType === 'small'
+                      ? 'Dear Sir or Madam,\n\nI am writing to...\n\nYours sincerely,\nLi Ming'
+                      : '在此输入或粘贴英语一大作文全文（也可上方拍照裁切或上传 PDF/Word 导入）...'
+                  }
+                  className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7] font-sans"
+                />
+              </div>
+
+              {config.llm.customReady && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-[var(--text-secondary)]">
+                    阅卷模型引擎
+                  </label>
+                  <select
+                    value={providerChoice}
+                    onChange={(e) => setProviderChoice(e.target.value as ProviderChoice)}
+                    className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
+                  >
+                    <option value="auto">
+                      自动优选（当前：
+                      {config.llm.defaultProvider === 'openai_compatible'
+                        ? config.llm.customTextModel
+                        : 'Gemini'}
+                      ）
+                    </option>
+                    <option value="openai_compatible">{config.llm.customTextModel}</option>
+                    {config.llm.geminiReady && <option value="gemini">Gemini</option>}
+                  </select>
+                </div>
+              )}
+
+              {errorMsg && (
+                <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
+              {noticeMsg && (
+                <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{noticeMsg}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={grading || ocrLoading || fileParsing}
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
+              >
+                {grading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    正在逐句精批与检测套话模板...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    开始英语一阅卷级批改
+                  </>
+                )}
+              </button>
+            </form>
+          </section>
+
+          {/* Saved History List */}
+          <section className="academic-card rounded-2xl p-5 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <History className="w-4 h-4 text-[var(--accent-text)]" />
+                <span>批改历史档案（{history.length}）</span>
+              </div>
+              {loadingHistory && <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--text-muted)]" />}
+            </div>
+
+            {history.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)] py-3 text-center">
+                暂无历史批改记录，完成上方批改后将自动归档至此。
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {history.map((item) => {
+                  const isActive = activeRecord?.id === item.id;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3 rounded-xl border transition-colors flex items-start justify-between gap-2 ${
+                        isActive
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setActiveRecord(item)}
+                        className="flex-1 min-w-0 text-left space-y-1"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                            {item.essay_type === 'small' ? '小作文' : '大作文'}
+                          </span>
+                          <span className="text-xs font-mono font-bold text-[var(--accent-text)]">
+                            {item.score}/{item.max_score} 分
+                          </span>
+                          <span className="text-[11px] text-[var(--text-muted)] truncate">
+                            {item.tier_label}
+                          </span>
+                        </div>
+                        <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                          {item.prompt_title || item.essay_text.slice(0, 60)}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {new Date(item.created_at).toLocaleString()}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={deletingId === item.id}
+                        onClick={() => handleDeleteRecord(item.id)}
+                        title="删除批改记录"
+                        className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-600 hover:bg-red-500/10 transition-colors shrink-0"
+                      >
+                        {deletingId === item.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Right: Structured Grading Report */}
+        <div className="lg:col-span-7 space-y-5">
+          {!activeRecord ? (
+            <div className="academic-card rounded-2xl p-10 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
+                <BookOpenCheck className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5 max-w-md mx-auto">
+                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                  提交一篇英语一作文获取精细诊断报告
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                  系统将严格按考研英语一大纲档位打分，逐条识别高频滥用模板套话、标出逐句扣分点，并生成升格范文。
+                </p>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* Score Overview + Sub-Scores */}
+              <section className="academic-card rounded-2xl p-6 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+                      <span className="font-semibold text-[var(--accent-text)]">
+                        {activeRecord.essay_type === 'small'
+                          ? 'Part A 小作文（应用文）'
+                          : 'Part B 大作文（图画/图表）'}
+                      </span>
+                      <span>·</span>
+                      <span>{activeRecord.used_provider}</span>
+                      <span>·</span>
+                      <span>{new Date(activeRecord.created_at).toLocaleString()}</span>
+                    </div>
+                    <h3 className="text-base font-bold text-[var(--text-primary)]">
+                      {activeRecord.prompt_title || '考研英语一作文精批诊断报告'}
+                    </h3>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <div className="text-3xl font-mono font-bold tabular-nums text-[var(--accent-text)]">
+                      {activeRecord.score}
+                      <span className="text-sm font-normal text-[var(--text-muted)]">
+                        {' '}
+                        / {activeRecord.max_score} 分
+                      </span>
+                    </div>
+                    <div className="text-xs font-medium text-[var(--text-secondary)] mt-0.5">
+                      {activeRecord.tier_label}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 4 Sub-scores */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {SUB_SCORE_LABELS.map(({ key, label }) => {
+                    const item = activeRecord.sub_scores_json?.[key];
+                    if (!item) return null;
+                    const pct = item.max > 0 ? Math.round((item.score / item.max) * 100) : 0;
+                    return (
+                      <div
+                        key={key}
+                        className="p-3.5 rounded-xl academic-subtle space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-[var(--text-primary)]">{label}</span>
+                          <span className="font-mono tabular-nums font-bold text-[var(--accent-text)]">
+                            {item.score}/{item.max}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[var(--accent)]"
+                            style={{ width: `${Math.min(100, Math.max(6, pct))}%` }}
+                          />
+                        </div>
+                        <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                          {item.comment}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {activeRecord.overall_feedback && (
+                  <div className="p-4 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)] space-y-1">
+                    <div className="text-xs font-semibold text-[var(--text-primary)]">
+                      阅卷总评与优先提分方向
+                    </div>
+                    <p className="text-xs text-[var(--text-secondary)] leading-[1.75] whitespace-pre-line">
+                      {activeRecord.overall_feedback}
+                    </p>
+                  </div>
+                )}
+              </section>
+
+              {/* Cliche / Template Risk Detector */}
+              <section className="academic-card rounded-2xl p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                    <h4 className="text-sm font-semibold text-[var(--text-primary)]">
+                      热门模板 / 套话检测与降档风险提示（
+                      {activeRecord.cliche_warnings_json?.length || 0}）
+                    </h4>
+                  </div>
+                </div>
+
+                {!activeRecord.cliche_warnings_json ||
+                activeRecord.cliche_warnings_json.length === 0 ? (
+                  <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300">
+                    未检测到明显的烂大街模板句或空洞套话，语言自然度表现良好！
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {activeRecord.cliche_warnings_json.map((cw, idx) => (
+                      <div
+                        key={idx}
+                        className={`p-4 rounded-xl border space-y-2 text-xs ${
+                          cw.risk_level === 'high'
+                            ? 'bg-red-500/8 border-red-500/25'
+                            : 'bg-amber-500/8 border-amber-500/25'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-[var(--text-primary)]">
+                            “{cw.phrase}”
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
+                              cw.risk_level === 'high'
+                                ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                                : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {cw.risk_level === 'high' ? '高套话降档风险' : '轻度套话提醒'}
+                          </span>
+                        </div>
+                        <p className="text-[var(--text-secondary)] leading-relaxed">
+                          风险原因：{cw.reason}
+                        </p>
+                        <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-emerald-700 dark:text-emerald-300">
+                          <span className="font-semibold">地道替换建议：</span>
+                          {cw.upgrade_suggestion}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Sentence-by-Sentence Deduction Annotations */}
+              <section className="academic-card rounded-2xl p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-rose-500 shrink-0" />
+                  <h4 className="text-sm font-semibold text-[var(--text-primary)]">
+                    逐句扣分标注与改写纠偏（
+                    {activeRecord.sentence_deductions_json?.length || 0}）
+                  </h4>
+                </div>
+
+                {!activeRecord.sentence_deductions_json ||
+                activeRecord.sentence_deductions_json.length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)]">
+                    全文句式严谨，暂未标注明显逐句扣分项。
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {activeRecord.sentence_deductions_json.map((sd, idx) => (
+                      <div
+                        key={idx}
+                        className="p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-rose-600 dark:text-rose-400">
+                            {sd.issue_type} · {sd.deduction}
+                          </span>
+                        </div>
+                        <div className="p-2.5 rounded-lg bg-rose-500/8 border border-rose-500/20 text-[var(--text-primary)]">
+                          <span className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold mr-1.5">
+                            原句:
+                          </span>
+                          {sd.sentence}
+                        </div>
+                        {sd.correction && (
+                          <div className="p-2.5 rounded-lg bg-emerald-500/8 border border-emerald-500/20 text-[var(--text-primary)]">
+                            <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold mr-1.5">
+                              修正:
+                            </span>
+                            {sd.correction}
+                          </div>
+                        )}
+                        <p className="text-[var(--text-secondary)] leading-relaxed">
+                          {sd.explanation}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Grammar & Vocabulary Upgrades */}
+              {activeRecord.grammar_fixes_json &&
+                activeRecord.grammar_fixes_json.length > 0 && (
+                  <section className="academic-card rounded-2xl p-6 space-y-4">
+                    <h4 className="text-sm font-semibold text-[var(--text-primary)]">
+                      语法纠错与高分词汇替换清单（{activeRecord.grammar_fixes_json.length}）
+                    </h4>
+                    <div className="divide-y divide-[var(--border-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-hidden">
+                      {activeRecord.grammar_fixes_json.map((gf, idx) => (
+                        <div key={idx} className="p-3.5 bg-[var(--bg-surface)] space-y-1 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)]">
+                              {gf.category}
+                            </span>
+                            <span className="line-through text-rose-600 dark:text-rose-400">
+                              {gf.original}
+                            </span>
+                            <span aria-hidden="true">→</span>
+                            <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                              {gf.corrected}
+                            </span>
+                          </div>
+                          {gf.note && (
+                            <p className="text-[11px] text-[var(--text-muted)]">{gf.note}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+              {/* Polished High-Score Rewrite */}
+              {activeRecord.polished_rewrite && (
+                <section className="academic-card rounded-2xl p-6 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-semibold text-[var(--text-primary)]">
+                      第一档高分升格改写范文
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyRewrite(activeRecord.polished_rewrite)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)]"
+                    >
+                      {copiedRewrite ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          复制范文
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="p-4 rounded-xl academic-subtle text-sm text-[var(--text-primary)] whitespace-pre-line leading-[1.8]">
+                    {activeRecord.polished_rewrite}
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <ImageCropperModal
+        open={Boolean(pendingCropFile)}
+        file={pendingCropFile}
+        outputMime="image/jpeg"
+        title="裁切英语作文区域"
+        subtitle="框选需要识别的英文作文手写或印刷正文，也可直接使用原图识图"
+        onConfirmCropped={(croppedFile) => {
+          void handleCroppedImageOcr(croppedFile);
+        }}
+        onUseOriginal={(originalFile) => {
+          void handleCroppedImageOcr(originalFile);
+        }}
+        onCancel={() => setPendingCropFile(null)}
+      />
+    </div>
+  );
+};

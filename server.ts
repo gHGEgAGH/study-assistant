@@ -16,7 +16,7 @@ import {
   generateJson,
   generateWithVision,
   parseJsonSafely,
-  transcribeAudioWithGemini,
+  transcribeAudio,
   ProviderChoice,
 } from './server/llm.ts';
 import { ocrPdfPageImage, ocrPdfPageBatch, chunkDocument } from './server/rag.ts';
@@ -26,6 +26,11 @@ import {
   analyzeExternalProblemWorkflow,
   generateTargetedReviewWorkflow,
 } from './server/advisorAgent.ts';
+import {
+  EssayType,
+  gradeEnglishEssayWorkflow,
+  ocrEssayImageWorkflow,
+} from './server/essayAgent.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const VALID_SUBJECTS = new Set(['数学一', '英语一', '408']);
@@ -35,6 +40,19 @@ const VALID_ICON_FILES = new Set(['180.png', '192.png', '512.png', 'maskable-512
 function sanitizeProvider(val: unknown): ProviderChoice {
   if (val === 'gemini' || val === 'openai_compatible') return val;
   return 'auto';
+}
+
+function isMissingTableErr(
+  err: { code?: string; message?: string } | null | undefined,
+  tableName: string
+): boolean {
+  if (!err) return false;
+  if (err.code === '42P01' || err.code === 'PGRST205') return true;
+  const lower = (err.message || '').toLowerCase();
+  return (
+    lower.includes(tableName.toLowerCase()) &&
+    (lower.includes('does not exist') || lower.includes('could not find'))
+  );
 }
 
 async function startServer() {
@@ -64,6 +82,9 @@ async function startServer() {
     let schemaReady = false;
     let materialColsReady = false;
     let gradingDraftsReady = false;
+    let essayGradingsReady = false;
+    let targetedReviewsReady = false;
+    let pastExamsReady = false;
     let schemaCheckError = '';
 
     if (sb.configured) {
@@ -72,13 +93,20 @@ async function startServer() {
         const { error } = await admin.from('exams').select('id').limit(1);
         if (!error) {
           schemaReady = true;
-          const [matCheck, chunkCheck, draftCheck] = await Promise.all([
-            admin.from('materials').select('id, book_name, char_count').limit(1),
-            admin.from('material_chunks').select('id, chapter').limit(1),
-            admin.from('grading_drafts').select('id').limit(1),
-          ]);
+          const [matCheck, chunkCheck, draftCheck, essayCheck, reviewCheck, pastCheck] =
+            await Promise.all([
+              admin.from('materials').select('id, book_name, char_count').limit(1),
+              admin.from('material_chunks').select('id, chapter').limit(1),
+              admin.from('grading_drafts').select('id').limit(1),
+              admin.from('essay_gradings').select('id').limit(1),
+              admin.from('targeted_reviews').select('id').limit(1),
+              admin.from('past_exam_papers').select('id').limit(1),
+            ]);
           materialColsReady = !matCheck.error && !chunkCheck.error;
           gradingDraftsReady = !draftCheck.error;
+          essayGradingsReady = !essayCheck.error;
+          targetedReviewsReady = !reviewCheck.error;
+          pastExamsReady = !pastCheck.error;
         } else {
           schemaCheckError = error.message;
         }
@@ -95,6 +123,9 @@ async function startServer() {
       schemaReady,
       materialColsReady,
       gradingDraftsReady,
+      essayGradingsReady,
+      targetedReviewsReady,
+      pastExamsReady,
       schemaCheckError,
       llm,
     });
@@ -749,6 +780,8 @@ async function startServer() {
       mode,
       reviewStrategy,
       wrongQuestionIds,
+      usePastExams,
+      pastExamYears,
       providerChoice,
     } = body;
 
@@ -778,6 +811,13 @@ async function startServer() {
         ? (questionCounts as Record<string, number>)
         : undefined;
 
+    const cleanPastYears = Array.isArray(pastExamYears)
+      ? pastExamYears
+          .map((y) => Math.round(Number(y)))
+          .filter((y) => Number.isFinite(y) && y >= 1995 && y <= 2035)
+          .slice(0, 10)
+      : undefined;
+
     return {
       userId,
       subject: subj as '数学一' | '英语一' | '408',
@@ -799,6 +839,8 @@ async function startServer() {
       wrongQuestionIds: Array.isArray(wrongQuestionIds)
         ? wrongQuestionIds.map(String)
         : undefined,
+      usePastExams: Boolean(usePastExams),
+      pastExamYears: cleanPastYears && cleanPastYears.length > 0 ? cleanPastYears : undefined,
       providerChoice: sanitizeProvider(providerChoice),
     };
   }
@@ -2182,13 +2224,15 @@ ${params.thoughtProcess}
 
   app.post('/api/advisor/analyze-problem', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { subject, problemText, imageBase64, mimeType, providerChoice } = req.body as {
-        subject?: string;
-        problemText?: string;
-        imageBase64?: string;
-        mimeType?: string;
-        providerChoice?: unknown;
-      };
+      const { subject, problemText, imageBase64, mimeType, usePastExams, providerChoice } =
+        req.body as {
+          subject?: string;
+          problemText?: string;
+          imageBase64?: string;
+          mimeType?: string;
+          usePastExams?: boolean;
+          providerChoice?: unknown;
+        };
 
       if (!subject || !VALID_SUBJECTS.has(subject)) {
         res.status(400).json({ error: '请选择有效科目。' });
@@ -2205,6 +2249,7 @@ ${params.thoughtProcess}
         problemText,
         imageBase64: cleanBase64,
         mimeType,
+        usePastExams: Boolean(usePastExams),
         providerChoice: sanitizeProvider(providerChoice),
       });
 
@@ -2216,10 +2261,11 @@ ${params.thoughtProcess}
 
   app.post('/api/audio/transcribe', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { audioBase64, mimeType, subjectHint } = req.body as {
+      const { audioBase64, mimeType, subjectHint, providerChoice } = req.body as {
         audioBase64?: string;
         mimeType?: string;
         subjectHint?: string;
+        providerChoice?: unknown;
       };
 
       const rawBase64 = typeof audioBase64 === 'string' ? audioBase64.trim() : '';
@@ -2233,16 +2279,23 @@ ${params.thoughtProcess}
         return;
       }
 
-      const result = await transcribeAudioWithGemini({
+      const result = await transcribeAudio({
         base64Audio: cleanBase64,
         mimeType: typeof mimeType === 'string' ? mimeType : 'audio/webm',
-        subjectHint: typeof subjectHint === 'string' && VALID_SUBJECTS.has(subjectHint) ? subjectHint : undefined,
+        subjectHint:
+          typeof subjectHint === 'string' && VALID_SUBJECTS.has(subjectHint)
+            ? subjectHint
+            : undefined,
+        provider: sanitizeProvider(providerChoice),
       });
 
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '语音转写失败';
-      const status = msg.includes('GEMINI_API_KEY') ? 400 : 500;
+      const status =
+        msg.includes('未配置可用的 AI 模型密钥') || msg.includes('暂不支持直接音频转写')
+          ? 422
+          : 500;
       res.status(status).json({ error: msg });
     }
   });
@@ -2418,40 +2471,837 @@ ${params.thoughtProcess}
     }
   });
 
+  // Strict Mastery Gate: only boosts mastery via verified targeted_reviews archive
   app.post('/api/weak-points/pass-verification', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { weakPointIds } = req.body as { weakPointIds?: string[] };
-      if (!Array.isArray(weakPointIds) || weakPointIds.length === 0) {
-        res.status(400).json({ error: '缺少薄弱点 ID。' });
+      const { reviewId } = req.body as { reviewId?: string };
+      if (!reviewId || !UUID_REGEX.test(reviewId)) {
+        res.status(400).json({
+          error: '请通过「独立串讲与验收归档区」完成验收微测验判分后，再解锁薄弱点掌握度上调。',
+        });
+        return;
+      }
+      const admin = getAdminSupabase();
+      const { data: reviewRow } = await admin
+        .from('targeted_reviews')
+        .select('id, status')
+        .eq('id', reviewId)
+        .eq('user_id', req.authUser!.id)
+        .maybeSingle();
+
+      if (!reviewRow || reviewRow.status !== 'passed') {
+        res.status(403).json({
+          error: '当前串讲记录尚未通过验收测验（需提交且正确率 ≥ 60%），暂不允许上调掌握度。',
+        });
+        return;
+      }
+      res.json({ ok: true, alreadyVerified: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '校验验收状态失败' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Dedicated Targeted Review & Verification Archive (with Mastery Gate)
+  // ---------------------------------------------------------------------------
+  app.get('/api/targeted-reviews', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = getAdminSupabase();
+      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      let query = admin
+        .from('targeted_reviews')
+        .select('*')
+        .eq('user_id', req.authUser!.id)
+        .order('created_at', { ascending: false });
+
+      if (VALID_SUBJECTS.has(subject)) {
+        query = query.eq('subject', subject);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        if (isMissingTableErr(error, 'targeted_reviews')) {
+          res.json({ reviews: [], tableMissing: true });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ reviews: data || [] });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取串讲与验收归档失败' });
+    }
+  });
+
+  app.delete('/api/targeted-reviews/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的归档记录 ID。' });
+        return;
+      }
+      const admin = getAdminSupabase();
+      const { error } = await admin
+        .from('targeted_reviews')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', req.authUser!.id);
+
+      if (error) throw new Error(error.message);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '删除串讲记录失败' });
+    }
+  });
+
+  app.post('/api/targeted-reviews/:id/verify', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的串讲归档 ID。' });
         return;
       }
 
-      const admin = getAdminSupabase();
-      const { data: rows } = await admin
-        .from('weak_points')
-        .select('*')
-        .eq('user_id', req.authUser!.id)
-        .in('id', weakPointIds);
+      const { selectedAnswers, selfCheckCompleted } = req.body as {
+        selectedAnswers?: Record<string, number | string>;
+        selfCheckCompleted?: boolean;
+      };
 
-      const updatedList = [];
-      for (const row of rows || []) {
-        const nextScore = Math.min(100, (row.mastery_score || 30) + 25);
-        const { data: updated } = await admin
-          .from('weak_points')
-          .update({
-            mastery_score: nextScore,
-            last_reviewed_at: new Date().toISOString(),
-          })
-          .eq('id', row.id)
-          .eq('user_id', req.authUser!.id)
-          .select()
-          .single();
-        if (updated) updatedList.push(updated);
+      const admin = getAdminSupabase();
+      const userId = req.authUser!.id;
+      const { data: archive, error: findErr } = await admin
+        .from('targeted_reviews')
+        .select('*')
+        .eq('id', id)
+        .eq('user_id', userId)
+        .single();
+
+      if (findErr || !archive) {
+        res.status(404).json({ error: '未找到该串讲验收记录或无权访问。' });
+        return;
       }
 
-      res.json({ updated: updatedList });
+      const quizList = Array.isArray(archive.verification_quiz_json)
+        ? (archive.verification_quiz_json as Array<{
+            q_num: number;
+            knowledge_point?: string;
+            options?: string[] | null;
+            answer?: string;
+          }>)
+        : [];
+
+      const answersMap: Record<string, number | string> =
+        selectedAnswers && typeof selectedAnswers === 'object' && !Array.isArray(selectedAnswers)
+          ? selectedAnswers
+          : {};
+
+      const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+      const objectiveQuestions = quizList.filter(
+        (q) => Array.isArray(q.options) && q.options.length > 0
+      );
+
+      for (const q of objectiveQuestions) {
+        const rawSel = answersMap[String(q.q_num)];
+        const selIdx = typeof rawSel === 'number' ? rawSel : Number(rawSel);
+        if (!Number.isInteger(selIdx) || selIdx < 0 || selIdx >= (q.options?.length || 0)) {
+          res.status(400).json({
+            error: `请先完成第 ${q.q_num} 题的选择作答，全部客观验收题作答后才可提交判分。`,
+          });
+          return;
+        }
+      }
+
+      if (objectiveQuestions.length === 0 && !selfCheckCompleted) {
+        res.status(400).json({
+          error: '请先核对并勾选“已完成全部主观题自测演练”后再提交验收。',
+        });
+        return;
+      }
+
+      const questionEvaluations = quizList.map((q) => {
+        const isObjective = Array.isArray(q.options) && q.options.length > 0;
+        const expectedRaw = String(q.answer || '').trim();
+        if (!isObjective) {
+          return {
+            q_num: q.q_num,
+            isObjective: false,
+            expectedAnswer: expectedRaw,
+            userSelected: selfCheckCompleted ? '已自测核对' : '',
+            correct: Boolean(selfCheckCompleted),
+          };
+        }
+
+        const rawSel = answersMap[String(q.q_num)];
+        const selIdx = typeof rawSel === 'number' ? rawSel : Number(rawSel);
+        const selLetter = LETTERS[selIdx] || '';
+        const selOptionText = (q.options?.[selIdx] || '').trim();
+
+        const ansLetterMatch = expectedRaw.match(/^([A-F])\b/i) || expectedRaw.match(/\b([A-F])\b/i);
+        const expectedLetter = ansLetterMatch ? ansLetterMatch[1].toUpperCase() : '';
+
+        const isCorrect = expectedLetter
+          ? selLetter === expectedLetter
+          : selOptionText.toLowerCase().includes(expectedRaw.toLowerCase()) ||
+            expectedRaw.toLowerCase().includes(selOptionText.toLowerCase());
+
+        return {
+          q_num: q.q_num,
+          isObjective: true,
+          expectedAnswer: expectedLetter || expectedRaw,
+          userSelected: selLetter,
+          correct: isCorrect,
+        };
+      });
+
+      const correctCount = questionEvaluations.filter((e) => e.isObjective && e.correct).length;
+      const totalObjective = objectiveQuestions.length;
+      const passScore =
+        totalObjective > 0 ? Math.round((correctCount / totalObjective) * 100) : 100;
+      const passed = totalObjective > 0 ? passScore >= 60 : Boolean(selfCheckCompleted);
+
+      if (!passed) {
+        const { data: updatedPending } = await admin
+          .from('targeted_reviews')
+          .update({
+            quiz_answers_json: answersMap,
+            pass_score: passScore,
+          })
+          .eq('id', archive.id)
+          .eq('user_id', userId)
+          .select()
+          .single();
+
+        res.json({
+          passed: false,
+          passScore,
+          correctCount,
+          totalObjective,
+          questionEvaluations,
+          archiveRecord: updatedPending || {
+            ...archive,
+            quiz_answers_json: answersMap,
+            pass_score: passScore,
+          },
+          updatedWeakPointsCount: 0,
+          updatedWrongCount: 0,
+          message: `本次验收正确率 ${passScore}%（${correctCount}/${totalObjective}），未达到 60% 过关门槛，关联薄弱点与错题掌握度暂不上调。请复习串讲笔记后重新提交验收！`,
+        });
+        return;
+      }
+
+      const wasAlreadyPassed = archive.status === 'passed';
+      const nowIso = new Date().toISOString();
+      const { data: updatedPassed, error: updErr } = await admin
+        .from('targeted_reviews')
+        .update({
+          status: 'passed',
+          quiz_answers_json: answersMap,
+          pass_score: passScore,
+          verified_at: archive.verified_at || nowIso,
+        })
+        .eq('id', archive.id)
+        .eq('user_id', userId)
+        .select()
+        .single();
+
+      if (updErr || !updatedPassed) {
+        throw new Error(updErr?.message || '更新验收通过状态失败');
+      }
+
+      let updatedWeakPointsCount = 0;
+      let updatedWrongCount = 0;
+
+      // Only increment mastery once when transitioning pending -> passed
+      if (!wasAlreadyPassed) {
+        const weakIds = Array.isArray(archive.weak_point_ids)
+          ? (archive.weak_point_ids as string[])
+          : [];
+
+        const kpSet = new Set<string>();
+        const highMasteryKpSet = new Set<string>();
+
+        if (weakIds.length > 0) {
+          const { data: wpRows } = await admin
+            .from('weak_points')
+            .select('*')
+            .eq('user_id', userId)
+            .in('id', weakIds);
+
+          for (const wp of wpRows || []) {
+            const nextScore = Math.min(100, (Number(wp.mastery_score) || 30) + 25);
+            const { data: updWp } = await admin
+              .from('weak_points')
+              .update({
+                mastery_score: nextScore,
+                last_reviewed_at: nowIso,
+              })
+              .eq('id', wp.id)
+              .eq('user_id', userId)
+              .select('id')
+              .single();
+            if (updWp) updatedWeakPointsCount += 1;
+            if (wp.knowledge_point) {
+              kpSet.add(String(wp.knowledge_point).trim().toLowerCase());
+              if (nextScore >= 80) {
+                highMasteryKpSet.add(String(wp.knowledge_point).trim().toLowerCase());
+              }
+            }
+          }
+        }
+
+        // Also advance matching wrong_questions mastery_status when weak-point verification passes
+        if (kpSet.size > 0) {
+          const { data: wrongRows } = await admin
+            .from('wrong_questions')
+            .select('id, unit_tag, mastery_status, questions(knowledge_point)')
+            .eq('user_id', userId)
+            .eq('subject', archive.subject);
+
+          for (const w of wrongRows || []) {
+            if (w.mastery_status === '已掌握') continue;
+            const qKp = String(
+              (w.questions as { knowledge_point?: string } | null)?.knowledge_point || ''
+            )
+              .trim()
+              .toLowerCase();
+            const unitKp = String(w.unit_tag || '').trim().toLowerCase();
+            const matchedKp = Array.from(kpSet).find(
+              (kp) =>
+                kp &&
+                ((qKp && (qKp.includes(kp) || kp.includes(qKp))) ||
+                  (unitKp && (unitKp.includes(kp) || kp.includes(unitKp))))
+            );
+            if (!matchedKp) continue;
+
+            const nextMasteryStatus =
+              w.mastery_status === '已重练' && highMasteryKpSet.has(matchedKp)
+                ? '已掌握'
+                : w.mastery_status === '待巩固'
+                ? '已重练'
+                : null;
+
+            if (nextMasteryStatus) {
+              const { error: wUpdErr } = await admin
+                .from('wrong_questions')
+                .update({ mastery_status: nextMasteryStatus })
+                .eq('id', w.id)
+                .eq('user_id', userId);
+              if (!wUpdErr) updatedWrongCount += 1;
+            }
+          }
+        }
+      }
+
+      res.json({
+        passed: true,
+        alreadyPassed: wasAlreadyPassed,
+        passScore,
+        correctCount,
+        totalObjective,
+        questionEvaluations,
+        archiveRecord: updatedPassed,
+        updatedWeakPointsCount,
+        updatedWrongCount,
+        message: wasAlreadyPassed
+          ? `该专题此前已验收通过（本次核对正确率 ${passScore}%），掌握度不重复累加。`
+          : `验收通过（正确率 ${passScore}%）！已解锁并上调 ${updatedWeakPointsCount} 个薄弱点掌握度（+25 分）${
+              updatedWrongCount > 0 ? `，同步推进 ${updatedWrongCount} 道关联错题状态` : ''
+            }。`,
+      });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '更新验收掌握度失败' });
+      res.status(500).json({ error: err instanceof Error ? err.message : '提交验收判分失败' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // English-1 Essay Grader (Small Application Letter + Large Picture/Chart Essay)
+  // ---------------------------------------------------------------------------
+  app.get('/api/essays', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = getAdminSupabase();
+      const { data, error } = await admin
+        .from('essay_gradings')
+        .select('*')
+        .eq('user_id', req.authUser!.id)
+        .order('created_at', { ascending: false })
+        .limit(50);
+
+      if (error) {
+        if (isMissingTableErr(error, 'essay_gradings')) {
+          res.json({ essays: [], tableMissing: true });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ essays: data || [] });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取作文批改历史失败' });
+    }
+  });
+
+  app.post('/api/essays/ocr-image', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { imageBase64, mimeType, essayType, providerChoice } = req.body as {
+        imageBase64?: string;
+        mimeType?: string;
+        essayType?: string;
+        providerChoice?: unknown;
+      };
+
+      if (!imageBase64 || !mimeType) {
+        res.status(400).json({ error: '请先上传或拍摄作文照片。' });
+        return;
+      }
+
+      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
+      const normalizedType: EssayType = essayType === 'small' ? 'small' : 'large';
+      const result = await ocrEssayImageWorkflow({
+        base64Data: cleanBase64,
+        mimeType,
+        essayType: normalizedType,
+        providerChoice: sanitizeProvider(providerChoice),
+      });
+
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '手写作文识图失败' });
+    }
+  });
+
+  app.post('/api/essays/grade', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { essayType, promptTitle, essayText, providerChoice } = req.body as {
+        essayType?: string;
+        promptTitle?: string;
+        essayText?: string;
+        providerChoice?: unknown;
+      };
+
+      if (essayType !== 'small' && essayType !== 'large') {
+        res.status(400).json({ error: '请选择有效的作文类型：小作文（small）或大作文（large）。' });
+        return;
+      }
+
+      const cleanText = String(essayText || '').trim();
+      if (cleanText.length < 15) {
+        res.status(400).json({ error: '作文正文过短，请输入至少 15 个字符。' });
+        return;
+      }
+      if (cleanText.length > 20000) {
+        res.status(400).json({ error: '单篇作文请控制在 20000 字符以内。' });
+        return;
+      }
+
+      const record = await gradeEnglishEssayWorkflow({
+        userId: req.authUser!.id,
+        essayType,
+        promptTitle: typeof promptTitle === 'string' ? promptTitle : '',
+        essayText: cleanText,
+        providerChoice: sanitizeProvider(providerChoice),
+      });
+
+      res.json({ essay: record });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '英语一作文批改失败';
+      const status = msg.includes('essay_gradings') ? 503 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/essays/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的作文批改记录 ID。' });
+        return;
+      }
+      const admin = getAdminSupabase();
+      const { error } = await admin
+        .from('essay_gradings')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', req.authUser!.id);
+
+      if (error) throw new Error(error.message);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '删除作文批改记录失败' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Independent 20-Year Real Exam Bank (数学一 / 英语一 / 408)
+  // ---------------------------------------------------------------------------
+  app.get('/api/past-exams', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = getAdminSupabase();
+      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      const yearRaw = typeof req.query.year === 'string' ? Number(req.query.year) : NaN;
+      const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+
+      let query = admin
+        .from('past_exam_papers')
+        .select('*')
+        .eq('user_id', req.authUser!.id)
+        .order('exam_year', { ascending: false })
+        .order('created_at', { ascending: false });
+
+      if (VALID_SUBJECTS.has(subject)) {
+        query = query.eq('subject', subject);
+      }
+      if (Number.isInteger(yearRaw) && yearRaw >= 1995 && yearRaw <= 2035) {
+        query = query.eq('exam_year', yearRaw);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        if (isMissingTableErr(error, 'past_exam_papers')) {
+          res.json({ papers: [], tableMissing: true });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      const papers = (data || []).filter((item) => {
+        if (!q) return true;
+        const hay = `${item.exam_year} ${item.title} ${item.paper_content} ${item.answer_content} ${(
+          item.tags || []
+        ).join(' ')}`.toLowerCase();
+        return hay.includes(q);
+      });
+
+      res.json({ papers });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取历年真题库失败' });
+    }
+  });
+
+  app.post('/api/past-exams/ocr-image', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { subject, imageBase64, mimeType, targetPart, providerChoice } = req.body as {
+        subject?: string;
+        imageBase64?: string;
+        mimeType?: string;
+        targetPart?: string;
+        providerChoice?: unknown;
+      };
+
+      const subj = VALID_SUBJECTS.has(String(subject)) ? String(subject) : '数学一';
+      if (!imageBase64 || !mimeType) {
+        res.status(400).json({ error: '请先上传真题照片。' });
+        return;
+      }
+
+      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
+      const partLabel = targetPart === 'answer' ? '参考答案与解析' : '真题试卷正文';
+      const visionRes = await generateWithVision({
+        systemInstruction: `你是考研【${subj}】历年真题数字化转录助手。请精准还原图片中的${partLabel}，数学公式严格使用 LaTeX（$...$ / $$...$$），408 代码使用 Markdown 代码块，保留题号与选项结构。只输出整理后的文本，不要多余寒暄。`,
+        prompt: `请精准提取这张考研【${subj}】历年真题图片中的${partLabel}：`,
+        base64Data: cleanBase64,
+        mimeType,
+        provider: sanitizeProvider(providerChoice),
+      });
+
+      res.json({ text: visionRes.text.trim(), usedProvider: visionRes.usedProvider });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '真题图片识别失败' });
+    }
+  });
+
+  app.post('/api/past-exams', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { subject, examYear, title, paperContent, answerContent, tags, sourceType } =
+        req.body as {
+          subject?: string;
+          examYear?: number;
+          title?: string;
+          paperContent?: string;
+          answerContent?: string;
+          tags?: string[] | string;
+          sourceType?: string;
+        };
+
+      const subj = String(subject || '').trim();
+      if (!VALID_SUBJECTS.has(subj)) {
+        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
+        return;
+      }
+
+      const yearNum = Math.round(Number(examYear));
+      if (!Number.isFinite(yearNum) || yearNum < 1995 || yearNum > 2035) {
+        res.status(400).json({ error: '真题年份须在 1995 至 2035 之间。' });
+        return;
+      }
+
+      const cleanTitle =
+        String(title || '').trim().slice(0, 160) || `${yearNum}年考研${subj}真题`;
+      const cleanPaper = String(paperContent || '').replace(/\u0000/g, '').trim();
+      const cleanAnswer = String(answerContent || '').replace(/\u0000/g, '').trim();
+
+      if (cleanPaper.length < 15) {
+        res.status(400).json({ error: '请输入或导入有效的真题卷正文内容（至少 15 个字符）。' });
+        return;
+      }
+
+      const cleanTags = Array.isArray(tags)
+        ? tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 12)
+        : typeof tags === 'string'
+        ? tags
+            .split(/[,，、;\s]+/)
+            .map((t) => t.trim())
+            .filter(Boolean)
+            .slice(0, 12)
+        : [];
+
+      const validSourceType =
+        sourceType === 'file' || sourceType === 'ocr' ? sourceType : 'manual';
+
+      const admin = getAdminSupabase();
+      const { data: paper, error } = await admin
+        .from('past_exam_papers')
+        .insert({
+          user_id: req.authUser!.id,
+          subject: subj,
+          exam_year: yearNum,
+          title: cleanTitle,
+          source_type: validSourceType,
+          paper_content: cleanPaper,
+          answer_content: cleanAnswer,
+          tags: cleanTags,
+          char_count: cleanPaper.length + cleanAnswer.length,
+        })
+        .select()
+        .single();
+
+      if (error) {
+        if (isMissingTableErr(error, 'past_exam_papers')) {
+          res.status(503).json({
+            error:
+              '数据库尚未创建「past_exam_papers」表，请先到 Supabase SQL Editor 执行最新的 supabase_schema.sql 后再录入历年真题。',
+          });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ paper });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '录入历年真题失败' });
+    }
+  });
+
+  app.post('/api/past-exams/bulk', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { subject, items, conflictStrategy } = req.body as {
+        subject?: string;
+        conflictStrategy?: string;
+        items?: Array<{
+          examYear?: number;
+          title?: string;
+          paperContent?: string;
+          answerContent?: string;
+          tags?: string[] | string;
+          sourceType?: string;
+        }>;
+      };
+
+      const subj = String(subject || '').trim();
+      if (!VALID_SUBJECTS.has(subj)) {
+        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
+        return;
+      }
+
+      if (!Array.isArray(items) || items.length === 0) {
+        res.status(400).json({ error: '请至少勾选 1 个年份的真题记录后再导入。' });
+        return;
+      }
+      if (items.length > 50) {
+        res.status(400).json({ error: '单次批量导入最多支持 50 个年份，请分批提交。' });
+        return;
+      }
+
+      const strategy =
+        conflictStrategy === 'overwrite' || conflictStrategy === 'insert'
+          ? conflictStrategy
+          : 'skip';
+
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+
+      const { data: existingRows, error: fetchErr } = await admin
+        .from('past_exam_papers')
+        .select('id, exam_year, title, paper_content, answer_content, tags')
+        .eq('user_id', userId)
+        .eq('subject', subj);
+
+      if (fetchErr) {
+        if (isMissingTableErr(fetchErr, 'past_exam_papers')) {
+          res.status(503).json({
+            error:
+              '数据库尚未创建「past_exam_papers」表，请先在 Supabase SQL Editor 执行建表 SQL 后再批量导入。',
+          });
+          return;
+        }
+        throw new Error(fetchErr.message);
+      }
+
+      const existingByYear = new Map<
+        number,
+        {
+          id: string;
+          exam_year: number;
+          title: string;
+          paper_content: string;
+          answer_content: string;
+          tags: string[];
+        }
+      >();
+      for (const row of existingRows || []) {
+        if (!existingByYear.has(row.exam_year)) {
+          existingByYear.set(row.exam_year, row);
+        }
+      }
+
+      const inserted: unknown[] = [];
+      const updated: unknown[] = [];
+      const skippedYears: number[] = [];
+      const errors: Array<{ examYear: number; message: string }> = [];
+
+      for (const rawItem of items) {
+        const yearNum = Math.round(Number(rawItem?.examYear));
+        if (!Number.isFinite(yearNum) || yearNum < 1995 || yearNum > 2035) {
+          errors.push({ examYear: Number(rawItem?.examYear) || 0, message: '年份须在 1995-2035 之间' });
+          continue;
+        }
+
+        const cleanPaper = String(rawItem?.paperContent || '').replace(/\u0000/g, '').trim();
+        const cleanAnswer = String(rawItem?.answerContent || '').replace(/\u0000/g, '').trim();
+        const cleanTitle =
+          String(rawItem?.title || '').trim().slice(0, 160) || `${yearNum}年考研${subj}真题`;
+
+        const cleanTags = Array.isArray(rawItem?.tags)
+          ? rawItem.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 12)
+          : typeof rawItem?.tags === 'string'
+          ? rawItem.tags
+              .split(/[,，、;\s]+/)
+              .map((t) => t.trim())
+              .filter(Boolean)
+              .slice(0, 12)
+          : [];
+
+        const validSourceType =
+          rawItem?.sourceType === 'manual' || rawItem?.sourceType === 'ocr' ? rawItem.sourceType : 'file';
+
+        const existing = existingByYear.get(yearNum);
+        if (existing) {
+          if (strategy === 'skip') {
+            skippedYears.push(yearNum);
+            continue;
+          }
+
+          if (strategy === 'overwrite') {
+            const nextPaper = cleanPaper.length >= 15 ? cleanPaper : existing.paper_content;
+            const nextAnswer = cleanAnswer || existing.answer_content || '';
+            const nextTags =
+              cleanTags.length > 0 ? cleanTags : Array.isArray(existing.tags) ? existing.tags : [];
+            const nextTitle = cleanTitle || existing.title;
+
+            if (nextPaper.length < 15) {
+              errors.push({ examYear: yearNum, message: '真题原卷正文过短，无法覆盖保存' });
+              continue;
+            }
+
+            const { data: updatedRow, error: updErr } = await admin
+              .from('past_exam_papers')
+              .update({
+                title: nextTitle,
+                paper_content: nextPaper,
+                answer_content: nextAnswer,
+                tags: nextTags,
+                source_type: validSourceType,
+                char_count: nextPaper.length + nextAnswer.length,
+              })
+              .eq('id', existing.id)
+              .eq('user_id', userId)
+              .select()
+              .single();
+
+            if (updErr) {
+              errors.push({ examYear: yearNum, message: updErr.message });
+              continue;
+            }
+            updated.push(updatedRow);
+            continue;
+          }
+        }
+
+        if (cleanPaper.length < 15) {
+          errors.push({
+            examYear: yearNum,
+            message: existing
+              ? '缺少原卷正文，无法新建记录'
+              : '该年份未匹配到足够长度的真题原卷正文（如仅含解析请先导入原卷并选择“覆盖合并”）',
+          });
+          continue;
+        }
+
+        const { data: insertedRow, error: insErr } = await admin
+          .from('past_exam_papers')
+          .insert({
+            user_id: userId,
+            subject: subj,
+            exam_year: yearNum,
+            title: cleanTitle,
+            source_type: validSourceType,
+            paper_content: cleanPaper,
+            answer_content: cleanAnswer,
+            tags: cleanTags,
+            char_count: cleanPaper.length + cleanAnswer.length,
+          })
+          .select()
+          .single();
+
+        if (insErr) {
+          errors.push({ examYear: yearNum, message: insErr.message });
+          continue;
+        }
+        inserted.push(insertedRow);
+        if (insertedRow && !existingByYear.has(yearNum)) {
+          existingByYear.set(yearNum, insertedRow);
+        }
+      }
+
+      res.json({
+        insertedCount: inserted.length,
+        updatedCount: updated.length,
+        skippedYears,
+        errors,
+        papers: [...inserted, ...updated],
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '批量导入历年真题失败' });
+    }
+  });
+
+  app.delete('/api/past-exams/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的真题记录 ID。' });
+        return;
+      }
+      const admin = getAdminSupabase();
+      const { error } = await admin
+        .from('past_exam_papers')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', req.authUser!.id);
+
+      if (error) throw new Error(error.message);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '删除历年真题失败' });
     }
   });
 

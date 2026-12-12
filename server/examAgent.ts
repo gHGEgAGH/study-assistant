@@ -171,6 +171,8 @@ export async function generateExamWorkflow(params: {
   mode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
   reviewStrategy?: 'original' | 'variant';
   wrongQuestionIds?: string[];
+  usePastExams?: boolean;
+  pastExamYears?: number[];
   providerChoice?: ProviderChoice;
   extraGuidance?: string;
   onProgress?: (info: { stageIndex: number; stageLabel: string; pct: number }) => void;
@@ -440,6 +442,34 @@ export async function generateExamWorkflow(params: {
     webSources = webRes.sources;
   }
 
+  // Optional Real Past Exam Style Reference (strictly isolated in past_exam_papers table)
+  let pastExamStyleContext = '';
+  if (params.usePastExams) {
+    let pastQuery = admin
+      .from('past_exam_papers')
+      .select('exam_year, title, paper_content, tags')
+      .eq('user_id', params.userId)
+      .eq('subject', params.subject)
+      .order('exam_year', { ascending: false })
+      .limit(3);
+
+    if (Array.isArray(params.pastExamYears) && params.pastExamYears.length > 0) {
+      pastQuery = pastQuery.in('exam_year', params.pastExamYears.slice(0, 10));
+    }
+
+    const { data: pastRows, error: pastErr } = await pastQuery;
+    if (!pastErr && Array.isArray(pastRows) && pastRows.length > 0) {
+      pastExamStyleContext = pastRows
+        .map(
+          (p) =>
+            `[${p.exam_year}年真题 · ${p.title}${
+              Array.isArray(p.tags) && p.tags.length > 0 ? ` · 标签: ${p.tags.join('、')}` : ''
+            }]\n${String(p.paper_content || '').slice(0, 1400)}`
+        )
+        .join('\n\n');
+    }
+  }
+
   const subjectRules =
     params.subject === '数学一'
       ? '数学一涵盖高等数学、线性代数、概率论与数理统计。所有数学符号、上下标、积分、极限、矩阵请严格使用 LaTeX（行内 $...$，独立公式 $$...$$）。务必确保题设严谨、极限存在条件成立、计算结果精确无误。'
@@ -526,7 +556,11 @@ ${typeBreakdownDesc}${coveredHint}
 ${reviewGuidance ? `\n- 专项重点要求：\n${reviewGuidance}\n` : ''}
 【本地教辅检索片段】：
 ${ragContext}
-
+${
+  pastExamStyleContext
+    ? `\n【历年真题库风格与设问参考（请模仿其严谨度与切入视角，不要原题照搬）】：\n${pastExamStyleContext}\n`
+    : ''
+}
 ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}`;
 
     const generated = await generateJson<GeneratedExamPayload>({

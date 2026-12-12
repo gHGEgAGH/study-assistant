@@ -29,6 +29,7 @@ export function getLlmCapabilities() {
     process.env.LLM_TEXT_MODEL ||
     'deepseek-chat'
   ).trim();
+  const customAudioModel = (process.env.LLM_AUDIO_MODEL || '').trim();
   const customReady = Boolean(customApiKey && customBaseUrl && customTextModel);
 
   const defaultProvider: 'gemini' | 'openai_compatible' =
@@ -42,6 +43,7 @@ export function getLlmCapabilities() {
     customReady,
     customTextModel,
     customVisionModel,
+    customAudioModel,
     defaultProvider,
   };
 }
@@ -833,24 +835,186 @@ export async function generateWithVision(params: {
   return { text, usedProvider: `${usedModel} (Vision)` };
 }
 
-export async function transcribeAudioWithGemini(params: {
+function resolveOpenAiAudioFormat(mimeType: string): string {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower.includes('mp4') || lower.includes('m4a')) return 'mp4';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  if (lower.includes('ogg') || lower.includes('opus')) return 'ogg';
+  if (lower.includes('wav')) return 'wav';
+  if (lower.includes('flac')) return 'flac';
+  return 'webm';
+}
+
+async function callOpenAICompatibleAudio(params: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  audioModelHint?: string;
+  base64Audio: string;
+  mimeType: string;
+  prompt: string;
+}): Promise<{ text: string; usedModel: string }> {
+  const cleanBase = params.baseUrl.trim().replace(/\/+$/, '');
+  const chatUrl = cleanBase.endsWith('/chat/completions')
+    ? cleanBase
+    : `${cleanBase}/chat/completions`;
+  const rootBase = cleanBase.replace(/\/chat\/completions$/, '');
+  const audioFormat = resolveOpenAiAudioFormat(params.mimeType);
+
+  let chatErrMsg = '';
+  let authFailed = false;
+
+  // 1. Try OpenAI-compatible multimodal chat completions (input_audio)
+  try {
+    const resp = await fetch(chatUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: params.prompt },
+              {
+                type: 'input_audio',
+                input_audio: {
+                  data: params.base64Audio,
+                  format: audioFormat,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    if (resp.ok) {
+      const data = (await resp.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string | Array<{ type?: string; text?: string }>;
+          };
+        }>;
+      };
+      const rawContent = data.choices?.[0]?.message?.content;
+      const text =
+        typeof rawContent === 'string'
+          ? rawContent
+          : Array.isArray(rawContent)
+          ? rawContent.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n')
+          : '';
+      return { text: text.trim(), usedModel: `${params.model} (Audio)` };
+    }
+
+    if (resp.status === 401 || resp.status === 403) {
+      authFailed = true;
+    }
+    const errText = await resp.text().catch(() => '');
+    chatErrMsg = `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 180)}` : ''}`;
+  } catch (err) {
+    chatErrMsg = err instanceof Error ? err.message : String(err);
+  }
+
+  // 2. Fallback to standard OpenAI /audio/transcriptions multipart endpoint (unless auth failed)
+  if (!authFailed) {
+    const whisperModel = params.audioModelHint || 'whisper-1';
+    try {
+      const audioBuf = Buffer.from(params.base64Audio, 'base64');
+      const ext = audioFormat === 'mp4' ? 'm4a' : audioFormat;
+      const form = new FormData();
+      form.append(
+        'file',
+        new Blob([audioBuf], { type: params.mimeType || 'audio/webm' }),
+        `recording.${ext}`
+      );
+      form.append('model', whisperModel);
+      form.append('prompt', params.prompt.slice(0, 220));
+
+      const resp = await fetch(`${rootBase}/audio/transcriptions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        body: form,
+      });
+
+      if (resp.ok) {
+        const data = (await resp.json()) as { text?: string };
+        return {
+          text: String(data?.text || '').trim(),
+          usedModel: `${whisperModel} (STT)`,
+        };
+      }
+      const errText = await resp.text().catch(() => '');
+      chatErrMsg = `${chatErrMsg ? `${chatErrMsg}；` : ''}/audio/transcriptions (${resp.status})${
+        errText ? `: ${errText.slice(0, 150)}` : ''
+      }`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      chatErrMsg = `${chatErrMsg ? `${chatErrMsg}；` : ''}${msg}`;
+    }
+  }
+
+  throw new Error(
+    `当前已配置模型（${params.model}）暂不支持直接音频转写或接口返回异常（${chatErrMsg || '未知原因'}）。请改用手机系统键盘自带麦克风听写，或配置支持音频输入的模型（LLM_AUDIO_MODEL）。`
+  );
+}
+
+export async function transcribeAudio(params: {
   base64Audio: string;
   mimeType: string;
   subjectHint?: string;
+  provider?: ProviderChoice;
 }): Promise<{ text: string; usedModel: string }> {
   const caps = getLlmCapabilities();
-  if (!caps.geminiReady) {
+  if (!caps.customReady && !caps.geminiReady) {
     throw new Error(
-      '服务器未配置 GEMINI_API_KEY，无法启用云端语音转写，请改用手机系统键盘麦克风听写或文字输入。'
+      '服务器未配置可用的 AI 模型密钥（LLM_API_KEY 或 GEMINI_API_KEY），无法启用云端语音转写，请改用手机系统键盘麦克风听写或文字输入。'
     );
   }
 
-  const ai = getGeminiClient();
+  let chosen: 'gemini' | 'openai_compatible' = caps.defaultProvider;
+  if (params.provider === 'gemini' && caps.geminiReady) chosen = 'gemini';
+  if (params.provider === 'openai_compatible' && caps.customReady) chosen = 'openai_compatible';
+  if (chosen === 'openai_compatible' && !caps.customReady && caps.geminiReady) chosen = 'gemini';
+  if (chosen === 'gemini' && !caps.geminiReady && caps.customReady) chosen = 'openai_compatible';
+
   const baseMime = (params.mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
   const normalizedMime = baseMime.startsWith('audio/') ? baseMime : 'audio/webm';
   const subjectText = params.subjectHint ? `当前学科背景为考研【${params.subjectHint}】。` : '';
   const prompt = `${subjectText}请将这段学习语音准确转写为中文/英文混合文本，保留专业术语与数学表达（如微积分、矩阵、Cache、PV操作、英语句子等）。只输出转写后的纯文本内容；如果音频几乎无语音或听不清，请仅返回空字符串，不要编造内容。`;
 
+  if (chosen === 'openai_compatible' && caps.customReady) {
+    const baseUrl = (process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1').trim();
+    const apiKey = (process.env.LLM_API_KEY || '').trim();
+    const targetModel = caps.customAudioModel || caps.customVisionModel || caps.customTextModel;
+    try {
+      return await callOpenAICompatibleAudio({
+        baseUrl,
+        apiKey,
+        model: targetModel,
+        audioModelHint: caps.customAudioModel || undefined,
+        base64Audio: params.base64Audio,
+        mimeType: normalizedMime,
+        prompt,
+      });
+    } catch (customErr) {
+      if (caps.geminiReady) {
+        console.warn(
+          `[Audio] Custom provider "${targetModel}" failed, falling back to Gemini:`,
+          getErrorText(customErr)
+        );
+      } else {
+        throw customErr instanceof Error ? customErr : new Error(getErrorText(customErr));
+      }
+    }
+  }
+
+  const ai = getGeminiClient();
   const { result: text, usedModel } = await runGeminiWithRetry(
     async (model) => {
       const response = await ai.models.generateContent({
@@ -874,4 +1038,6 @@ export async function transcribeAudioWithGemini(params: {
 
   return { text, usedModel };
 }
+
+export const transcribeAudioWithGemini = transcribeAudio;
 

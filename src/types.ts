@@ -13,12 +13,16 @@ export interface PublicConfig {
   schemaReady: boolean;
   materialColsReady: boolean;
   gradingDraftsReady?: boolean;
+  essayGradingsReady?: boolean;
+  targetedReviewsReady?: boolean;
+  pastExamsReady?: boolean;
   schemaCheckError: string;
   llm: {
     geminiReady: boolean;
     customReady: boolean;
     customTextModel: string;
     customVisionModel?: string;
+    customAudioModel?: string;
     defaultProvider: 'gemini' | 'openai_compatible';
   };
 }
@@ -153,6 +157,8 @@ export interface ExamGenPayload {
   mode: ExamMode;
   reviewStrategy?: ReviewStrategy;
   wrongQuestionIds?: string[];
+  usePastExams?: boolean;
+  pastExamYears?: number[];
   providerChoice: ProviderChoice;
 }
 
@@ -193,6 +199,7 @@ export interface AdvisorAnalyzePayload {
   problemText?: string;
   imageBase64?: string;
   mimeType?: string;
+  usePastExams?: boolean;
   providerChoice: ProviderChoice;
 }
 
@@ -228,6 +235,7 @@ export interface TargetedReviewResult {
   webSources: WebSource[];
   usedProvider: string;
   targetWeakPoints: WeakPointRecord[];
+  archiveRecord?: TargetedReviewArchiveRecord | null;
 }
 
 export interface TargetedReviewPayload {
@@ -249,4 +257,114 @@ export interface GlobalTargetedReviewTask {
   lastPayload?: TargetedReviewPayload;
   completedAt?: number;
 }
+
+export type EssayType = 'small' | 'large';
+
+export interface EssaySubScoreItem {
+  score: number;
+  max: number;
+  comment: string;
+}
+
+export interface EssayClicheWarning {
+  phrase: string;
+  risk_level: 'high' | 'medium';
+  reason: string;
+  upgrade_suggestion: string;
+}
+
+export interface EssaySentenceDeduction {
+  sentence: string;
+  issue_type: string;
+  deduction: string;
+  correction: string;
+  explanation: string;
+}
+
+export interface EssayGrammarFix {
+  original: string;
+  corrected: string;
+  category: string;
+  note: string;
+}
+
+export interface EssayGradingRecord {
+  id: string;
+  essay_type: EssayType;
+  prompt_title: string;
+  essay_text: string;
+  score: number;
+  max_score: number;
+  tier_label: string;
+  sub_scores_json: {
+    content?: EssaySubScoreItem;
+    language?: EssaySubScoreItem;
+    coherence?: EssaySubScoreItem;
+    format_and_prompt?: EssaySubScoreItem;
+  };
+  cliche_warnings_json: EssayClicheWarning[];
+  sentence_deductions_json: EssaySentenceDeduction[];
+  grammar_fixes_json: EssayGrammarFix[];
+  polished_rewrite: string;
+  overall_feedback: string;
+  used_provider: string;
+  created_at: string;
+}
+
+export interface TargetedReviewArchiveRecord {
+  id: string;
+  subject: Subject;
+  review_title: string;
+  lecture_markdown: string;
+  verification_quiz_json: TargetedReviewQuizItem[];
+  weak_point_ids: string[];
+  weak_points_snapshot_json: Array<{
+    id: string;
+    sub_module: string;
+    knowledge_point: string;
+    mastery_score: number;
+  }>;
+  web_sources_json: WebSource[];
+  used_provider: string;
+  status: 'pending' | 'passed';
+  quiz_answers_json: Record<string, number | string>;
+  pass_score: number;
+  verified_at: string | null;
+  created_at: string;
+}
+
+export interface TargetedReviewVerifyQuestionEval {
+  q_num: number;
+  isObjective: boolean;
+  expectedAnswer: string;
+  userSelected?: string;
+  correct: boolean;
+}
+
+export interface TargetedReviewVerifyResponse {
+  passed: boolean;
+  alreadyPassed?: boolean;
+  passScore: number;
+  correctCount: number;
+  totalObjective: number;
+  message: string;
+  questionEvaluations: TargetedReviewVerifyQuestionEval[];
+  archiveRecord: TargetedReviewArchiveRecord;
+  updatedWeakPointsCount: number;
+  updatedWrongCount: number;
+}
+
+export interface PastExamPaperRecord {
+  id: string;
+  subject: Subject;
+  exam_year: number;
+  title: string;
+  source_type: 'manual' | 'file' | 'ocr';
+  paper_content: string;
+  answer_content: string;
+  tags: string[];
+  char_count: number;
+  created_at: string;
+}
+
 

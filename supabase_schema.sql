@@ -185,7 +185,81 @@ DROP POLICY IF EXISTS "background_jobs_user_isolation" ON public.background_jobs
 CREATE POLICY "background_jobs_user_isolation" ON public.background_jobs
   FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
--- 9. 私有 Storage 存储桶（存放手写答题卡照片、难题截图与自定义 PWA 图标）
+-- 9. 英语一作文批改记录表 (essay_gradings)
+CREATE TABLE IF NOT EXISTS public.essay_gradings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  essay_type TEXT NOT NULL CHECK (essay_type IN ('small', 'large')),
+  prompt_title TEXT NOT NULL DEFAULT '',
+  essay_text TEXT NOT NULL,
+  score NUMERIC(4,1) NOT NULL DEFAULT 0,
+  max_score NUMERIC(4,1) NOT NULL DEFAULT 20,
+  tier_label TEXT NOT NULL DEFAULT '',
+  sub_scores_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  cliche_warnings_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  sentence_deductions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  grammar_fixes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  polished_rewrite TEXT NOT NULL DEFAULT '',
+  overall_feedback TEXT NOT NULL DEFAULT '',
+  used_provider TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 10. 独立串讲与验收归档表 (targeted_reviews，含验收通过门禁字段)
+CREATE TABLE IF NOT EXISTS public.targeted_reviews (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  review_title TEXT NOT NULL,
+  lecture_markdown TEXT NOT NULL,
+  verification_quiz_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  weak_point_ids UUID[] NOT NULL DEFAULT '{}',
+  weak_points_snapshot_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  web_sources_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  used_provider TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'passed')),
+  quiz_answers_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  pass_score INTEGER NOT NULL DEFAULT 0,
+  verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 11. 近二十年历年真题库独立表 (past_exam_papers，不与普通教辅切片混用)
+CREATE TABLE IF NOT EXISTS public.past_exam_papers (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  exam_year INTEGER NOT NULL CHECK (exam_year >= 1995 AND exam_year <= 2035),
+  title TEXT NOT NULL,
+  source_type TEXT NOT NULL DEFAULT 'manual' CHECK (source_type IN ('manual', 'file', 'ocr')),
+  paper_content TEXT NOT NULL,
+  answer_content TEXT NOT NULL DEFAULT '',
+  tags TEXT[] NOT NULL DEFAULT '{}',
+  char_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_essay_gradings_user_created ON public.essay_gradings(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_targeted_reviews_user_subj ON public.targeted_reviews(user_id, subject, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_past_exam_papers_user_subj_year ON public.past_exam_papers(user_id, subject, exam_year DESC);
+
+ALTER TABLE public.essay_gradings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.targeted_reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.past_exam_papers ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "essay_gradings_user_isolation" ON public.essay_gradings;
+CREATE POLICY "essay_gradings_user_isolation" ON public.essay_gradings
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "targeted_reviews_user_isolation" ON public.targeted_reviews;
+CREATE POLICY "targeted_reviews_user_isolation" ON public.targeted_reviews
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "past_exam_papers_user_isolation" ON public.past_exam_papers;
+CREATE POLICY "past_exam_papers_user_isolation" ON public.past_exam_papers
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 12. 私有 Storage 存储桶（存放手写答题卡照片、难题截图与自定义 PWA 图标）
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES (
   'kaoyan-uploads',
@@ -210,3 +284,4 @@ DROP POLICY IF EXISTS "kaoyan_storage_delete" ON storage.objects;
 CREATE POLICY "kaoyan_storage_delete" ON storage.objects
   FOR DELETE TO authenticated
   USING (bucket_id = 'kaoyan-uploads' AND (storage.foldername(name))[1] = auth.uid()::text);
+

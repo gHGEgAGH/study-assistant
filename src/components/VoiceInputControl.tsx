@@ -46,6 +46,7 @@ declare global {
 export interface VoiceInputControlProps {
   token: string;
   subjectHint?: string;
+  providerChoice?: 'auto' | 'gemini' | 'openai_compatible';
   disabled?: boolean;
   onTranscript: (text: string) => void;
 }
@@ -92,6 +93,7 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
   token,
   subjectHint,
+  providerChoice,
   disabled = false,
   onTranscript,
 }) => {
@@ -204,6 +206,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
             audioBase64: dataUrl,
             mimeType,
             subjectHint,
+            providerChoice,
           }),
         });
         const data = (await resp.json()) as { text?: string; error?: string };
@@ -230,7 +233,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
         setStatusNote('');
       }
     },
-    [onTranscript, subjectHint, token]
+    [onTranscript, providerChoice, subjectHint, token]
   );
 
   const startMediaRecording = async () => {
@@ -686,6 +689,20 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
               >
                 <Mic className="w-3 h-3" />
                 改用录音转写
+              </button>
+            )}
+            {engine === 'record' && hasSpeechRecognition && (
+              <button
+                type="button"
+                onClick={() => {
+                  setEngine('speech');
+                  setErrorMsg('');
+                  startSpeechRecognition();
+                }}
+                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Mic className="w-3 h-3" />
+                切到浏览器实时听写
               </button>
             )}
             <button
