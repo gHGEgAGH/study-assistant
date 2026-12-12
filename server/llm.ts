@@ -832,3 +832,46 @@ export async function generateWithVision(params: {
 
   return { text, usedProvider: `${usedModel} (Vision)` };
 }
+
+export async function transcribeAudioWithGemini(params: {
+  base64Audio: string;
+  mimeType: string;
+  subjectHint?: string;
+}): Promise<{ text: string; usedModel: string }> {
+  const caps = getLlmCapabilities();
+  if (!caps.geminiReady) {
+    throw new Error(
+      '服务器未配置 GEMINI_API_KEY，无法启用云端语音转写，请改用手机系统键盘麦克风听写或文字输入。'
+    );
+  }
+
+  const ai = getGeminiClient();
+  const baseMime = (params.mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+  const normalizedMime = baseMime.startsWith('audio/') ? baseMime : 'audio/webm';
+  const subjectText = params.subjectHint ? `当前学科背景为考研【${params.subjectHint}】。` : '';
+  const prompt = `${subjectText}请将这段学习语音准确转写为中文/英文混合文本，保留专业术语与数学表达（如微积分、矩阵、Cache、PV操作、英语句子等）。只输出转写后的纯文本内容；如果音频几乎无语音或听不清，请仅返回空字符串，不要编造内容。`;
+
+  const { result: text, usedModel } = await runGeminiWithRetry(
+    async (model) => {
+      const response = await ai.models.generateContent({
+        model,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: normalizedMime,
+                data: params.base64Audio,
+              },
+            },
+            { text: prompt },
+          ],
+        },
+      });
+      return (response.text || '').trim();
+    },
+    ['gemini-3.5-transcribe', PRIMARY_GEMINI_MODEL]
+  );
+
+  return { text, usedModel };
+}
+

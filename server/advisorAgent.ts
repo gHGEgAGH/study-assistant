@@ -136,8 +136,15 @@ export async function generateTargetedReviewWorkflow(params: {
   subject: '数学一' | '英语一' | '408';
   weakPointIds: string[];
   providerChoice?: ProviderChoice;
+  onProgress?: (info: { stepIndex: number; stageLabel: string; pct: number }) => void;
 }) {
   const admin = getAdminSupabase();
+
+  params.onProgress?.({
+    stepIndex: 0,
+    stageLabel: '读取薄弱知识点与历史避坑笔记...',
+    pct: 15,
+  });
 
   const { data: weakRows, error } = await admin
     .from('weak_points')
@@ -150,8 +157,20 @@ export async function generateTargetedReviewWorkflow(params: {
     throw new Error('请先选择至少一个薄弱知识点。');
   }
 
+  params.onProgress?.({
+    stepIndex: 1,
+    stageLabel: '联网检索同类真题与考纲考点...',
+    pct: 40,
+  });
+
   const topicsQuery = weakRows.map((w) => w.knowledge_point).join(' ');
   const webRes = await searchKaoyanRefs(params.subject, topicsQuery, 'weak_point_review');
+
+  params.onProgress?.({
+    stepIndex: 2,
+    stageLabel: 'AI 正在编排专属串讲笔记与定点微测验...',
+    pct: 70,
+  });
 
   const systemInstruction = `你是考研【${params.subject}】冲刺查漏补缺导师。
 请基于学生长期暴露的薄弱知识点与历史避坑笔记，结合考研最新考法，生成一份“专属串讲笔记 + 3~4 道定点验收微测验”。
@@ -190,6 +209,12 @@ ${webRes.summary || '（按最新大纲要求）'}`;
     systemInstruction,
     prompt,
     provider: params.providerChoice,
+  });
+
+  params.onProgress?.({
+    stepIndex: 3,
+    stageLabel: '串讲与微测验生成完成',
+    pct: 100,
   });
 
   return {

@@ -5,55 +5,47 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  Crop,
   Loader2,
-  Mic,
-  MicOff,
   RotateCcw,
   Search,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
   AdvisorAnalyzePayload,
   GlobalAdvisorTask,
+  GlobalTargetedReviewTask,
   ProviderChoice,
   PublicConfig,
   Subject,
+  TargetedReviewPayload,
   WeakPointRecord,
-  WebSource,
 } from '../types';
 import { apiFetch } from '../lib/api';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import { MathText } from './MathText';
+import { ImageCropperModal } from './ImageCropperModal';
+import { VoiceInputControl } from './VoiceInputControl';
 
 interface ReviewAdvisorTabProps {
   token: string;
   config: PublicConfig;
   weakPoints: WeakPointRecord[];
   advisorTask: GlobalAdvisorTask | null;
+  targetedReviewTask: GlobalTargetedReviewTask | null;
+  reviewLectureJumpSeq: number;
   onStartAnalyzeProblem: (payload: AdvisorAnalyzePayload) => Promise<void>;
   onCancelAnalyzeProblem: () => void;
   onRetryAnalyzeProblem: () => void;
   onDismissAdvisorTask: () => void;
+  onStartTargetedReview: (payload: TargetedReviewPayload) => Promise<void>;
+  onCancelTargetedReview: () => void;
+  onRetryTargetedReview: () => void;
+  onDismissTargetedReview: () => void;
   onRefreshWeakPoints: () => Promise<void>;
-}
-
-interface TargetedReviewResult {
-  review: {
-    review_title: string;
-    lecture_markdown: string;
-    verification_quiz: Array<{
-      q_num: number;
-      knowledge_point: string;
-      stem: string;
-      options: string[] | null;
-      answer: string;
-      analysis: string;
-    }>;
-  };
-  webSources: WebSource[];
-  usedProvider: string;
 }
 
 const ADVISOR_DRAFT_KEY = 'day_in_day_out_advisor_draft_v1';
@@ -66,6 +58,8 @@ function readAdvisorDraft(): {
   imagePreview?: string;
   imageBase64?: string;
   imageMime?: string;
+  selectedWeakIds?: string[];
+  updatedAt?: number;
 } {
   try {
     const raw = sessionStorage.getItem(ADVISOR_DRAFT_KEY);
@@ -81,64 +75,105 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   config,
   weakPoints,
   advisorTask,
+  targetedReviewTask,
+  reviewLectureJumpSeq,
   onStartAnalyzeProblem,
   onCancelAnalyzeProblem,
   onRetryAnalyzeProblem,
   onDismissAdvisorTask,
+  onStartTargetedReview,
+  onCancelTargetedReview,
+  onRetryTargetedReview,
+  onDismissTargetedReview,
   onRefreshWeakPoints,
 }) => {
   const initialDraft = useRef(readAdvisorDraft());
   const [subject, setSubject] = useState<Subject>(initialDraft.current.subject || '数学一');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
 
-  // Left: External problem & voice dictation states
+  // Left: External problem, image cropper & draft states
   const [problemText, setProblemText] = useState(initialDraft.current.problemText || '');
   const [imagePreview, setImagePreview] = useState(initialDraft.current.imagePreview || '');
   const [imageBase64, setImageBase64] = useState(initialDraft.current.imageBase64 || '');
   const [imageMime, setImageMime] = useState(initialDraft.current.imageMime || 'image/jpeg');
+  const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
+  const [lastRawImageFile, setLastRawImageFile] = useState<File | null>(null);
   const [compressingImage, setCompressingImage] = useState(false);
   const [localFormError, setLocalFormError] = useState('');
   const [highlightResult, setHighlightResult] = useState(false);
+  const [draftSavedAt, setDraftSavedAt] = useState<number | null>(
+    initialDraft.current.updatedAt || null
+  );
 
   const analysisResultRef = useRef<HTMLDivElement>(null);
+  const lectureResultRef = useRef<HTMLDivElement>(null);
   const lastCompletedAtRef = useRef<number | undefined>(undefined);
+  const lastLectureCompletedAtRef = useRef<number | undefined>(undefined);
 
-  const recognitionRef = useRef<any>(null);
-  const [speechSupported, setSpeechSupported] = useState(false);
-  const [listening, setListening] = useState(false);
-  const [interimTranscript, setInterimTranscript] = useState('');
-  const [speechError, setSpeechError] = useState('');
-
-  // Right: Weak points & targeted review states
-  const [selectedWeakIds, setSelectedWeakIds] = useState<string[]>([]);
-  const [reviewing, setReviewing] = useState(false);
-  const [reviewError, setReviewError] = useState('');
-  const [reviewResult, setReviewResult] = useState<TargetedReviewResult | null>(null);
+  // Right: Weak points & background targeted review states
+  const [selectedWeakIds, setSelectedWeakIds] = useState<string[]>(
+    Array.isArray(initialDraft.current.selectedWeakIds)
+      ? initialDraft.current.selectedWeakIds
+      : []
+  );
+  const [localReviewError, setLocalReviewError] = useState('');
   const [selectedQuizOptions, setSelectedQuizOptions] = useState<Record<number, number>>({});
   const [showQuizAnswers, setShowQuizAnswers] = useState(false);
   const [passingQuiz, setPassingQuiz] = useState(false);
   const [passNotice, setPassNotice] = useState('');
+  const [highlightLecture, setHighlightLecture] = useState(false);
 
   const analyzing = advisorTask?.status === 'running';
   const analysisResult =
     advisorTask?.status === 'done' && advisorTask.result ? advisorTask.result : null;
+  const reviewing = targetedReviewTask?.status === 'running';
+  const reviewResult =
+    targetedReviewTask?.status === 'done' && targetedReviewTask.result
+      ? targetedReviewTask.result
+      : null;
+  const reviewError =
+    localReviewError ||
+    (targetedReviewTask?.status === 'error'
+      ? targetedReviewTask.error || '生成串讲与微测验失败'
+      : '');
   const subjectWeakPoints = weakPoints.filter((w) => w.subject === subject);
+  const hasAnyDraft = Boolean(problemText.trim() || imageBase64);
 
+  // Auto-persist text, image, subject, and selectedWeakIds draft to sessionStorage
   useEffect(() => {
+    const now = Date.now();
     try {
       sessionStorage.setItem(
         ADVISOR_DRAFT_KEY,
-        JSON.stringify({ subject, problemText, imagePreview, imageBase64, imageMime })
+        JSON.stringify({
+          subject,
+          problemText,
+          imagePreview,
+          imageBase64,
+          imageMime,
+          selectedWeakIds,
+          updatedAt: now,
+        })
       );
+      if (problemText.trim() || imageBase64 || selectedWeakIds.length > 0) {
+        setDraftSavedAt(now);
+      }
     } catch {
       try {
-        sessionStorage.setItem(ADVISOR_DRAFT_KEY, JSON.stringify({ subject, problemText }));
+        sessionStorage.setItem(
+          ADVISOR_DRAFT_KEY,
+          JSON.stringify({ subject, problemText, selectedWeakIds, updatedAt: now })
+        );
+        if (problemText.trim() || selectedWeakIds.length > 0) {
+          setDraftSavedAt(now);
+        }
       } catch {
         // Ignore quota error
       }
     }
-  }, [subject, problemText, imagePreview, imageBase64, imageMime]);
+  }, [subject, problemText, imagePreview, imageBase64, imageMime, selectedWeakIds]);
 
+  // Clear submitted problem draft once external problem analysis succeeds
   useEffect(() => {
     if (
       advisorTask?.status === 'done' &&
@@ -146,6 +181,11 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       advisorTask.completedAt !== lastCompletedAtRef.current
     ) {
       lastCompletedAtRef.current = advisorTask.completedAt;
+      setProblemText('');
+      setImagePreview('');
+      setImageBase64('');
+      setLastRawImageFile(null);
+      setDraftSavedAt(null);
       setHighlightResult(true);
       requestAnimationFrame(() => {
         analysisResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -155,118 +195,58 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     }
   }, [advisorTask?.status, advisorTask?.completedAt]);
 
+  // Scroll & highlight targeted review lecture when background job finishes or user clicks toast CTA
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const SpeechRecCtor =
-      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
-        .SpeechRecognition ||
-      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
-        .webkitSpeechRecognition;
-    setSpeechSupported(Boolean(SpeechRecCtor));
-
-    return () => {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Ignore cleanup stop errors
-      }
-    };
-  }, []);
-
-  const stopVoiceInput = () => {
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // Ignore stop errors
+    if (!reviewResult) return;
+    const completedAt = targetedReviewTask?.completedAt;
+    const isFreshCompletion =
+      completedAt && completedAt !== lastLectureCompletedAtRef.current;
+    if (isFreshCompletion) {
+      lastLectureCompletedAtRef.current = completedAt;
     }
-    setListening(false);
-    setInterimTranscript('');
+    if (isFreshCompletion || reviewLectureJumpSeq > 0) {
+      setHighlightLecture(true);
+      requestAnimationFrame(() => {
+        lectureResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+      const timer = setTimeout(() => setHighlightLecture(false), 3200);
+      return () => clearTimeout(timer);
+    }
+  }, [reviewResult, targetedReviewTask?.completedAt, reviewLectureJumpSeq]);
+
+  const handleAppendTranscript = (spokenText: string) => {
+    const cleaned = spokenText.trim();
+    if (!cleaned) return;
+    setProblemText((prev) => {
+      if (!prev.trim()) return cleaned;
+      const sep = /[\s，。！？；：、\n]$/.test(prev) ? '' : ' ';
+      return `${prev}${sep}${cleaned}`;
+    });
   };
 
-  const toggleVoiceInput = () => {
-    setSpeechError('');
-    if (listening) {
-      stopVoiceInput();
-      return;
-    }
-
-    const SpeechRecCtor =
-      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
-        .SpeechRecognition ||
-      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
-        .webkitSpeechRecognition;
-
-    if (!SpeechRecCtor) {
-      setSpeechError('当前浏览器暂不支持网页语音识别，建议改用系统键盘语音听写或拍照上传。');
-      return;
-    }
-
+  const handleClearDraft = () => {
+    setProblemText('');
+    setImagePreview('');
+    setImageBase64('');
+    setLastRawImageFile(null);
+    setLocalFormError('');
+    setDraftSavedAt(null);
     try {
-      const recognition = new SpeechRecCtor();
-      recognition.lang = 'zh-CN';
-      recognition.continuous = true;
-      recognition.interimResults = true;
-
-      recognition.onstart = () => {
-        setListening(true);
-        setInterimTranscript('');
-      };
-
-      recognition.onresult = (event: any) => {
-        let finalText = '';
-        let interim = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const chunk = String(event.results[i]?.[0]?.transcript || '');
-          if (event.results[i]?.isFinal) {
-            finalText += chunk;
-          } else {
-            interim += chunk;
-          }
-        }
-        if (finalText.trim()) {
-          setProblemText((prev) => {
-            const cleaned = finalText.trim();
-            if (!prev.trim()) return cleaned;
-            const sep = /[\s，。！？；：、\n]$/.test(prev) ? '' : ' ';
-            return `${prev}${sep}${cleaned}`;
-          });
-        }
-        setInterimTranscript(interim);
-      };
-
-      recognition.onerror = (event: any) => {
-        const code = String(event?.error || '');
-        if (code === 'not-allowed' || code === 'service-not-allowed') {
-          setSpeechError('未获得麦克风权限，请在手机或浏览器设置中允许麦克风后重试。');
-        } else if (code === 'no-speech') {
-          setSpeechError('未检测到语音输入，请靠近麦克风重试。');
-        } else if (code !== 'aborted') {
-          setSpeechError('语音识别暂时不可用，可使用键盘输入或拍照上传。');
-        }
-        setListening(false);
-        setInterimTranscript('');
-      };
-
-      recognition.onend = () => {
-        setListening(false);
-        setInterimTranscript('');
-      };
-
-      recognitionRef.current = recognition;
-      recognition.start();
+      sessionStorage.setItem(
+        ADVISOR_DRAFT_KEY,
+        JSON.stringify({ subject, selectedWeakIds })
+      );
     } catch {
-      setListening(false);
-      setSpeechError('无法启动语音识别，请检查浏览器麦克风权限。');
+      // Ignore storage error
     }
   };
 
-  const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processImageFile = async (targetFile: File) => {
+    setPendingCropFile(null);
     setLocalFormError('');
     setCompressingImage(true);
     try {
-      const compressed = await compressImageToBase64(file);
+      const compressed = await compressImageToBase64(targetFile);
       setImagePreview(compressed.dataUrl);
       setImageBase64(compressed.base64);
       setImageMime(compressed.mimeType);
@@ -274,8 +254,16 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       setLocalFormError(err instanceof Error ? err.message : '图片处理失败');
     } finally {
       setCompressingImage(false);
-      e.target.value = '';
     }
+  };
+
+  const handleImagePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setLocalFormError('');
+    setLastRawImageFile(file);
+    setPendingCropFile(file);
   };
 
   const handleAnalyzeProblem = async (e: React.FormEvent) => {
@@ -313,37 +301,22 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
 
   const handleGenerateTargetedReview = async () => {
     if (selectedWeakIds.length === 0) return;
-    setReviewing(true);
-    setReviewError('');
-    setReviewResult(null);
+    setLocalReviewError('');
     setSelectedQuizOptions({});
     setShowQuizAnswers(false);
     setPassNotice('');
 
-    try {
-      const res = await apiFetch<TargetedReviewResult>(
-        '/api/advisor/targeted-review',
-        token,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            subject,
-            weakPointIds: selectedWeakIds,
-            providerChoice,
-          }),
-        }
-      );
-      setReviewResult(res);
-    } catch (err) {
-      setReviewError(err instanceof Error ? err.message : '生成串讲与验收微测验失败');
-    } finally {
-      setReviewing(false);
-    }
+    await onStartTargetedReview({
+      subject,
+      weakPointIds: selectedWeakIds,
+      providerChoice,
+    });
   };
 
   const handlePassVerification = async () => {
     if (selectedWeakIds.length === 0) return;
     setPassingQuiz(true);
+    setLocalReviewError('');
     try {
       await apiFetch('/api/weak-points/pass-verification', token, {
         method: 'POST',
@@ -353,7 +326,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       setSelectedWeakIds([]);
       await onRefreshWeakPoints();
     } catch (err) {
-      setReviewError(err instanceof Error ? err.message : '更新掌握度失败');
+      setLocalReviewError(err instanceof Error ? err.message : '更新掌握度失败');
     } finally {
       setPassingQuiz(false);
     }
@@ -371,7 +344,6 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               onClick={() => {
                 setSubject(s);
                 setSelectedWeakIds([]);
-                setReviewResult(null);
                 setSelectedQuizOptions({});
               }}
               className={`px-4 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
@@ -421,37 +393,33 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           </div>
 
           <form onSubmit={handleAnalyzeProblem} className="space-y-4">
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  难题题干 / 思路描述（支持打字、语音听写或直接下方拍图）
+                  难题题干 / 思路描述（支持打字、语音听写/云转写或下方裁切拍图）
                 </label>
-                <button
-                  type="button"
-                  onClick={toggleVoiceInput}
-                  disabled={!speechSupported || analyzing}
-                  title={speechSupported ? '点击开启或停止中文语音转文字' : '当前浏览器不支持语音输入'}
-                  className={`min-h-[44px] sm:min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border text-xs font-medium transition-colors shrink-0 ${
-                    listening
-                      ? 'border-red-500/45 bg-red-500/12 text-red-600 dark:text-red-400'
-                      : speechSupported
-                      ? 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
-                      : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)] opacity-60 cursor-not-allowed'
-                  }`}
-                >
-                  {listening ? (
-                    <>
-                      <MicOff className="w-3.5 h-3.5 animate-pulse" />
-                      停止听写
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                      语音输入
-                    </>
-                  )}
-                </button>
+                {hasAnyDraft && (
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                    {draftSavedAt && <span>草稿已自动暂存</span>}
+                    <button
+                      type="button"
+                      onClick={handleClearDraft}
+                      disabled={analyzing}
+                      className="inline-flex items-center gap-1 text-slate-500 hover:text-red-600 dark:hover:text-red-400 font-medium"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      清空草稿
+                    </button>
+                  </div>
+                )}
               </div>
+
+              <VoiceInputControl
+                token={token}
+                subjectHint={subject}
+                disabled={analyzing}
+                onTranscript={handleAppendTranscript}
+              />
 
               <textarea
                 rows={4}
@@ -460,29 +428,6 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                 placeholder={`在此粘贴或口述【${subject}】外部难题题干与卡壳思路（也可直接下方拍照/上传习题截图）...`}
                 className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7]"
               />
-
-              {listening && (
-                <div className="px-3 py-2 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 text-xs text-[var(--accent-text)] flex items-center gap-2">
-                  <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse shrink-0" />
-                  <span className="truncate">
-                    {interimTranscript
-                      ? `正在听写：${interimTranscript}`
-                      : '正在聆听中文语音，说完一句会自动追加到上方文本框...'}
-                  </span>
-                </div>
-              )}
-
-              {!speechSupported && (
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  当前浏览器环境未提供网页麦克风听写接口，可使用手机输入法自带语音键盘、手动输入或拍照识题。
-                </p>
-              )}
-
-              {speechError && (
-                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-300">
-                  {speechError}
-                </div>
-              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -492,7 +437,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                 ) : (
                   <Camera className="w-4 h-4 text-[var(--accent-text)]" />
                 )}
-                {compressingImage ? '压缩处理中...' : '拍题上传'}
+                {compressingImage ? '压缩处理中...' : '拍题并裁切'}
                 <input
                   type="file"
                   accept="image/*"
@@ -504,7 +449,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               </label>
               <label className="relative flex items-center justify-center gap-2 min-h-[44px] py-2.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
                 <Upload className="w-4 h-4 text-[var(--accent-text)]" />
-                从相册/文件选图
+                相册选图裁切
                 <input
                   type="file"
                   accept="image/*,.png,.jpg,.jpeg,.webp"
@@ -515,7 +460,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               </label>
             </div>
             <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-              若浏览器或桌面 App 模式未授权相机，可点击右侧「从相册/文件选图」直接拉取本地照片；当前识图引擎：
+              选图后可交互式框选单道题干再识图（也可跳过裁切直接使用原图）；当前识图引擎：
               <span className="font-medium text-[var(--text-secondary)]">
                 {providerChoice === 'gemini'
                   ? 'Gemini Vision'
@@ -534,16 +479,29 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                   alt="外部难题截图"
                   className="w-full max-h-52 object-contain mx-auto"
                 />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImagePreview('');
-                    setImageBase64('');
-                  }}
-                  className="absolute top-2 right-2 px-2.5 py-1 text-xs bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                >
-                  清除截图
-                </button>
+                <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                  {lastRawImageFile && (
+                    <button
+                      type="button"
+                      onClick={() => setPendingCropFile(lastRawImageFile)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <Crop className="w-3 h-3" />
+                      重新裁切
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImagePreview('');
+                      setImageBase64('');
+                      setLastRawImageFile(null);
+                    }}
+                    className="px-2.5 py-1 text-xs bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    清除截图
+                  </button>
+                </div>
               </div>
             )}
 
@@ -770,7 +728,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               {reviewing ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  生成中...
+                  后台生成中（{targetedReviewTask?.pct ?? 12}%）...
                 </>
               ) : (
                 <>
@@ -781,9 +739,94 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
             </button>
           </div>
 
-          {reviewError && (
+          {targetedReviewTask && targetedReviewTask.status === 'running' && (
+            <div className="p-4 rounded-xl bg-[var(--accent-soft)] border border-[var(--accent)]/25 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--accent-text)] flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  {targetedReviewTask.stageLabel}
+                </span>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="font-mono tabular-nums font-semibold text-[var(--accent-text)]">
+                    {targetedReviewTask.pct}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onCancelTargetedReview}
+                    className="text-red-600 dark:text-red-400 hover:underline font-medium"
+                  >
+                    取消生成
+                  </button>
+                </div>
+              </div>
+
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
+                  style={{ width: `${Math.max(8, targetedReviewTask.pct)}%` }}
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-[10px] text-center">
+                {['梳理薄弱点', '检索真题考点', '编排串讲与测验'].map((stepLabel, idx) => (
+                  <div
+                    key={stepLabel}
+                    className={`py-1 px-1 rounded-md transition-colors ${
+                      targetedReviewTask.stepIndex === idx
+                        ? 'bg-[var(--accent)] text-white font-semibold'
+                        : targetedReviewTask.stepIndex > idx
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
+                        : 'bg-[var(--bg-surface)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {idx + 1}. {stepLabel}
+                  </div>
+                ))}
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)]">
+                支持后台运行：切往其他页面不会中断，完成后右下角浮窗将通知你一键跳转。
+              </p>
+            </div>
+          )}
+
+          {targetedReviewTask &&
+            (targetedReviewTask.status === 'error' ||
+              targetedReviewTask.status === 'cancelled') && (
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {targetedReviewTask.status === 'cancelled'
+                      ? '已取消本次串讲生成，勾选记录已保留，可随时重新生成。'
+                      : reviewError}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {targetedReviewTask.lastPayload && (
+                    <button
+                      type="button"
+                      onClick={onRetryTargetedReview}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-red-500/30 font-medium hover:bg-[var(--bg-hover)]"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      一键重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onDismissTargetedReview}
+                    aria-label="关闭串讲失败提示"
+                    className="p-1 hover:opacity-75"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {localReviewError && targetedReviewTask?.status !== 'error' && (
             <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
-              {reviewError}
+              {localReviewError}
             </div>
           )}
           {passNotice && (
@@ -876,14 +919,32 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
 
           {/* Targeted Review Lecture + Verification Micro-Quiz */}
           {reviewResult && (
-            <div className="pt-5 border-t border-[var(--border-subtle)] space-y-5 max-w-3xl">
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-[var(--text-primary)]">
-                  {reviewResult.review.review_title}
-                </h3>
-                <p className="text-xs text-[var(--text-muted)]">
-                  专属漏洞串讲笔记与定点验收微测验（{reviewResult.usedProvider}）
-                </p>
+            <div
+              id="targeted-review-section"
+              ref={lectureResultRef}
+              className={`pt-5 border-t border-[var(--border-subtle)] space-y-5 max-w-3xl rounded-2xl transition-all duration-500 ${
+                highlightLecture
+                  ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]/30 p-4'
+                  : ''
+              }`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <h3 className="text-base font-bold text-[var(--text-primary)]">
+                    {reviewResult.review.review_title}
+                  </h3>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    专属漏洞串讲笔记与定点验收微测验（{reviewResult.usedProvider}）
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDismissTargetedReview}
+                  aria-label="收起串讲内容"
+                  className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
               <div className="p-5 rounded-xl academic-subtle">
@@ -990,6 +1051,21 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           )}
         </section>
       </div>
+
+      <ImageCropperModal
+        open={Boolean(pendingCropFile)}
+        file={pendingCropFile}
+        outputMime="image/jpeg"
+        title="裁切难题截图区域"
+        subtitle="框选单道难题与选项区域再送入识图，可提高识别准确率并节省处理耗时"
+        onConfirmCropped={(croppedFile) => {
+          void processImageFile(croppedFile);
+        }}
+        onUseOriginal={(originalFile) => {
+          void processImageFile(originalFile);
+        }}
+        onCancel={() => setPendingCropFile(null)}
+      />
     </div>
   );
 };

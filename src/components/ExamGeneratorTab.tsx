@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   BookOpen,
@@ -10,8 +10,10 @@ import {
   FileText,
   Globe,
   Library,
+  ListChecks,
   Loader2,
   Minus,
+  Pencil,
   PenLine,
   Plus,
   Printer,
@@ -66,6 +68,8 @@ interface ExamGeneratorTabProps {
     options: { examId: string; filename: string }
   ) => Promise<void>;
   onDismissPdfExport?: () => void;
+  onRenameExam: (examId: string, title: string) => Promise<void>;
+  onBulkDeleteExams: (examIds: string[]) => Promise<void>;
   onDeleteExam: (examId: string) => Promise<void>;
   onMarkedWrongQuestions?: () => Promise<void>;
   onGoToGrader?: () => void;
@@ -185,6 +189,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   onRetryGenerateExam,
   onStartPdfExport,
   onDismissPdfExport,
+  onRenameExam,
+  onBulkDeleteExams,
   onDeleteExam,
   onMarkedWrongQuestions,
   onGoToGrader,
@@ -209,6 +215,20 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [deletingExam, setDeletingExam] = useState(false);
   const [genError, setGenError] = useState('');
 
+  // Inline Exam Title Editing States
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [titleError, setTitleError] = useState('');
+
+  // Batch Exam Manager States
+  const [batchManageOpen, setBatchManageOpen] = useState(false);
+  const [batchSelectedExamIds, setBatchSelectedExamIds] = useState<string[]>([]);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [bulkDeletingExams, setBulkDeletingExams] = useState(false);
+  const [batchNotice, setBatchNotice] = useState('');
+  const [batchError, setBatchError] = useState('');
+
   // Paper View, PDF Export & Bulk Wrong-Book Marking States
   const [showAnswers, setShowAnswers] = useState(false);
   const [workbookSpacing, setWorkbookSpacing] = useState(true);
@@ -220,6 +240,16 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [quickMarkingId, setQuickMarkingId] = useState<string | null>(null);
   const [markNotice, setMarkNotice] = useState('');
   const [markError, setMarkError] = useState('');
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setTitleDraft(activeExam?.title || '');
+    setTitleError('');
+  }, [activeExam?.id, activeExam?.title]);
+
+  useEffect(() => {
+    setBatchSelectedExamIds((prev) => prev.filter((id) => exams.some((e) => e.id === id)));
+  }, [exams]);
 
   const generating = examGenTask?.status === 'running';
   const exportingPdf = pdfExportTask?.status === 'running';
@@ -384,6 +414,73 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       await onDeleteExam(examId);
     } finally {
       setDeletingExam(false);
+    }
+  };
+
+  const handleStartEditTitle = () => {
+    if (!activeExam) return;
+    setTitleDraft(activeExam.title);
+    setTitleError('');
+    setEditingTitle(true);
+  };
+
+  const handleSaveTitle = async () => {
+    if (!activeExam) return;
+    const trimmed = titleDraft.trim();
+    if (!trimmed) {
+      setTitleError('试卷大标题不能为空');
+      return;
+    }
+    if (trimmed === activeExam.title) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    setTitleError('');
+    try {
+      await onRenameExam(activeExam.id, trimmed);
+      setEditingTitle(false);
+    } catch (err) {
+      setTitleError(err instanceof Error ? err.message : '重命名失败，请重试');
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const toggleBatchSelectExam = (examId: string) => {
+    setConfirmBatchDelete(false);
+    setBatchSelectedExamIds((prev) =>
+      prev.includes(examId) ? prev.filter((id) => id !== examId) : [...prev, examId]
+    );
+  };
+
+  const handleToggleSelectAllExams = () => {
+    setConfirmBatchDelete(false);
+    if (batchSelectedExamIds.length === exams.length) {
+      setBatchSelectedExamIds([]);
+    } else {
+      setBatchSelectedExamIds(exams.map((e) => e.id));
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    if (batchSelectedExamIds.length === 0) return;
+    setBulkDeletingExams(true);
+    setBatchError('');
+    setBatchNotice('');
+    try {
+      const targetCount = batchSelectedExamIds.length;
+      await onBulkDeleteExams(batchSelectedExamIds);
+      setBatchSelectedExamIds([]);
+      setConfirmBatchDelete(false);
+      setBatchNotice(`已批量删除 ${targetCount} 份试卷并级联清理关联试题与草稿。`);
+      if (exams.length <= targetCount) {
+        setBatchManageOpen(false);
+      }
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : '批量删除失败，请重试');
+    } finally {
+      setBulkDeletingExams(false);
     }
   };
 
@@ -1099,23 +1196,158 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               </select>
             </div>
 
-            {activeExam && (
-              <button
-                type="button"
-                disabled={deletingExam}
-                onClick={() => handleDeleteCurrentExam(activeExam.id)}
-                title="删除当前试卷"
-                className="self-end sm:self-auto min-h-[42px] min-w-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors shrink-0"
-              >
-                {deletingExam ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Trash2 className="w-4 h-4" />
-                )}
-                <span className="sm:hidden">删除试卷</span>
-              </button>
-            )}
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+              {exams.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchManageOpen((v) => !v);
+                    setConfirmBatchDelete(false);
+                    setBatchError('');
+                  }}
+                  className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                    batchManageOpen
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <ListChecks className="w-4 h-4 shrink-0" />
+                  <span>{batchManageOpen ? '收起列表' : `批量管理 (${exams.length})`}</span>
+                </button>
+              )}
+
+              {activeExam && (
+                <button
+                  type="button"
+                  disabled={deletingExam}
+                  onClick={() => handleDeleteCurrentExam(activeExam.id)}
+                  title="删除当前试卷"
+                  className="min-h-[42px] min-w-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors shrink-0"
+                >
+                  {deletingExam ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-4 h-4" />
+                  )}
+                  <span className="sm:hidden">删除试卷</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {batchNotice && (
+            <div className="text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-xl px-3.5 py-2 flex items-center justify-between gap-2">
+              <span>{batchNotice}</span>
+              <button type="button" onClick={() => setBatchNotice('')} aria-label="关闭通知">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {batchManageOpen && exams.length > 0 && (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={handleToggleSelectAllExams}
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] font-medium whitespace-nowrap"
+                  >
+                    {batchSelectedExamIds.length === exams.length ? '取消全选' : '全选所有'}
+                  </button>
+                  <span className="text-[var(--text-secondary)] tabular-nums">
+                    已勾选 <strong className="text-[var(--text-primary)]">{batchSelectedExamIds.length}</strong> / {exams.length} 份
+                  </span>
+                </div>
+
+                {batchSelectedExamIds.length > 0 && !confirmBatchDelete && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBatchDelete(true)}
+                    className="min-h-[34px] px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    批量删除所选 ({batchSelectedExamIds.length})
+                  </button>
+                )}
+              </div>
+
+              {confirmBatchDelete && batchSelectedExamIds.length > 0 && (
+                <div className="rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                  <span className="text-red-700 dark:text-red-300 font-medium">
+                    确认删除选中的 {batchSelectedExamIds.length} 份试卷？将级联清理关联试题及批改草稿。
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0 ml-auto">
+                    <button
+                      type="button"
+                      disabled={bulkDeletingExams}
+                      onClick={() => setConfirmBatchDelete(false)}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={bulkDeletingExams}
+                      onClick={handleConfirmBulkDelete}
+                      className="min-h-[32px] px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold inline-flex items-center gap-1.5"
+                    >
+                      {bulkDeletingExams && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      确认永久删除
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {batchError && (
+                <div className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-2">
+                  {batchError}
+                </div>
+              )}
+
+              <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                {exams.map((ex) => {
+                  const checked = batchSelectedExamIds.includes(ex.id);
+                  const isCurrent = activeExam?.id === ex.id;
+                  return (
+                    <div
+                      key={ex.id}
+                      className={`flex items-center gap-2.5 px-2.5 py-2 rounded-lg border text-xs transition-colors ${
+                        checked
+                          ? 'border-red-500/35 bg-red-500/5'
+                          : isCurrent
+                          ? 'border-[var(--accent)]/40 bg-[var(--bg-surface)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleBatchSelectExam(ex.id)}
+                        aria-label={`选择试卷 ${ex.title}`}
+                        className="w-4 h-4 rounded accent-red-600 cursor-pointer shrink-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedMarkQuestionIds([]);
+                          onSelectExam(ex.id);
+                        }}
+                        className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 hover:text-[var(--accent-text)]"
+                      >
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          [{ex.subject}] {ex.title}
+                        </span>
+                        <span className="text-[11px] text-[var(--text-muted)] shrink-0 tabular-nums">
+                          {ex.mode} · {ex.created_at ? ex.created_at.slice(0, 10) : ''}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {activeExam && (
             <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-subtle)]">
@@ -1302,9 +1534,74 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   <div className="text-xs tracking-[0.2em] text-[var(--text-muted)] font-medium">
                     全国硕士研究生招生考试 · 阶段模拟试题
                   </div>
-                  <h1 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)] tracking-wide leading-snug font-serif">
-                    {activeExam.title}
-                  </h1>
+                  {editingTitle ? (
+                    <div className="no-print pdf-exclude max-w-xl mx-auto space-y-2 pt-1">
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={titleDraft}
+                          onChange={(e) => setTitleDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleSaveTitle();
+                            } else if (e.key === 'Escape') {
+                              setEditingTitle(false);
+                              setTitleError('');
+                            }
+                          }}
+                          maxLength={160}
+                          autoFocus
+                          placeholder="输入新的试卷大标题（如：高数上册第3章阶段测验）"
+                          className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 text-sm sm:text-base font-bold text-center academic-input rounded-xl"
+                        />
+                        <div className="flex items-center gap-1.5 shrink-0 mx-auto sm:mx-0">
+                          <button
+                            type="button"
+                            disabled={savingTitle}
+                            onClick={() => void handleSaveTitle()}
+                            className="min-h-[40px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-60"
+                          >
+                            {savingTitle ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                            保存
+                          </button>
+                          <button
+                            type="button"
+                            disabled={savingTitle}
+                            onClick={() => {
+                              setEditingTitle(false);
+                              setTitleError('');
+                            }}
+                            className="min-h-[40px] px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] whitespace-nowrap"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                      {titleError && (
+                        <p className="text-xs text-red-600 dark:text-red-400">{titleError}</p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <h1 className="text-xl sm:text-2xl font-bold text-[var(--text-primary)] tracking-wide leading-snug font-serif">
+                        {activeExam.title}
+                      </h1>
+                      <button
+                        type="button"
+                        onClick={handleStartEditTitle}
+                        title="修改试卷大标题（按章节或阶段自定义命名）"
+                        className="no-print pdf-exclude min-h-[30px] px-2 py-0.5 rounded-lg border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        重命名
+                      </button>
+                    </div>
+                  )}
                   <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-0.5">
                     <span>科目：{activeExam.subject}</span>
                     <span aria-hidden="true">·</span>

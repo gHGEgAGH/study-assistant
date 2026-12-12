@@ -209,3 +209,44 @@ export interface GlobalAdvisorTask {
   lastPayload?: AdvisorAnalyzePayload;
   completedAt?: number;
 }
+
+export interface TargetedReviewQuizItem {
+  q_num: number;
+  knowledge_point: string;
+  stem: string;
+  options: string[] | null;
+  answer: string;
+  analysis: string;
+}
+
+export interface TargetedReviewResult {
+  review: {
+    review_title: string;
+    lecture_markdown: string;
+    verification_quiz: TargetedReviewQuizItem[];
+  };
+  webSources: WebSource[];
+  usedProvider: string;
+  targetWeakPoints: WeakPointRecord[];
+}
+
+export interface TargetedReviewPayload {
+  subject: Subject;
+  weakPointIds: string[];
+  providerChoice: ProviderChoice;
+}
+
+export interface GlobalTargetedReviewTask {
+  id: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  subject: Subject;
+  weakCount: number;
+  stepIndex: number;
+  stageLabel: string;
+  pct: number;
+  result?: TargetedReviewResult;
+  error?: string;
+  lastPayload?: TargetedReviewPayload;
+  completedAt?: number;
+}
+

@@ -25,6 +25,7 @@ import { apiFetch } from '../lib/api';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import { extractDocumentInBrowser } from '../lib/docParser';
 import { MathText } from './MathText';
+import { ImageCropperModal } from './ImageCropperModal';
 
 interface WrongBookTabProps {
   token: string;
@@ -133,6 +134,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [manualImagePreview, setManualImagePreview] = useState('');
   const [manualImageBase64, setManualImageBase64] = useState('');
   const [manualImageMime, setManualImageMime] = useState('image/jpeg');
+  const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
+  const [lastRawPhotoFile, setLastRawPhotoFile] = useState<File | null>(null);
   const [extractingPhoto, setExtractingPhoto] = useState(false);
   const [parsingFile, setParsingFile] = useState(false);
   const [savingManual, setSavingManual] = useState(false);
@@ -263,16 +266,13 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
     setShowManualModal(true);
   };
 
-  const handleManualPhotoPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const processManualPhotoFile = async (targetFile: File) => {
+    setPendingCropFile(null);
     setManualError('');
     setManualHint('');
     setExtractingPhoto(true);
     try {
-      const compressed = await compressImageToBase64(file);
+      const compressed = await compressImageToBase64(targetFile);
       setManualImagePreview(compressed.dataUrl);
       setManualImageBase64(compressed.base64);
       setManualImageMime(compressed.mimeType);
@@ -310,11 +310,21 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       setManualError(
         err instanceof Error
           ? err.message
-          : '图片提取失败，已保留原图，你也可以直接手动补充题干后保存。'
+          : '图片提取失败，已保留图片，你也可以直接手动补充题干后保存。'
       );
     } finally {
       setExtractingPhoto(false);
     }
+  };
+
+  const handleManualPhotoPick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setManualError('');
+    setManualHint('');
+    setLastRawPhotoFile(file);
+    setPendingCropFile(file);
   };
 
   const handleManualDocPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -983,16 +993,28 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                     alt="错题识图预览"
                     className="w-full max-h-40 object-contain mx-auto"
                   />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setManualImagePreview('');
-                      setManualImageBase64('');
-                    }}
-                    className="absolute top-2 right-2 px-2 py-1 text-[11px] rounded-lg bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)]"
-                  >
-                    移除附图
-                  </button>
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                    {lastRawPhotoFile && (
+                      <button
+                        type="button"
+                        onClick={() => setPendingCropFile(lastRawPhotoFile)}
+                        className="px-2 py-1 text-[11px] rounded-lg bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
+                      >
+                        重新裁切
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualImagePreview('');
+                        setManualImageBase64('');
+                        setLastRawPhotoFile(null);
+                      }}
+                      className="px-2 py-1 text-[11px] rounded-lg bg-[var(--bg-surface)]/95 border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)]"
+                    >
+                      移除附图
+                    </button>
+                  </div>
                 </div>
               )}
               {manualHint && (
@@ -1187,6 +1209,21 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
           </div>
         </div>
       )}
+
+      <ImageCropperModal
+        open={Boolean(pendingCropFile)}
+        file={pendingCropFile}
+        outputMime="image/jpeg"
+        title="裁切错题区域"
+        subtitle="框选需要识别的单个题干区域，可旋转纠偏或跳过直接用原图"
+        onConfirmCropped={(croppedFile) => {
+          void processManualPhotoFile(croppedFile);
+        }}
+        onUseOriginal={(originalFile) => {
+          void processManualPhotoFile(originalFile);
+        }}
+        onCancel={() => setPendingCropFile(null)}
+      />
     </div>
   );
 };

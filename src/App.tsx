@@ -21,12 +21,15 @@ import {
   GlobalAdvisorTask,
   GlobalExamGenTask,
   GlobalPdfExportTask,
+  GlobalTargetedReviewTask,
   ProblemAnalysisResult,
   ProviderChoice,
   PublicConfig,
   QuestionRecord,
   StudyMaterial,
   Subject,
+  TargetedReviewPayload,
+  TargetedReviewResult,
   WeakPointRecord,
   WrongQuestionRecord,
 } from './types';
@@ -72,6 +75,7 @@ type ActiveTab = 'exam' | 'wrong' | 'materials' | 'advisor';
 type ExamSubView = 'preview' | 'grade';
 
 const VARIANT_JOBS_STORAGE_KEY = 'day_in_day_out_variant_jobs_v1';
+const TARGETED_REVIEW_STORAGE_KEY = 'day_in_day_out_targeted_review_v1';
 
 const DEFAULT_PWA_ICON_STATE: PwaIconState = {
   hasCustomIcon: false,
@@ -169,6 +173,32 @@ function writeStoredJobs(jobs: BackgroundJobRecord[]): void {
   }
 }
 
+function readStoredTargetedReviewTask(): GlobalTargetedReviewTask | null {
+  try {
+    const raw = sessionStorage.getItem(TARGETED_REVIEW_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as GlobalTargetedReviewTask;
+    if (parsed && parsed.status === 'done' && parsed.result) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredTargetedReviewTask(task: GlobalTargetedReviewTask | null): void {
+  try {
+    if (task && task.status === 'done' && task.result) {
+      sessionStorage.setItem(TARGETED_REVIEW_STORAGE_KEY, JSON.stringify(task));
+    } else if (!task || task.status === 'cancelled') {
+      sessionStorage.removeItem(TARGETED_REVIEW_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export default function App() {
   const initialNav = useMemo(getInitialNavState, []);
   const [theme, setTheme] = useState<ThemeMode>(() => getStoredTheme());
@@ -225,6 +255,13 @@ export default function App() {
   const advisorTimersRef = useRef<number[]>([]);
   const advisorTaskIdRef = useRef<string>('');
 
+  const [targetedReviewTask, setTargetedReviewTask] = useState<GlobalTargetedReviewTask | null>(
+    () => readStoredTargetedReviewTask()
+  );
+  const targetedReviewAbortRef = useRef<AbortController | null>(null);
+  const targetedReviewTaskIdRef = useRef<string>('');
+  const [reviewLectureJumpSeq, setReviewLectureJumpSeq] = useState(0);
+
   useEffect(() => {
     applyThemeMode(theme);
   }, [theme]);
@@ -263,6 +300,10 @@ export default function App() {
   useEffect(() => {
     writeStoredJobs(variantJobs);
   }, [variantJobs]);
+
+  useEffect(() => {
+    writeStoredTargetedReviewTask(targetedReviewTask);
+  }, [targetedReviewTask]);
 
   const loadConfig = useCallback(async () => {
     const res = await fetch('/api/public-config');
@@ -465,6 +506,7 @@ export default function App() {
       clearTimers(advisorTimersRef);
       examGenAbortRef.current?.abort();
       advisorAbortRef.current?.abort();
+      targetedReviewAbortRef.current?.abort();
       if (pdfBlobUrlRef.current) {
         URL.revokeObjectURL(pdfBlobUrlRef.current);
       }
@@ -839,6 +881,204 @@ export default function App() {
     }
   }, [advisorTask, startAdvisorAnalyze]);
 
+  const startTargetedReview = useCallback(
+    async (payload: TargetedReviewPayload) => {
+      if (!token || payload.weakPointIds.length === 0) return;
+      targetedReviewAbortRef.current?.abort();
+
+      const controller = new AbortController();
+      targetedReviewAbortRef.current = controller;
+      const taskId = `trev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      targetedReviewTaskIdRef.current = taskId;
+
+      setTargetedReviewTask({
+        id: taskId,
+        status: 'running',
+        subject: payload.subject,
+        weakCount: payload.weakPointIds.length,
+        stepIndex: 0,
+        stageLabel: '正在读取薄弱知识点与历史避坑笔记...',
+        pct: 12,
+        lastPayload: payload,
+      });
+
+      const waitAbortable = (ms: number) =>
+        new Promise<void>((resolve, reject) => {
+          if (controller.signal.aborted) {
+            const abortErr = new Error('已取消串讲生成。');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+            return;
+          }
+          const timer = window.setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, ms);
+          const onAbort = () => {
+            window.clearTimeout(timer);
+            const abortErr = new Error('已取消串讲生成。');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          };
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        });
+
+      try {
+        const startRes = await apiFetch<{
+          jobId: string;
+          status: 'running' | 'done' | 'error';
+          stepIndex: number;
+          stageLabel: string;
+          pct: number;
+        }>('/api/advisor/targeted-review-async', token, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        let consecutiveNetErrors = 0;
+        let finalResult: TargetedReviewResult | null = null;
+
+        while (!controller.signal.aborted && targetedReviewTaskIdRef.current === taskId) {
+          await waitAbortable(consecutiveNetErrors > 0 ? 2400 : 1600);
+          if (controller.signal.aborted || targetedReviewTaskIdRef.current !== taskId) return;
+
+          try {
+            const poll = await apiFetch<{
+              jobId: string;
+              status: 'running' | 'done' | 'error';
+              stepIndex: number;
+              stageLabel: string;
+              pct: number;
+              errorMessage?: string;
+              result?: TargetedReviewResult;
+            }>(`/api/advisor/review-jobs/${startRes.jobId}`, token, {
+              signal: controller.signal,
+            });
+
+            consecutiveNetErrors = 0;
+
+            if (poll.status === 'error') {
+              throw new Error(poll.errorMessage || '生成串讲与微测验失败');
+            }
+            if (poll.status === 'done' && poll.result) {
+              finalResult = poll.result;
+              break;
+            }
+
+            setTargetedReviewTask((prev) =>
+              prev && prev.id === taskId && prev.status === 'running'
+                ? {
+                    ...prev,
+                    stepIndex: poll.stepIndex,
+                    stageLabel: poll.stageLabel || prev.stageLabel,
+                    pct: Math.max(prev.pct, poll.pct || prev.pct),
+                  }
+                : prev
+            );
+          } catch (pollErr) {
+            if (pollErr instanceof Error && pollErr.name === 'AbortError') {
+              throw pollErr;
+            }
+            const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+            const isTransientPollErr =
+              msg.includes('网络连接中断') ||
+              msg.includes('解析超时') ||
+              msg.includes('502') ||
+              msg.includes('503') ||
+              msg.includes('504');
+            if (isTransientPollErr && consecutiveNetErrors < 5) {
+              consecutiveNetErrors += 1;
+              continue;
+            }
+            throw pollErr;
+          }
+        }
+
+        if (!finalResult || targetedReviewTaskIdRef.current !== taskId) return;
+
+        setTargetedReviewTask({
+          id: taskId,
+          status: 'done',
+          subject: payload.subject,
+          weakCount: payload.weakPointIds.length,
+          stepIndex: 3,
+          stageLabel: '串讲与微测验生成完成',
+          pct: 100,
+          result: finalResult,
+          lastPayload: payload,
+          completedAt: Date.now(),
+        });
+      } catch (err) {
+        if (targetedReviewTaskIdRef.current !== taskId) return;
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        setTargetedReviewTask((prev) =>
+          prev && prev.id === taskId
+            ? {
+                ...prev,
+                status: isAbort ? 'cancelled' : 'error',
+                stageLabel: isAbort ? '已取消串讲生成' : '串讲生成失败',
+                error: isAbort
+                  ? undefined
+                  : err instanceof Error
+                  ? err.message
+                  : '生成串讲与微测验失败，请重试',
+              }
+            : prev
+        );
+      }
+    },
+    [token]
+  );
+
+  const cancelTargetedReview = useCallback(() => {
+    targetedReviewAbortRef.current?.abort();
+    setTargetedReviewTask((prev) =>
+      prev && prev.status === 'running'
+        ? { ...prev, status: 'cancelled', stageLabel: '已取消本次串讲生成' }
+        : prev
+    );
+  }, []);
+
+  const retryTargetedReview = useCallback(() => {
+    if (targetedReviewTask?.lastPayload) {
+      void startTargetedReview(targetedReviewTask.lastPayload);
+    }
+  }, [targetedReviewTask, startTargetedReview]);
+
+  const handleRenameExam = async (examId: string, newTitle: string) => {
+    if (!token) return;
+    const trimmed = newTitle.trim();
+    if (!trimmed) throw new Error('试卷大标题不能为空');
+    const res = await apiFetch<{ exam: ExamRecord }>(`/api/exams/${examId}`, token, {
+      method: 'PATCH',
+      body: JSON.stringify({ title: trimmed }),
+    });
+    if (res.exam) {
+      setExams((prev) => prev.map((e) => (e.id === examId ? res.exam : e)));
+      setActiveExam((prev) => (prev && prev.id === examId ? res.exam : prev));
+    }
+  };
+
+  const handleBulkDeleteExams = async (examIds: string[]) => {
+    if (!token || examIds.length === 0) return;
+    const res = await apiFetch<{ deletedIds: string[]; deletedCount: number }>(
+      '/api/exams/bulk-delete',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({ examIds }),
+      }
+    );
+    const removedSet = new Set(res.deletedIds || examIds);
+    setExams((prev) => prev.filter((e) => !removedSet.has(e.id)));
+    if (activeExam && removedSet.has(activeExam.id)) {
+      setActiveExam(null);
+      setActiveQuestions([]);
+    }
+    await Promise.all([refreshExams(), refreshWrongBook()]);
+  };
+
   const handleDeleteExam = async (examId: string) => {
     if (!token) return;
     await apiFetch(`/api/exams/${examId}`, token, { method: 'DELETE' });
@@ -1091,6 +1331,7 @@ export default function App() {
     clearTimers(advisorTimersRef);
     examGenAbortRef.current?.abort();
     advisorAbortRef.current?.abort();
+    targetedReviewAbortRef.current?.abort();
     if (pdfBlobUrlRef.current) {
       URL.revokeObjectURL(pdfBlobUrlRef.current);
       pdfBlobUrlRef.current = null;
@@ -1098,6 +1339,12 @@ export default function App() {
     setExamGenTask(null);
     setPdfExportTask(null);
     setAdvisorTask(null);
+    setTargetedReviewTask(null);
+    try {
+      sessionStorage.removeItem(TARGETED_REVIEW_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     setMaterials([]);
     setExams([]);
     setActiveExam(null);
@@ -1522,6 +1769,8 @@ export default function App() {
                 onRetryGenerateExam={retryExamGeneration}
                 onStartPdfExport={startPdfExport}
                 onDismissPdfExport={dismissPdfExport}
+                onRenameExam={handleRenameExam}
+                onBulkDeleteExams={handleBulkDeleteExams}
                 onDeleteExam={handleDeleteExam}
                 onMarkedWrongQuestions={async () => {
                   await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
@@ -1587,10 +1836,16 @@ export default function App() {
             config={config}
             weakPoints={weakPoints}
             advisorTask={advisorTask}
+            targetedReviewTask={targetedReviewTask}
+            reviewLectureJumpSeq={reviewLectureJumpSeq}
             onStartAnalyzeProblem={startAdvisorAnalyze}
             onCancelAnalyzeProblem={cancelAdvisorAnalyze}
             onRetryAnalyzeProblem={retryAdvisorAnalyze}
             onDismissAdvisorTask={() => setAdvisorTask(null)}
+            onStartTargetedReview={startTargetedReview}
+            onCancelTargetedReview={cancelTargetedReview}
+            onRetryTargetedReview={retryTargetedReview}
+            onDismissTargetedReview={() => setTargetedReviewTask(null)}
             onRefreshWeakPoints={refreshWeakPoints}
           />
         )}
@@ -1614,6 +1869,7 @@ export default function App() {
         examGenTask={examGenTask}
         pdfExportTask={pdfExportTask}
         advisorTask={advisorTask}
+        targetedReviewTask={targetedReviewTask}
         onCancelExamGen={cancelExamGeneration}
         onRetryExamGen={retryExamGeneration}
         onDismissExamGen={() => setExamGenTask(null)}
@@ -1636,6 +1892,13 @@ export default function App() {
           setAdvisorTask((prev) =>
             prev && prev.status === 'done' ? { ...prev, completedAt: Date.now() } : prev
           );
+        }}
+        onCancelTargetedReview={cancelTargetedReview}
+        onRetryTargetedReview={retryTargetedReview}
+        onDismissTargetedReview={() => setTargetedReviewTask(null)}
+        onOpenTargetedReview={() => {
+          setActiveTab('advisor');
+          setReviewLectureJumpSeq((n) => n + 1);
         }}
       />
 

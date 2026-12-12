@@ -19,6 +19,7 @@ import {
   PwaIconState,
   saveCachedPwaIconState,
 } from '../lib/pwaIconManager';
+import { ImageCropperModal } from './ImageCropperModal';
 
 interface CustomIconModalProps {
   open: boolean;
@@ -42,6 +43,7 @@ export const CustomIconModal: React.FC<CustomIconModalProps> = ({
   const [copiedManifest, setCopiedManifest] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [pendingIconFile, setPendingIconFile] = useState<File | null>(null);
 
   if (!open) return null;
 
@@ -50,23 +52,29 @@ export const CustomIconModal: React.FC<CustomIconModalProps> = ({
       ? `${window.location.origin}${iconState.manifestUrl}`
       : iconState.manifestUrl;
 
-  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const processIconFile = async (targetFile: File) => {
+    setPendingIconFile(null);
     setProcessing(true);
     setError('');
     setNotice('');
     try {
-      const generated = await generateIconBundleFromFile(file);
+      const generated = await generateIconBundleFromFile(targetFile);
       setBundle(generated);
-      setNotice('已自动裁切生成 180×180 / 192×192 / 512×512 及自适应安全区图标，点击下方「保存并应用」即可同步生效。');
+      setNotice('已根据所选区域生成 180×180 / 192×192 / 512×512 及自适应安全区图标，点击下方「保存并应用」即可同步生效。');
     } catch (err) {
       setError(err instanceof Error ? err.message : '图标处理失败，请重试。');
     } finally {
       setProcessing(false);
     }
+  };
+
+  const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError('');
+    setNotice('');
+    setPendingIconFile(file);
   };
 
   const handleSave = async () => {
@@ -319,6 +327,22 @@ export const CustomIconModal: React.FC<CustomIconModalProps> = ({
           </div>
         </div>
       </div>
+
+      <ImageCropperModal
+        open={Boolean(pendingIconFile)}
+        file={pendingIconFile}
+        lockAspectRatio={1}
+        outputMime="image/png"
+        title="裁切应用图标（1:1 正方形）"
+        subtitle="拖动或缩放调整图标居中区域，支持 90° 旋转与原图跳过"
+        onConfirmCropped={(croppedFile) => {
+          void processIconFile(croppedFile);
+        }}
+        onUseOriginal={(originalFile) => {
+          void processIconFile(originalFile);
+        }}
+        onCancel={() => setPendingIconFile(null)}
+      />
     </div>
   );
 };

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertCircle,
+  BookOpen,
   BrainCircuit,
   CheckCircle2,
   Download,
@@ -10,12 +11,18 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { GlobalAdvisorTask, GlobalExamGenTask, GlobalPdfExportTask } from '../types';
+import {
+  GlobalAdvisorTask,
+  GlobalExamGenTask,
+  GlobalPdfExportTask,
+  GlobalTargetedReviewTask,
+} from '../types';
 
 interface GlobalAsyncToastProps {
   examGenTask: GlobalExamGenTask | null;
   pdfExportTask: GlobalPdfExportTask | null;
   advisorTask: GlobalAdvisorTask | null;
+  targetedReviewTask: GlobalTargetedReviewTask | null;
   onCancelExamGen: () => void;
   onRetryExamGen: () => void;
   onDismissExamGen: () => void;
@@ -26,12 +33,17 @@ interface GlobalAsyncToastProps {
   onRetryAdvisor: () => void;
   onDismissAdvisor: () => void;
   onOpenAdvisorResult: () => void;
+  onCancelTargetedReview: () => void;
+  onRetryTargetedReview: () => void;
+  onDismissTargetedReview: () => void;
+  onOpenTargetedReview: () => void;
 }
 
 export const GlobalAsyncToast: React.FC<GlobalAsyncToastProps> = ({
   examGenTask,
   pdfExportTask,
   advisorTask,
+  targetedReviewTask,
   onCancelExamGen,
   onRetryExamGen,
   onDismissExamGen,
@@ -42,8 +54,12 @@ export const GlobalAsyncToast: React.FC<GlobalAsyncToastProps> = ({
   onRetryAdvisor,
   onDismissAdvisor,
   onOpenAdvisorResult,
+  onCancelTargetedReview,
+  onRetryTargetedReview,
+  onDismissTargetedReview,
+  onOpenTargetedReview,
 }) => {
-  if (!examGenTask && !pdfExportTask && !advisorTask) return null;
+  if (!examGenTask && !pdfExportTask && !advisorTask && !targetedReviewTask) return null;
 
   return (
     <div
@@ -334,6 +350,106 @@ export const GlobalAsyncToast: React.FC<GlobalAsyncToastProps> = ({
                 <button
                   type="button"
                   onClick={onRetryAdvisor}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-medium hover:underline"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  一键重试
+                </button>
+              </div>
+            )}
+        </div>
+      )}
+
+      {/* 4. Targeted Review Lecture Floating Task Card */}
+      {targetedReviewTask && (
+        <div className="academic-card rounded-2xl p-3.5 shadow-lg border border-[var(--border-strong)] space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {targetedReviewTask.status === 'running' ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
+              ) : targetedReviewTask.status === 'done' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                  {targetedReviewTask.status === 'running'
+                    ? `正在生成${targetedReviewTask.subject}专题串讲`
+                    : targetedReviewTask.status === 'done'
+                    ? `串讲已生成：${targetedReviewTask.result?.review.review_title || targetedReviewTask.subject}`
+                    : targetedReviewTask.status === 'cancelled'
+                    ? '已取消串讲生成'
+                    : '串讲生成失败'}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] truncate">
+                  {targetedReviewTask.status === 'error'
+                    ? targetedReviewTask.error || '请检查网络或重试'
+                    : targetedReviewTask.status === 'done'
+                    ? `${targetedReviewTask.result?.usedProvider || 'AI 导师'} · 含 ${targetedReviewTask.result?.review.verification_quiz.length || 0} 道验收题`
+                    : targetedReviewTask.stageLabel}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {targetedReviewTask.status === 'running' ? (
+                <span className="text-[11px] font-mono tabular-nums font-semibold text-[var(--accent-text)]">
+                  {targetedReviewTask.pct}%
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onDismissTargetedReview}
+                  aria-label="关闭串讲任务提示"
+                  className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {targetedReviewTask.status === 'running' && (
+            <>
+              <div className="h-1.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[var(--accent)] transition-all duration-500"
+                  style={{ width: `${Math.max(8, targetedReviewTask.pct)}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                <span>梳理薄弱点 → 检索真题 → 编排串讲与测验</span>
+                <button
+                  type="button"
+                  onClick={onCancelTargetedReview}
+                  className="text-red-600 dark:text-red-400 hover:underline font-medium shrink-0"
+                >
+                  取消
+                </button>
+              </div>
+            </>
+          )}
+
+          {targetedReviewTask.status === 'done' && (
+            <div className="flex items-center justify-end gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={onOpenTargetedReview}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                查看串讲与微测验
+              </button>
+            </div>
+          )}
+
+          {(targetedReviewTask.status === 'error' || targetedReviewTask.status === 'cancelled') &&
+            targetedReviewTask.lastPayload && (
+              <div className="flex items-center justify-end gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={onRetryTargetedReview}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-medium hover:underline"
                 >
                   <RotateCcw className="w-3 h-3" />

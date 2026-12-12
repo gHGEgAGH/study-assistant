@@ -16,6 +16,7 @@ import {
   generateJson,
   generateWithVision,
   parseJsonSafely,
+  transcribeAudioWithGemini,
   ProviderChoice,
 } from './server/llm.ts';
 import { ocrPdfPageImage, ocrPdfPageBatch, chunkDocument } from './server/rag.ts';
@@ -597,6 +598,100 @@ async function startServer() {
       res.json({ exam, questions: questions || [] });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '读取试卷详情失败' });
+    }
+  });
+
+  app.patch('/api/exams/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const examId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(examId)) {
+        res.status(400).json({ error: '无效的试卷 ID。' });
+        return;
+      }
+
+      const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      if (!rawTitle) {
+        res.status(400).json({ error: '试卷大标题不能为空。' });
+        return;
+      }
+      if (rawTitle.length > 160) {
+        res.status(400).json({ error: '试卷大标题请控制在 160 字以内。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const { data: exam, error } = await admin
+        .from('exams')
+        .update({ title: rawTitle })
+        .eq('id', examId)
+        .eq('user_id', req.authUser!.id)
+        .select('*')
+        .single();
+
+      if (error || !exam) {
+        res.status(404).json({ error: error?.message || '未找到该试卷或无权修改。' });
+        return;
+      }
+
+      res.json({ exam });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '更新试卷标题失败' });
+    }
+  });
+
+  app.post('/api/exams/bulk-delete', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const rawIds = Array.isArray(req.body?.examIds) ? req.body.examIds : [];
+      const validIds = Array.from(
+        new Set(
+          rawIds
+            .map((v: unknown) => String(v || '').trim())
+            .filter((v: string) => UUID_REGEX.test(v))
+        )
+      ) as string[];
+
+      if (validIds.length === 0) {
+        res.status(400).json({ error: '请选择至少一份有效试卷进行删除。' });
+        return;
+      }
+      if (validIds.length > 50) {
+        res.status(400).json({ error: '单次最多支持批量删除 50 份试卷。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const userId = req.authUser!.id;
+
+      // Cascade clean grading drafts (ignore if grading_drafts table isn't migrated yet)
+      const { error: draftErr } = await admin
+        .from('grading_drafts')
+        .delete()
+        .in('exam_id', validIds)
+        .eq('user_id', userId);
+      if (draftErr && !draftErr.message.includes('grading_drafts')) {
+        throw new Error(draftErr.message);
+      }
+
+      // Explicitly clean linked questions (which cascades to wrong_questions)
+      const { error: qErr } = await admin
+        .from('questions')
+        .delete()
+        .in('exam_id', validIds)
+        .eq('user_id', userId);
+      if (qErr) throw new Error(qErr.message);
+
+      const { data: deletedRows, error: examErr } = await admin
+        .from('exams')
+        .delete()
+        .in('id', validIds)
+        .eq('user_id', userId)
+        .select('id');
+
+      if (examErr) throw new Error(examErr.message);
+      const deletedIds = (deletedRows || []).map((row) => String(row.id));
+      res.json({ ok: true, deletedIds, deletedCount: deletedIds.length });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '批量删除试卷失败' });
     }
   });
 
@@ -2117,6 +2212,180 @@ ${params.thoughtProcess}
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '难题联合剖析失败' });
     }
+  });
+
+  app.post('/api/audio/transcribe', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { audioBase64, mimeType, subjectHint } = req.body as {
+        audioBase64?: string;
+        mimeType?: string;
+        subjectHint?: string;
+      };
+
+      const rawBase64 = typeof audioBase64 === 'string' ? audioBase64.trim() : '';
+      const cleanBase64 = rawBase64.replace(/^data:audio\/[^;]+;base64,/i, '').trim();
+      if (!cleanBase64) {
+        res.status(400).json({ error: '缺少有效音频数据。' });
+        return;
+      }
+      if (cleanBase64.length > 12 * 1024 * 1024) {
+        res.status(413).json({ error: '单次语音片段过长，请分段控制在 90 秒以内后重试。' });
+        return;
+      }
+
+      const result = await transcribeAudioWithGemini({
+        base64Audio: cleanBase64,
+        mimeType: typeof mimeType === 'string' ? mimeType : 'audio/webm',
+        subjectHint: typeof subjectHint === 'string' && VALID_SUBJECTS.has(subjectHint) ? subjectHint : undefined,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '语音转写失败';
+      const status = msg.includes('GEMINI_API_KEY') ? 400 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  interface TargetedReviewJobState {
+    id: string;
+    userId: string;
+    status: 'running' | 'done' | 'error';
+    stepIndex: number;
+    stageLabel: string;
+    pct: number;
+    result?: Awaited<ReturnType<typeof generateTargetedReviewWorkflow>>;
+    errorMessage?: string;
+    createdAt: number;
+    updatedAt: number;
+  }
+
+  const reviewJobStore = new Map<string, TargetedReviewJobState>();
+
+  function pruneOldReviewJobs() {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [id, job] of reviewJobStore.entries()) {
+      if (job.updatedAt < cutoff) {
+        reviewJobStore.delete(id);
+      }
+    }
+  }
+
+  app.post('/api/advisor/targeted-review-async', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      pruneOldReviewJobs();
+      const { subject, weakPointIds, providerChoice } = req.body as {
+        subject?: string;
+        weakPointIds?: string[];
+        providerChoice?: unknown;
+      };
+
+      if (!subject || !VALID_SUBJECTS.has(subject)) {
+        res.status(400).json({ error: '请选择有效科目。' });
+        return;
+      }
+      if (!Array.isArray(weakPointIds) || weakPointIds.length === 0) {
+        res.status(400).json({ error: '请先勾选至少一个薄弱知识点。' });
+        return;
+      }
+
+      const jobId = crypto.randomUUID();
+      const now = Date.now();
+      const job: TargetedReviewJobState = {
+        id: jobId,
+        userId: req.authUser!.id,
+        status: 'running',
+        stepIndex: 0,
+        stageLabel: '读取薄弱知识点与历史避坑笔记...',
+        pct: 12,
+        createdAt: now,
+        updatedAt: now,
+      };
+      reviewJobStore.set(jobId, job);
+
+      const cleanWeakIds = weakPointIds.map((id) => String(id));
+      const cleanProvider = sanitizeProvider(providerChoice);
+
+      setImmediate(async () => {
+        try {
+          const result = await generateTargetedReviewWorkflow({
+            userId: req.authUser!.id,
+            subject: subject as '数学一' | '英语一' | '408',
+            weakPointIds: cleanWeakIds,
+            providerChoice: cleanProvider,
+            onProgress: (info) => {
+              job.stepIndex = info.stepIndex;
+              job.stageLabel = info.stageLabel;
+              job.pct = info.pct;
+              job.updatedAt = Date.now();
+            },
+          });
+          job.status = 'done';
+          job.stepIndex = 3;
+          job.stageLabel = '串讲与微测验生成完成';
+          job.pct = 100;
+          job.result = result;
+          job.updatedAt = Date.now();
+        } catch (err) {
+          job.status = 'error';
+          job.errorMessage = err instanceof Error ? err.message : '生成串讲与微测验失败';
+          job.updatedAt = Date.now();
+        }
+      });
+
+      res.status(202).json({
+        jobId: job.id,
+        status: job.status,
+        stepIndex: job.stepIndex,
+        stageLabel: job.stageLabel,
+        pct: job.pct,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '启动串讲生成任务失败' });
+    }
+  });
+
+  app.get('/api/advisor/review-jobs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    const job = reviewJobStore.get(req.params.id);
+    if (!job || job.userId !== req.authUser!.id) {
+      res.status(404).json({
+        error: '服务端刚才发生重启或任务已过期，串讲生成已中断，请点击重试。',
+        restarted: true,
+      });
+      return;
+    }
+
+    if (job.status === 'done' && job.result) {
+      res.json({
+        jobId: job.id,
+        status: job.status,
+        stepIndex: job.stepIndex,
+        stageLabel: job.stageLabel,
+        pct: job.pct,
+        result: job.result,
+      });
+      return;
+    }
+
+    if (job.status === 'error') {
+      res.json({
+        jobId: job.id,
+        status: job.status,
+        stepIndex: job.stepIndex,
+        stageLabel: job.stageLabel,
+        pct: job.pct,
+        errorMessage: job.errorMessage || '生成串讲与微测验失败',
+      });
+      return;
+    }
+
+    res.json({
+      jobId: job.id,
+      status: job.status,
+      stepIndex: job.stepIndex,
+      stageLabel: job.stageLabel,
+      pct: job.pct,
+    });
   });
 
   app.post('/api/advisor/targeted-review', requireAuth, async (req: AuthenticatedRequest, res) => {
