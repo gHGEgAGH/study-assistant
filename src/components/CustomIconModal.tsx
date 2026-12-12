@@ -116,7 +116,7 @@ export const CustomIconModal: React.FC<CustomIconModalProps> = ({
       saveCachedPwaIconState(next);
       onIconStateChange(next);
       setBundle(null);
-      setNotice('已恢复 day in and day out 默认学术图标。');
+      setNotice('已恢复 Stepwise 默认学术图标。');
     } catch (err) {
       setError(err instanceof Error ? err.message : '恢复默认图标失败');
     } finally {
@@ -170,7 +170,7 @@ export const CustomIconModal: React.FC<CustomIconModalProps> = ({
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
           <div className="space-y-1">
             <h3 className="text-base font-semibold text-[var(--text-primary)]">
-              自定义应用图标（day in and day out）
+              自定义应用图标（Stepwise）
             </h3>
             <p className="text-xs text-[var(--text-muted)]">
               支持 PNG / SVG / JPG，自动生成多尺寸桌面图标与 PWABuilder 安装包清单
@@ -192,7 +192,7 @@ export const CustomIconModal: React.FC<CustomIconModalProps> = ({
             <div className="w-20 h-20 rounded-[22px] overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-sm">
               <img
                 src={previewUrl}
-                alt="day in and day out 应用图标预览"
+                alt="Stepwise 应用图标预览"
                 className="w-full h-full object-cover"
               />
             </div>

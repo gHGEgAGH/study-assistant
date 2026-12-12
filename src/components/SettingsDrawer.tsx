@@ -255,7 +255,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
       saveCachedPwaIconState(next);
       onIconStateChange(next);
       setBundle(null);
-      setIconNotice('已恢复 day in and day out 默认图标。');
+      setIconNotice('已恢复 Stepwise 默认图标。');
     } catch (err) {
       setIconError(err instanceof Error ? err.message : '恢复默认图标失败');
     } finally {

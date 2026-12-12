@@ -35,7 +35,7 @@ class DayInAndDayOutApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'day in and day out',
+      title: 'Stepwise',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorSchemeSeed: const Color(0xFF4F46E5),
@@ -307,7 +307,7 @@ class _StudyShellPageState extends State<StudyShellPage> {
       await file.writeAsBytes(bytes, flush: true);
 
       _showSnack('PDF 已保存：$fileName');
-      await Share.shareXFiles(<XFile>[XFile(file.path)], text: 'day in and day out 导出文件');
+      await Share.shareXFiles(<XFile>[XFile(file.path)], text: 'Stepwise 导出文件');
     } catch (e) {
       _showSnack('PDF 保存失败：$e');
     }
@@ -338,7 +338,7 @@ class _StudyShellPageState extends State<StudyShellPage> {
           child: switch (_phase) {
             ShellPhase.ready => WebViewWidget(controller: _controller),
             ShellPhase.waking => _StatusView(
-                title: 'day in and day out',
+                title: 'Stepwise',
                 subtitle: _statusText,
                 showSpinner: true,
                 onRetry: _probeAndBoot,

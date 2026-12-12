@@ -142,7 +142,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
       <div className="max-w-3xl w-full mx-auto space-y-7">
         <div className="text-center space-y-2.5">
           <h1 className="text-3xl font-bold tracking-tight text-[var(--text-primary)]">
-            day in and day out
+            Stepwise
           </h1>
           <p className="text-sm text-[var(--text-secondary)] max-w-xl mx-auto leading-relaxed">
             面向数学一、英语一与 408 的阶段模拟、手写拍照批改与分科查漏补缺学术工作台

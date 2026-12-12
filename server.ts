@@ -2291,8 +2291,8 @@ ${params.thoughtProcess}
       res.setHeader('Cache-Control', 'no-cache');
       res.json({
         id: '/',
-        name: 'day in and day out · 考研模拟与查漏补缺',
-        short_name: 'day in and day out',
+        name: 'Stepwise',
+        short_name: 'Stepwise',
         description:
           '面向数学一、英语一与408的智能阶段出卷、批量批改、错题归档与查漏补缺系统。',
         theme_color: '#4F46E5',

@@ -11,7 +11,7 @@
 <dict>
     <!-- 应用桌面显示名称 -->
     <key>CFBundleDisplayName</key>
-    <string>day in and day out</string>
+    <string>Stepwise</string>
 
     <!-- 后置相机拍照权限（批改拍题、查漏补缺上传） -->
     <key>NSCameraUsageDescription</key>
@@ -29,7 +29,7 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>用于将您的语音实时转换为文字输入。</string>
 
-    <!-- 允许导出 PDF 直接显示在 iOS「文件」App 的「我的 iPhone / day in and day out」目录 -->
+    <!-- 允许导出 PDF 直接显示在 iOS「文件」App 的「我的 iPhone / Stepwise」目录 -->
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>

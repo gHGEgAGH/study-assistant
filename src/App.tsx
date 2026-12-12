@@ -1499,7 +1499,7 @@ export default function App() {
               alt=""
               className="w-6 h-6 rounded-md object-cover border border-[var(--border-subtle)] shrink-0"
             />
-            <span>day in and day out</span>
+            <span>Stepwise</span>
           </button>
 
           <nav className="hidden md:flex items-center gap-2 h-full" aria-label="主导航">
