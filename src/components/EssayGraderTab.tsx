@@ -11,10 +11,12 @@ import {
   FileText,
   FileUp,
   History,
+  Image as ImageIcon,
   Loader2,
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   EssayGradingRecord,
@@ -54,13 +56,24 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
 
   const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
+  const [cropTarget, setCropTarget] = useState<'essay' | 'prompt'>('essay');
   const [lastRawImageFile, setLastRawImageFile] = useState<File | null>(null);
+  const [lastRawPromptImageFile, setLastRawPromptImageFile] = useState<File | null>(null);
+  const [promptImage, setPromptImage] = useState<{
+    dataUrl: string;
+    base64: string;
+    mimeType: string;
+    sizeKb: number;
+  } | null>(null);
+  const [compressingPromptImage, setCompressingPromptImage] = useState(false);
+
   const [ocrLoading, setOcrLoading] = useState(false);
   const [fileParsing, setFileParsing] = useState(false);
   const [fileProgress, setFileProgress] = useState('');
   const [grading, setGrading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
+  const [visionDegradedNotice, setVisionDegradedNotice] = useState('');
 
   const [history, setHistory] = useState<EssayGradingRecord[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -101,8 +114,46 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
     e.target.value = '';
     if (!file) return;
     setErrorMsg('');
+    setCropTarget('essay');
     setLastRawImageFile(file);
     setPendingCropFile(file);
+  };
+
+  const handlePromptImagePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    setVisionDegradedNotice('');
+    setCropTarget('prompt');
+    setLastRawPromptImageFile(file);
+    setPendingCropFile(file);
+  };
+
+  const handleCroppedPromptImage = async (croppedFile: File) => {
+    setPendingCropFile(null);
+    setCompressingPromptImage(true);
+    setErrorMsg('');
+    setNoticeMsg('');
+    setVisionDegradedNotice('');
+    try {
+      // Compress prompt chart/cartoon to <= 1024px JPEG so request stays lightweight and DB stays 0-bloat
+      const compressed = await compressImageToBase64(croppedFile, 1024, 0.72);
+      const sizeKb = Math.max(1, Math.round((compressed.base64.length * 3) / 4 / 1024));
+      setPromptImage({
+        dataUrl: compressed.dataUrl,
+        base64: compressed.base64,
+        mimeType: compressed.mimeType,
+        sizeKb,
+      });
+      setNoticeMsg(
+        `已载入并压缩大作文题图（约 ${sizeKb} KB），仅用于本次 AI 审题识别，不写入数据库占配额。`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '题图裁切压缩失败');
+    } finally {
+      setCompressingPromptImage(false);
+    }
   };
 
   const handleCroppedImageOcr = async (croppedFile: File) => {
@@ -179,12 +230,25 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
     setGrading(true);
     setErrorMsg('');
     setNoticeMsg('');
+    setVisionDegradedNotice('');
     try {
-      const res = await apiFetch<{ essay: EssayGradingRecord }>('/api/essays/grade', token, {
+      const attachPromptImg = essayType === 'large' && promptImage;
+      const res = await apiFetch<{
+        essay: EssayGradingRecord;
+        visionUsed?: boolean;
+        visionDegraded?: boolean;
+        visionNotice?: string;
+      }>('/api/essays/grade', token, {
         method: 'POST',
         body: JSON.stringify({
           essayType,
           promptTitle: promptTitle.trim(),
+          ...(attachPromptImg
+            ? {
+                promptImageBase64: attachPromptImg.base64,
+                promptImageMimeType: attachPromptImg.mimeType,
+              }
+            : {}),
           essayText: essayText.trim(),
           providerChoice,
         }),
@@ -193,8 +257,13 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
         setActiveRecord(res.essay);
         setHistory((prev) => [res.essay, ...prev.filter((item) => item.id !== res.essay.id)]);
         setTableMissing(false);
+        if (res.visionDegraded && res.visionNotice) {
+          setVisionDegradedNotice(res.visionNotice);
+        }
         setNoticeMsg(
-          `批改完成！预估得分 ${res.essay.score}/${res.essay.max_score} 分（${res.essay.tier_label}）`
+          `批改完成！预估得分 ${res.essay.score}/${res.essay.max_score} 分（${res.essay.tier_label}）${
+            res.visionUsed ? ' · 已结合所附题图核查审题' : ''
+          }`
         );
       }
     } catch (err) {
@@ -295,22 +364,114 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                 </div>
               </div>
 
-              {/* Optional Prompt Title */}
-              <div className="space-y-1.5">
+              {/* Prompt Requirements (+ Picture/Chart Image Upload for Large Essay) */}
+              <div className="space-y-2.5">
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  题目要求 / 图画立意描述（选填）
+                  {essayType === 'large'
+                    ? '题目要求 / 图画或图表题源（选填，支持文字 + 附带题图）'
+                    : '题目要求 / 书信情境说明（选填）'}
                 </label>
-                <input
-                  type="text"
-                  value={promptTitle}
-                  onChange={(e) => setPromptTitle(e.target.value)}
-                  placeholder={
-                    essayType === 'small'
-                      ? '如：Write a letter of recommendation / 写一封邀请信或建议信...'
-                      : '如：图画内容为青年登山合作、人工智能与传统阅读等...'
-                  }
-                  className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
-                />
+                {essayType === 'large' ? (
+                  <textarea
+                    rows={2}
+                    value={promptTitle}
+                    onChange={(e) => setPromptTitle(e.target.value)}
+                    placeholder="如：图画内容为青年登山合作、柱状图展示2015-2025高校毕业生去向变化等（可同时在下方附带题图）..."
+                    className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl leading-relaxed"
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    value={promptTitle}
+                    onChange={(e) => setPromptTitle(e.target.value)}
+                    placeholder="如：Write a letter of recommendation / 写一封邀请信或建议信..."
+                    className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
+                  />
+                )}
+
+                {essayType === 'large' && (
+                  <div className="p-3 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-subtle)] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                        图画 / 图表原题截图（接入裁切器并压缩，仅用于本次 AI 审题）
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <label className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+                          {compressingPromptImage ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" />
+                          ) : (
+                            <Camera className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                          )}
+                          <span>拍照题图</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            disabled={compressingPromptImage || grading}
+                            onChange={handlePromptImagePick}
+                            className="sr-only"
+                          />
+                        </label>
+                        <label className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer transition-colors">
+                          <ImageIcon className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                          <span>上传题图</span>
+                          <input
+                            type="file"
+                            accept="image/*,.png,.jpg,.jpeg,.webp"
+                            disabled={compressingPromptImage || grading}
+                            onChange={handlePromptImagePick}
+                            className="sr-only"
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {promptImage && (
+                      <div className="flex items-center gap-3 p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+                        <img
+                          src={promptImage.dataUrl}
+                          alt="大作文题目图画或图表预览"
+                          className="w-16 h-16 object-cover rounded-lg border border-[var(--border-subtle)] shrink-0 bg-white"
+                        />
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <div className="text-xs font-medium text-[var(--text-primary)] truncate">
+                            已附带题目原图（压缩后 ~{promptImage.sizeKb} KB）
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] leading-snug">
+                            批改时直接送入视觉引擎核对审题，不保存大图至云端数据库。
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            {lastRawPromptImageFile && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCropTarget('prompt');
+                                  setPendingCropFile(lastRawPromptImageFile);
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)] hover:underline"
+                              >
+                                <Crop className="w-3 h-3" />
+                                重新裁切题图
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPromptImage(null);
+                                setLastRawPromptImageFile(null);
+                                setVisionDegradedNotice('');
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] text-rose-600 dark:text-rose-400 hover:underline"
+                            >
+                              <X className="w-3 h-3" />
+                              移除题图
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Camera / Album / File Upload Actions */}
@@ -368,7 +529,10 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                 {lastRawImageFile && !ocrLoading && (
                   <button
                     type="button"
-                    onClick={() => setPendingCropFile(lastRawImageFile)}
+                    onClick={() => {
+                      setCropTarget('essay');
+                      setPendingCropFile(lastRawImageFile);
+                    }}
                     className="inline-flex items-center gap-1 text-[11px] text-[var(--accent-text)] hover:underline"
                   >
                     <Crop className="w-3 h-3" />
@@ -443,13 +607,15 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
 
               <button
                 type="submit"
-                disabled={grading || ocrLoading || fileParsing}
+                disabled={grading || ocrLoading || fileParsing || compressingPromptImage}
                 className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 shadow-xs"
               >
                 {grading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    正在逐句精批与检测套话模板...
+                    {essayType === 'large' && promptImage
+                      ? '正在识图审题并逐句精批大作文...'
+                      : '正在逐句精批与检测套话模板...'}
                   </>
                 ) : (
                   <>
@@ -535,6 +701,16 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
 
         {/* Right: Structured Grading Report */}
         <div className="lg:col-span-7 space-y-5">
+          {visionDegradedNotice && (
+            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <div className="space-y-1 leading-relaxed">
+                <div className="font-semibold">题图识图已自动降级为纯文本批改</div>
+                <div>{visionDegradedNotice}</div>
+              </div>
+            </div>
+          )}
+
           {!activeRecord ? (
             <div className="academic-card rounded-2xl p-10 text-center space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
@@ -803,13 +979,25 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
         open={Boolean(pendingCropFile)}
         file={pendingCropFile}
         outputMime="image/jpeg"
-        title="裁切英语作文区域"
-        subtitle="框选需要识别的英文作文手写或印刷正文，也可直接使用原图识图"
+        title={cropTarget === 'prompt' ? '裁切大作文图画 / 图表题图' : '裁切英语作文区域'}
+        subtitle={
+          cropTarget === 'prompt'
+            ? '框选题目中的图画、图表及图注区域，将压缩后送入 AI 核查审题'
+            : '框选需要识别的英文作文手写或印刷正文，也可直接使用原图识图'
+        }
         onConfirmCropped={(croppedFile) => {
-          void handleCroppedImageOcr(croppedFile);
+          if (cropTarget === 'prompt') {
+            void handleCroppedPromptImage(croppedFile);
+          } else {
+            void handleCroppedImageOcr(croppedFile);
+          }
         }}
         onUseOriginal={(originalFile) => {
-          void handleCroppedImageOcr(originalFile);
+          if (cropTarget === 'prompt') {
+            void handleCroppedPromptImage(originalFile);
+          } else {
+            void handleCroppedImageOcr(originalFile);
+          }
         }}
         onCancel={() => setPendingCropFile(null)}
       />

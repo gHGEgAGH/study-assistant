@@ -4,6 +4,7 @@ import {
   BrainCircuit,
   Camera,
   Eye,
+  EyeOff,
   FileText,
   Loader2,
   MoreHorizontal,
@@ -11,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -114,6 +116,12 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  // Anki-style blind active-recall mode & safe single-card deletion
+  const [blindRecallMode, setBlindRecallMode] = useState(false);
+  const [revealedCardIds, setRevealedCardIds] = useState<Record<string, boolean>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
   // Thought-process AI diagnosis states (per card)
   const [openThoughtIds, setOpenThoughtIds] = useState<Record<string, boolean>>({});
   const [thoughtDrafts, setThoughtDrafts] = useState<Record<string, string>>({});
@@ -179,6 +187,23 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       setError(err instanceof Error ? err.message : '更新状态失败');
     } finally {
       setUpdatingItemId(null);
+    }
+  };
+
+  const handleDeleteWrongQuestion = async (id: string) => {
+    setDeletingId(id);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/wrong-questions/${id}`, token, { method: 'DELETE' });
+      setSelectedIds((prev) => prev.filter((x) => x !== id));
+      setConfirmDeleteId(null);
+      setNotice('已从错题本删除该错题及关联附图。');
+      await onRefreshWrongBook();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除错题失败');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -463,6 +488,28 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => {
+                setBlindRecallMode((v) => !v);
+                setRevealedCardIds({});
+              }}
+              title="开启后默认隐藏诊断、错因与答案解析，先独立重做再点击翻卡核对"
+              className={`inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
+                blindRecallMode
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {blindRecallMode ? (
+                <EyeOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Eye className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="hidden sm:inline">{blindRecallMode ? '盲测翻卡：开' : '盲测翻卡'}</span>
+              <span className="sm:hidden">{blindRecallMode ? '盲测开' : '盲测'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={openManualModal}
               className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 text-xs font-medium rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent)] hover:text-white transition-colors whitespace-nowrap"
             >
@@ -736,6 +783,35 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                       <option value="已重练">状态：已重练</option>
                       <option value="已掌握">状态：已掌握</option>
                     </select>
+                    {confirmDeleteId === item.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={deletingId === item.id}
+                          onClick={() => void handleDeleteWrongQuestion(item.id)}
+                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold whitespace-nowrap"
+                        >
+                          {deletingId === item.id ? '删除中...' : '确认删除'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="min-h-[32px] px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] whitespace-nowrap"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(item.id)}
+                        title="删除该错题并清理关联图片"
+                        aria-label="删除错题"
+                        className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-xl border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-600 hover:border-red-500/30 hover:bg-red-500/10 transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -750,94 +826,148 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                       </div>
                     )}
 
-                    <div className="p-4 rounded-xl academic-subtle space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-[var(--text-primary)]">
-                          诊断与标记记录
-                        </span>
+                    {blindRecallMode && !revealedCardIds[item.id] ? (
+                      <div className="p-5 rounded-xl border border-dashed border-[var(--accent)]/45 bg-[var(--accent-soft)]/35 text-center space-y-3">
+                        <p className="text-xs text-[var(--text-secondary)]">
+                          盲测模式已隐藏 AI 诊断、错因提示与参考答案，建议在草稿纸上完整推导一遍后再翻卡核对。
+                        </p>
                         <button
                           type="button"
                           onClick={() =>
-                            setOpenThoughtIds((prev) => ({
-                              ...prev,
-                              [item.id]: !isThoughtOpen,
-                            }))
+                            setRevealedCardIds((prev) => ({ ...prev, [item.id]: true }))
                           }
-                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                          className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
                         >
-                          <BrainCircuit className="w-3.5 h-3.5" />
-                          {isThoughtOpen ? '收起思路诊断' : '填写解题思路 · AI 诊断归类'}
+                          <Eye className="w-3.5 h-3.5" />
+                          揭晓诊断与参考答案
                         </button>
                       </div>
-                      <MathText
-                        content={item.ai_feedback}
-                        className="text-xs text-[var(--text-secondary)]"
-                      />
-                    </div>
+                    ) : (
+                      <>
+                        {blindRecallMode && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[11px]">
+                            <span className="text-[var(--text-secondary)] font-medium">
+                              回忆定级：
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {(['待巩固', '已重练', '已掌握'] as MasteryStatus[]).map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  disabled={isUpdating}
+                                  onClick={() => void handleStatusChange(item.id, st)}
+                                  className={`min-h-[30px] px-2.5 py-1 rounded-lg border font-medium whitespace-nowrap transition-colors ${
+                                    item.mastery_status === st
+                                      ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+                                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  {st === '待巩固' ? '生疏（需再练）' : st === '已重练' ? '模糊（已重练）' : '秒杀（已掌握）'}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRevealedCardIds((prev) => ({ ...prev, [item.id]: false }))
+                                }
+                                className="px-2 py-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              >
+                                重新遮住
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
-                    {/* Thought-Process Input + AI Diagnosis & Auto-Classification */}
-                    {isThoughtOpen && (
-                      <div className="p-4 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/45 space-y-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <label className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                            <BrainCircuit className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                            解题思路与错误过程（无需誊抄答案）
-                          </label>
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            提交后自动纠偏并提炼错因分类
-                          </span>
-                        </div>
-                        <textarea
-                          rows={3}
-                          value={thoughtValue}
-                          onChange={(e) =>
-                            setThoughtDrafts((prev) => ({
-                              ...prev,
-                              [item.id]: e.target.value,
-                            }))
-                          }
-                          placeholder="描述你当时是如何切入的、哪一步卡住或算错了（例如：想用洛必达但没验证 0/0 条件，或者二叉树遍历指针漏判空）..."
-                          className="w-full px-3.5 py-2.5 text-xs academic-input rounded-xl leading-relaxed"
-                        />
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-[11px] text-[var(--text-muted)]">
-                            AI 将反馈针对性思路纠正，并自动归入概念混淆 / 计算失误 / 边界遗漏等类别
-                          </span>
-                          <button
-                            type="button"
-                            disabled={isDiagnosing}
-                            onClick={() => handleDiagnoseThought(item)}
-                            className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors"
-                          >
-                            {isDiagnosing ? (
-                              <>
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                诊断与归类中...
-                              </>
-                            ) : (
-                              <>
-                                <Sparkles className="w-3.5 h-3.5" />
-                                提交思路给 AI 诊断并归类
-                              </>
-                            )}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {q && (
-                      <details className="pt-1">
-                        <summary className="text-xs font-medium text-[var(--accent-text)] cursor-pointer hover:underline select-none">
-                          展开参考答案与原题解析
-                        </summary>
-                        <div className="mt-2.5 p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-2.5 text-xs">
-                          <MathText content={q.answer} className="text-xs font-medium" />
+                        <div className="p-4 rounded-xl academic-subtle space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                              诊断与标记记录
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOpenThoughtIds((prev) => ({
+                                  ...prev,
+                                  [item.id]: !isThoughtOpen,
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                            >
+                              <BrainCircuit className="w-3.5 h-3.5" />
+                              {isThoughtOpen ? '收起思路诊断' : '填写解题思路 · AI 诊断归类'}
+                            </button>
+                          </div>
                           <MathText
-                            content={q.analysis}
+                            content={item.ai_feedback}
                             className="text-xs text-[var(--text-secondary)]"
                           />
                         </div>
-                      </details>
+
+                        {/* Thought-Process Input + AI Diagnosis & Auto-Classification */}
+                        {isThoughtOpen && (
+                          <div className="p-4 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/45 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                                <BrainCircuit className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                                解题思路与错误过程（无需誊抄答案）
+                              </label>
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                提交后自动纠偏并提炼错因分类
+                              </span>
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={thoughtValue}
+                              onChange={(e) =>
+                                setThoughtDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="描述你当时是如何切入的、哪一步卡住或算错了（例如：想用洛必达但没验证 0/0 条件，或者二叉树遍历指针漏判空）..."
+                              className="w-full px-3.5 py-2.5 text-xs academic-input rounded-xl leading-relaxed"
+                            />
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                AI 将反馈针对性思路纠正，并自动归入概念混淆 / 计算失误 / 边界遗漏等类别
+                              </span>
+                              <button
+                                type="button"
+                                disabled={isDiagnosing}
+                                onClick={() => handleDiagnoseThought(item)}
+                                className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white transition-colors"
+                              >
+                                {isDiagnosing ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    诊断与归类中...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="w-3.5 h-3.5" />
+                                    提交思路给 AI 诊断并归类
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {q && (
+                          <details className="pt-1" open={blindRecallMode && Boolean(revealedCardIds[item.id])}>
+                            <summary className="text-xs font-medium text-[var(--accent-text)] cursor-pointer hover:underline select-none">
+                              展开参考答案与原题解析
+                            </summary>
+                            <div className="mt-2.5 p-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-2.5 text-xs">
+                              <MathText content={q.answer} className="text-xs font-medium" />
+                              <MathText
+                                content={q.analysis}
+                                className="text-xs text-[var(--text-secondary)]"
+                              />
+                            </div>
+                          </details>
+                        )}
+                      </>
                     )}
                   </div>
 

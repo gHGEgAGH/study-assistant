@@ -835,6 +835,84 @@ export async function generateWithVision(params: {
   return { text, usedProvider: `${usedModel} (Vision)` };
 }
 
+export function isUnsupportedVisionError(err: unknown): boolean {
+  const msg = getErrorText(err);
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes('image_url') ||
+    lower.includes('unknown variant') ||
+    lower.includes('deserializ') ||
+    lower.includes('multimodal') ||
+    lower.includes('does not support image') ||
+    lower.includes('does not support vision') ||
+    lower.includes('not support vision') ||
+    lower.includes('unsupported modality') ||
+    lower.includes('expected a string') ||
+    /vision.*not supported|not.*multimodal/i.test(msg)
+  ) {
+    return true;
+  }
+  if (
+    msg.includes('第三方视觉模型接口调用失败 (422)') ||
+    msg.includes('第三方视觉模型接口调用失败 (404)')
+  ) {
+    return true;
+  }
+  if (
+    msg.includes('第三方视觉模型接口调用失败 (400)') &&
+    (lower.includes('image') || lower.includes('content') || lower.includes('input'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function generateJsonWithVision<T>(params: {
+  systemInstruction: string;
+  prompt: string;
+  images: Array<{ base64Data: string; mimeType: string }>;
+  provider?: ProviderChoice;
+  fastMode?: boolean;
+}): Promise<{ data: T; usedProvider: string }> {
+  const result = await generateWithVision({
+    systemInstruction: params.systemInstruction,
+    prompt: params.prompt,
+    images: params.images,
+    provider: params.provider,
+    jsonMode: true,
+    fastMode: params.fastMode,
+  });
+
+  try {
+    return {
+      data: parseJsonSafely<T>(result.text),
+      usedProvider: result.usedProvider,
+    };
+  } catch (firstErr) {
+    const repair = await generateText({
+      systemInstruction:
+        '你是严格的 JSON 修复器。只输出合法的 JSON 对象本身，不要输出任何额外文字、Markdown 代码块（```）或解释。字符串内的换行请使用 \\n，LaTeX 公式反斜杠请使用 \\\\ 转义。',
+      prompt: `请将下面内容修复并转换为严格合法的 JSON：\n\n${result.text}`,
+      provider: params.provider,
+      jsonMode: true,
+    });
+    try {
+      return {
+        data: parseJsonSafely<T>(repair.text),
+        usedProvider: result.usedProvider,
+      };
+    } catch (repairErr) {
+      const reason = repairErr instanceof Error ? repairErr.message : String(repairErr);
+      console.error('[generateJsonWithVision] JSON parse failed after repair:', {
+        firstError: firstErr instanceof Error ? firstErr.message : String(firstErr),
+        repairError: reason,
+        rawPreview: result.text.slice(0, 300),
+      });
+      throw new Error(`AI 返回的批改结果 JSON 格式异常（${reason}），请重试。`);
+    }
+  }
+}
+
 function resolveOpenAiAudioFormat(mimeType: string): string {
   const lower = (mimeType || '').toLowerCase();
   if (lower.includes('mp4') || lower.includes('m4a')) return 'mp4';
@@ -861,6 +939,7 @@ async function callOpenAICompatibleAudio(params: {
   const rootBase = cleanBase.replace(/\/chat\/completions$/, '');
   const audioFormat = resolveOpenAiAudioFormat(params.mimeType);
 
+  let chatStatus = 0;
   let chatErrMsg = '';
   let authFailed = false;
 
@@ -910,6 +989,7 @@ async function callOpenAICompatibleAudio(params: {
       return { text: text.trim(), usedModel: `${params.model} (Audio)` };
     }
 
+    chatStatus = resp.status;
     if (resp.status === 401 || resp.status === 403) {
       authFailed = true;
     }
@@ -919,7 +999,9 @@ async function callOpenAICompatibleAudio(params: {
     chatErrMsg = err instanceof Error ? err.message : String(err);
   }
 
-  // 2. Fallback to standard OpenAI /audio/transcriptions multipart endpoint (unless auth failed)
+  // 2. Try dedicated /audio/transcriptions endpoint only when LLM_AUDIO_MODEL is configured
+  //    or when chat endpoint didn't explicitly reject due to auth
+  let sttStatus = 0;
   if (!authFailed) {
     const whisperModel = params.audioModelHint || 'whisper-1';
     try {
@@ -949,6 +1031,7 @@ async function callOpenAICompatibleAudio(params: {
           usedModel: `${whisperModel} (STT)`,
         };
       }
+      sttStatus = resp.status;
       const errText = await resp.text().catch(() => '');
       chatErrMsg = `${chatErrMsg ? `${chatErrMsg}；` : ''}/audio/transcriptions (${resp.status})${
         errText ? `: ${errText.slice(0, 150)}` : ''
@@ -959,8 +1042,28 @@ async function callOpenAICompatibleAudio(params: {
     }
   }
 
+  const isUnsupportedAudio =
+    chatStatus === 422 ||
+    chatStatus === 404 ||
+    chatStatus === 400 ||
+    sttStatus === 422 ||
+    sttStatus === 404 ||
+    /unsupported|modality|audio|not found|unknown variant|deserializ/i.test(chatErrMsg);
+
+  if (isUnsupportedAudio && !params.audioModelHint) {
+    throw new Error(
+      `当前文本模型（${params.model}）不支持音频转写（接口返回 ${chatStatus || sttStatus || '422/404'}）。可直接使用手机系统键盘自带的麦克风听写功能，或在服务端独立配置 LLM_AUDIO_MODEL。`
+    );
+  }
+
+  if (isUnsupportedAudio && params.audioModelHint) {
+    throw new Error(
+      `当前音频模型（${params.model}）暂不支持该语音格式或请求返回 ${chatStatus || sttStatus || '422/404'}。可直接改用手机系统键盘自带麦克风听写，或检查 LLM_AUDIO_MODEL 配置后重试。`
+    );
+  }
+
   throw new Error(
-    `当前已配置模型（${params.model}）暂不支持直接音频转写或接口返回异常（${chatErrMsg || '未知原因'}）。请改用手机系统键盘自带麦克风听写，或配置支持音频输入的模型（LLM_AUDIO_MODEL）。`
+    `当前音频转写接口调用失败（${params.model}：${chatErrMsg || '网络异常'}）。请稍后重试，或直接使用手机系统键盘自带麦克风听写。`
   );
 }
 
@@ -973,7 +1076,7 @@ export async function transcribeAudio(params: {
   const caps = getLlmCapabilities();
   if (!caps.customReady && !caps.geminiReady) {
     throw new Error(
-      '服务器未配置可用的 AI 模型密钥（LLM_API_KEY 或 GEMINI_API_KEY），无法启用云端语音转写，请改用手机系统键盘麦克风听写或文字输入。'
+      '当前文本模型不支持音频转写且未配置独立音频模型（LLM_AUDIO_MODEL）。请直接点击输入框使用系统键盘自带的麦克风听写。'
     );
   }
 
@@ -1003,14 +1106,37 @@ export async function transcribeAudio(params: {
         prompt,
       });
     } catch (customErr) {
-      if (caps.geminiReady) {
-        console.warn(
-          `[Audio] Custom provider "${targetModel}" failed, falling back to Gemini:`,
-          getErrorText(customErr)
-        );
-      } else {
-        throw customErr instanceof Error ? customErr : new Error(getErrorText(customErr));
+      // Only fall back to Gemini if the caller chose 'auto' AND Gemini is configured;
+      // if Gemini also fails, always rethrow the clear customErr (never ask for GEMINI_API_KEY).
+      if (caps.geminiReady && params.provider !== 'openai_compatible') {
+        try {
+          const ai = getGeminiClient();
+          const { result: text, usedModel } = await runGeminiWithRetry(
+            async (model) => {
+              const response = await ai.models.generateContent({
+                model,
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: normalizedMime,
+                        data: params.base64Audio,
+                      },
+                    },
+                    { text: prompt },
+                  ],
+                },
+              });
+              return (response.text || '').trim();
+            },
+            ['gemini-3.5-transcribe', PRIMARY_GEMINI_MODEL]
+          );
+          return { text, usedModel };
+        } catch {
+          throw customErr instanceof Error ? customErr : new Error(getErrorText(customErr));
+        }
       }
+      throw customErr instanceof Error ? customErr : new Error(getErrorText(customErr));
     }
   }
 

@@ -1,5 +1,12 @@
 import { getAdminSupabase } from './supabase.ts';
-import { generateJson, generateWithVision, ProviderChoice } from './llm.ts';
+import {
+  generateJson,
+  generateJsonWithVision,
+  generateWithVision,
+  getLlmCapabilities,
+  isUnsupportedVisionError,
+  ProviderChoice,
+} from './llm.ts';
 
 export type EssayType = 'small' | 'large';
 
@@ -68,13 +75,22 @@ function clampHalfStep(val: unknown, max: number): number {
   return Math.round(clamped * 2) / 2;
 }
 
+export interface GradeEssayResult {
+  essay: Record<string, unknown>;
+  visionUsed: boolean;
+  visionDegraded: boolean;
+  visionNotice: string;
+}
+
 export async function gradeEnglishEssayWorkflow(params: {
   userId: string;
   essayType: EssayType;
   promptTitle?: string;
+  promptImageBase64?: string;
+  promptImageMimeType?: string;
   essayText: string;
   providerChoice?: ProviderChoice;
-}) {
+}): Promise<GradeEssayResult> {
   const cleanEssay = params.essayText.trim();
   if (cleanEssay.length < 15) {
     throw new Error('作文正文过短，请输入或识别至少 15 个字符的英文作文。');
@@ -148,16 +164,62 @@ ${rubricDesc}
   "overall_feedback": "3-5句总评与下次写作最优先改进建议"
 }`;
 
-  const prompt = `作文类型：${isSmall ? '考研英语一 小作文（应用文 · 满分10分）' : '考研英语一 大作文（图画/图表作文 · 满分20分）'}
-${params.promptTitle?.trim() ? `题目要求 / 图画提示：\n${params.promptTitle.trim()}\n` : '题目要求：（学生未单独填写题干，请根据作文内容推断审题立意与文体规范）\n'}
+  const cleanPromptTitle = String(params.promptTitle || '').trim();
+  const cleanImageBase64 = String(params.promptImageBase64 || '')
+    .replace(/^data:image\/[\w+.-]+;base64,/, '')
+    .trim();
+  const cleanImageMime = String(params.promptImageMimeType || 'image/jpeg').trim() || 'image/jpeg';
+  const hasPromptImage = cleanImageBase64.length > 0;
+
+  const textPrompt = `作文类型：${isSmall ? '考研英语一 小作文（应用文 · 满分10分）' : '考研英语一 大作文（图画/图表作文 · 满分20分）'}
+${cleanPromptTitle ? `题目要求 / 图画提示文字说明：\n${cleanPromptTitle}\n` : '题目要求文字说明：（未单独填写文字题干，请根据作文内容推断审题立意与文体规范）\n'}
 学生作文全文：
 ${cleanEssay}`;
 
-  const graded = await generateJson<EssayGradingJsonResult>({
-    systemInstruction,
-    prompt,
-    provider: params.providerChoice,
-  });
+  const visionPrompt = `作文类型：${isSmall ? '考研英语一 小作文（应用文 · 满分10分）' : '考研英语一 大作文（图画/图表作文 · 满分20分）'}
+${cleanPromptTitle ? `题目要求 / 图画提示文字说明：\n${cleanPromptTitle}\n` : '题目要求文字说明：（学生未填写额外文字，请直接观察所附题目原图）\n'}
+【题图审题任务】学生附带了题目原图（图画/图表或题干要求截图）。请先准确辨识图中的画面元素、人物关系、对话/图注文字或图表数据变化趋势，再对照学生作文核查：第一段图画/图表描述是否准确、中心寓意是否切题、有无漏掉关键数据或出现事实偏差，并在 content 与 format_and_prompt 分项及逐句扣分中明确体现。
+学生作文全文：
+${cleanEssay}`;
+
+  let graded: { data: EssayGradingJsonResult; usedProvider: string };
+  let visionUsed = false;
+  let visionDegraded = false;
+  let visionNotice = '';
+
+  if (hasPromptImage) {
+    try {
+      graded = await generateJsonWithVision<EssayGradingJsonResult>({
+        systemInstruction,
+        prompt: visionPrompt,
+        images: [{ base64Data: cleanImageBase64, mimeType: cleanImageMime }],
+        provider: params.providerChoice,
+      });
+      visionUsed = true;
+    } catch (visionErr) {
+      if (!isUnsupportedVisionError(visionErr)) {
+        throw visionErr;
+      }
+      const caps = getLlmCapabilities();
+      const attemptedModel =
+        params.providerChoice === 'gemini'
+          ? 'Gemini'
+          : caps.customVisionModel || caps.customTextModel || '当前文本模型';
+      visionDegraded = true;
+      visionNotice = `当前模型（${attemptedModel}）暂不支持直接读取题图，本次已自动降级为「纯文本批改模式」（得分、套话检测、逐句扣分与升格范文均已完成）。如需 AI 对照图画/图表审题，请在「题目要求」栏用文字简述图画或图表信息，或在后端配置支持多模态的 LLM_VISION_MODEL。`;
+      graded = await generateJson<EssayGradingJsonResult>({
+        systemInstruction,
+        prompt: textPrompt,
+        provider: params.providerChoice,
+      });
+    }
+  } else {
+    graded = await generateJson<EssayGradingJsonResult>({
+      systemInstruction,
+      prompt: textPrompt,
+      provider: params.providerChoice,
+    });
+  }
 
   const d = graded.data;
   const sub = d.sub_scores || ({} as EssayGradingJsonResult['sub_scores']);
@@ -213,11 +275,32 @@ ${cleanEssay}`;
       }))
     : [];
 
+  const storedPromptTitle = (() => {
+    if (!hasPromptImage) return cleanPromptTitle.slice(0, 300);
+    if (visionUsed) {
+      return (
+        cleanPromptTitle
+          ? `[已附题图审题] ${cleanPromptTitle}`
+          : '大作文图画/图表题（已附题图识图审题）'
+      ).slice(0, 300);
+    }
+    return (
+      cleanPromptTitle
+        ? `[题图降级文本批改] ${cleanPromptTitle}`
+        : '大作文图画/图表题（当前模型不支持读图，已降级批改）'
+    ).slice(0, 300);
+  })();
+
+  const rawFeedback = String(d.overall_feedback || '').trim();
+  const storedOverallFeedback = visionDegraded
+    ? `${rawFeedback}${rawFeedback ? '\n\n' : ''}[审题降级提示] 本次提交附带了题图，但当前模型不支持直接读图，已自动按纯文本模式完成批改。`
+    : rawFeedback;
+
   const admin = getAdminSupabase();
   const insertPayload = {
     user_id: params.userId,
     essay_type: params.essayType,
-    prompt_title: String(params.promptTitle || '').trim().slice(0, 300),
+    prompt_title: storedPromptTitle,
     essay_text: cleanEssay,
     score: finalScore,
     max_score: maxScore,
@@ -227,7 +310,7 @@ ${cleanEssay}`;
     sentence_deductions_json: deductions,
     grammar_fixes_json: fixes,
     polished_rewrite: String(d.polished_rewrite || '').trim(),
-    overall_feedback: String(d.overall_feedback || '').trim(),
+    overall_feedback: storedOverallFeedback,
     used_provider: graded.usedProvider,
   };
 
@@ -250,5 +333,10 @@ ${cleanEssay}`;
     throw new Error(`保存作文批改记录失败：${insErr.message}`);
   }
 
-  return savedRow;
+  return {
+    essay: savedRow as Record<string, unknown>,
+    visionUsed,
+    visionDegraded,
+    visionNotice,
+  };
 }

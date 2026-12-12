@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   EyeOff,
@@ -13,8 +14,10 @@ import {
   ListChecks,
   Loader2,
   Minus,
+  Pause,
   Pencil,
   PenLine,
+  Play,
   Plus,
   Printer,
   RotateCcw,
@@ -244,11 +247,27 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [markNotice, setMarkNotice] = useState('');
   const [markError, setMarkError] = useState('');
 
+  // Mock-exam timer & instant objective MCQ self-check
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [mcqChecked, setMcqChecked] = useState(false);
+
   useEffect(() => {
     setEditingTitle(false);
     setTitleDraft(activeExam?.title || '');
     setTitleError('');
+    setTimerRunning(false);
+    setElapsedSeconds(0);
+    setMcqChecked(false);
   }, [activeExam?.id, activeExam?.title]);
+
+  useEffect(() => {
+    if (!timerRunning) return;
+    const id = window.setInterval(() => {
+      setElapsedSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [timerRunning]);
 
   useEffect(() => {
     setBatchSelectedExamIds((prev) => prev.filter((id) => exams.some((e) => e.id === id)));
@@ -283,6 +302,42 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     () => activeQuestions.reduce((sum, q) => sum + (q.score_points || 0), 0),
     [activeQuestions]
   );
+
+  const mcqEvalSummary = useMemo(() => {
+    const objectiveQuestions = activeQuestions.filter(
+      (q) => Array.isArray(q.options_json) && q.options_json.length > 0
+    );
+    const answered = objectiveQuestions.filter((q) => selectedPracticeOptions[q.id] !== undefined);
+    const wrongIds: string[] = [];
+    let correctCount = 0;
+    let earnedPoints = 0;
+
+    for (const q of answered) {
+      const selIdx = selectedPracticeOptions[q.id];
+      const selLetter = OPTION_LETTERS[selIdx] || '';
+      const rawAns = String(q.answer || '').trim();
+      const letterMatch = rawAns.match(/^([A-F])\b/i) || rawAns.match(/\b([A-F])\b/i);
+      const expectedLetter = letterMatch ? letterMatch[1].toUpperCase() : '';
+      const optText = stripOptionPrefix(q.options_json?.[selIdx] || '').toLowerCase();
+      const isCorrect = expectedLetter
+        ? selLetter === expectedLetter
+        : optText.includes(rawAns.toLowerCase()) || rawAns.toLowerCase().includes(optText);
+      if (isCorrect) {
+        correctCount += 1;
+        earnedPoints += Number(q.score_points) || 0;
+      } else {
+        wrongIds.push(q.id);
+      }
+    }
+
+    return {
+      totalObjective: objectiveQuestions.length,
+      answeredCount: answered.length,
+      correctCount,
+      earnedPoints,
+      wrongIds,
+    };
+  }, [activeQuestions, selectedPracticeOptions]);
 
   const toggleMaterial = (id: string) => {
     setSelectedMaterialIds((prev) =>
@@ -1482,6 +1537,119 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   <span>作答批改</span>
                 </button>
               )}
+
+              {/* Mock Exam Timer + Instant Objective Self-Check */}
+              <div className="col-span-2 sm:col-span-1 flex flex-wrap items-center gap-1.5 sm:ml-auto">
+                <div className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-xs font-mono tabular-nums">
+                  <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                  <span className="text-[var(--text-primary)] font-semibold">
+                    {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:
+                    {String(elapsedSeconds % 60).padStart(2, '0')}
+                  </span>
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    /{activeExam.duration_min}m
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTimerRunning((r) => !r)}
+                    aria-label={timerRunning ? '暂停计时' : '开始计时'}
+                    className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--accent-text)]"
+                  >
+                    {timerRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  </button>
+                  {elapsedSeconds > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTimerRunning(false);
+                        setElapsedSeconds(0);
+                      }}
+                      aria-label="重置计时"
+                      className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+
+                {mcqEvalSummary.totalObjective > 0 && (
+                  <button
+                    type="button"
+                    disabled={mcqEvalSummary.answeredCount === 0}
+                    onClick={() => {
+                      setMcqChecked((v) => !v);
+                      setTimerRunning(false);
+                    }}
+                    className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-45 ${
+                      mcqChecked
+                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {mcqChecked
+                        ? '收起客观核对'
+                        : `核对选择题 (${mcqEvalSummary.answeredCount}/${mcqEvalSummary.totalObjective})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeExam && mcqChecked && mcqEvalSummary.answeredCount > 0 && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/8 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  客观题即时核对：已作答 <strong>{mcqEvalSummary.answeredCount}</strong> 题，答对{' '}
+                  <strong className="text-emerald-700 dark:text-emerald-300">
+                    {mcqEvalSummary.correctCount}
+                  </strong>{' '}
+                  题（获{' '}
+                  <strong className="font-mono">{mcqEvalSummary.earnedPoints}</strong> 分）
+                </span>
+              </div>
+              {mcqEvalSummary.wrongIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={markingWrongs}
+                  onClick={async () => {
+                    if (!activeExam) return;
+                    setMarkingWrongs(true);
+                    setMarkError('');
+                    try {
+                      const res = await apiFetch<{ addedCount: number; skippedCount: number }>(
+                        '/api/wrong-questions/bulk-from-exam',
+                        token,
+                        {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            examId: activeExam.id,
+                            questionIds: mcqEvalSummary.wrongIds,
+                            errorReason: '客观题模考自测错选',
+                          }),
+                        }
+                      );
+                      setMarkNotice(
+                        `已将本次做错的 ${res.addedCount} 道选择题免填答案写入错题本${
+                          res.skippedCount > 0 ? `（${res.skippedCount} 道已在错题本中）` : ''
+                        }。`
+                      );
+                      await onMarkedWrongQuestions?.();
+                    } catch (err) {
+                      setMarkError(err instanceof Error ? err.message : '导入错题本失败');
+                    } finally {
+                      setMarkingWrongs(false);
+                    }
+                  }}
+                  className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  将错选 {mcqEvalSummary.wrongIds.length} 题入错题本
+                </button>
+              )}
             </div>
           )}
 
@@ -1753,22 +1921,40 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                                   const isSelected = selectedIdx === idx;
                                   const letter = OPTION_LETTERS[idx] || String(idx + 1);
                                   const cleanOpt = stripOptionPrefix(opt);
+                                  const rawAns = String(q.answer || '').trim();
+                                  const ansMatch =
+                                    rawAns.match(/^([A-F])\b/i) || rawAns.match(/\b([A-F])\b/i);
+                                  const expectedLetter = ansMatch ? ansMatch[1].toUpperCase() : '';
+                                  const isRightOption = expectedLetter
+                                    ? letter === expectedLetter
+                                    : cleanOpt.toLowerCase().includes(rawAns.toLowerCase());
+                                  const showMcqFeedback = mcqChecked && selectedIdx !== undefined;
+                                  const stateClass = showMcqFeedback
+                                    ? isRightOption
+                                      ? 'border-emerald-500 bg-emerald-500/12 ring-1 ring-emerald-500/30'
+                                      : isSelected
+                                      ? 'border-red-500 bg-red-500/12 ring-1 ring-red-500/30'
+                                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] opacity-75'
+                                    : isSelected
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30 shadow-xs'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)]';
+
                                   return (
                                     <button
                                       key={idx}
                                       type="button"
                                       onClick={() => handleToggleOption(q.id, idx)}
                                       aria-pressed={isSelected}
-                                      className={`pdf-clean-option group text-left px-3.5 py-2.5 rounded-xl border transition-all flex items-start gap-2.5 print:border-0 print:bg-transparent print:p-0 print:ring-0 print:shadow-none print:rounded-none print:gap-1.5 ${
-                                        isSelected
-                                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/30 shadow-xs'
-                                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)]'
-                                      }`}
+                                      className={`pdf-clean-option group text-left px-3.5 py-2.5 rounded-xl border transition-all flex items-start gap-2.5 print:border-0 print:bg-transparent print:p-0 print:ring-0 print:shadow-none print:rounded-none print:gap-1.5 ${stateClass}`}
                                     >
                                       {/* Screen interactive badge */}
                                       <span
                                         className={`no-print w-5 h-5 rounded-md text-[11px] font-mono font-semibold flex items-center justify-center shrink-0 mt-0.5 transition-colors ${
-                                          isSelected
+                                          showMcqFeedback && isRightOption
+                                            ? 'bg-emerald-600 text-white'
+                                            : showMcqFeedback && isSelected && !isRightOption
+                                            ? 'bg-red-600 text-white'
+                                            : isSelected
                                             ? 'bg-[var(--accent)] text-white'
                                             : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] group-hover:text-[var(--accent-text)]'
                                         }`}

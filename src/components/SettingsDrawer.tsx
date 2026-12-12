@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   BookmarkCheck,
   Check,
   Copy,
+  Database,
   Download,
   Image as ImageIcon,
   ImagePlus,
@@ -16,6 +17,7 @@ import {
   Smartphone,
   Sparkles,
   Sun,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -90,6 +92,78 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   const [copiedManifest, setCopiedManifest] = useState(false);
   const [iconError, setIconError] = useState('');
   const [iconNotice, setIconNotice] = useState('');
+
+  // Supabase 500MB storage audit & cleanup
+  const [storageStats, setStorageStats] = useState<{
+    freeQuotaMb: number;
+    estimatedUsedMb: number;
+    usagePercent: number;
+    breakdown: Array<{
+      key: string;
+      label: string;
+      count: number;
+      subLabel: string;
+      estimatedKb: number;
+    }>;
+    cleanable: {
+      finishedJobCount: number;
+      draftCount: number;
+    };
+  } | null>(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [cleaningScope, setCleaningScope] = useState<string | null>(null);
+  const [storageNotice, setStorageNotice] = useState('');
+
+  const loadStorageStats = useCallback(async () => {
+    if (!token || !open) return;
+    setLoadingStorage(true);
+    try {
+      const res = await apiFetch<{
+        freeQuotaMb: number;
+        estimatedUsedMb: number;
+        usagePercent: number;
+        breakdown: Array<{
+          key: string;
+          label: string;
+          count: number;
+          subLabel: string;
+          estimatedKb: number;
+        }>;
+        cleanable: {
+          finishedJobCount: number;
+          draftCount: number;
+        };
+      }>('/api/storage/stats', token);
+      setStorageStats(res);
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingStorage(false);
+    }
+  }, [token, open]);
+
+  useEffect(() => {
+    if (open) {
+      void loadStorageStats();
+    }
+  }, [open, loadStorageStats]);
+
+  const handleCleanup = async (scope: 'jobs_and_drafts') => {
+    setCleaningScope(scope);
+    setStorageNotice('');
+    try {
+      const res = await apiFetch<{ message: string }>('/api/storage/cleanup', token, {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      });
+      setStorageNotice(res.message || '清理完成');
+      await loadStorageStats();
+    } catch (err) {
+      setStorageNotice(err instanceof Error ? err.message : '清理失败');
+    } finally {
+      setCleaningScope(null);
+    }
+  };
 
   if (!open) return null;
 
@@ -714,7 +788,95 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
           </section>
 
-          {/* Section 5: Render Free-Tier Cold Start & External Keep-Alive Guidance */}
+          {/* Section 5: Supabase 500MB Storage Audit & Safe Cleanup */}
+          <section className="space-y-3 pt-4 border-t border-[var(--border-subtle)]">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                数据库容量守护（Supabase 500MB 免费上限）
+              </h3>
+              <button
+                type="button"
+                disabled={loadingStorage}
+                onClick={() => void loadStorageStats()}
+                className="text-[11px] text-[var(--accent-text)] hover:underline inline-flex items-center gap-1"
+              >
+                {loadingStorage && <Loader2 className="w-3 h-3 animate-spin" />}
+                刷新体检
+              </button>
+            </div>
+
+            {storageStats ? (
+              <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] space-y-3 text-xs">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[var(--text-secondary)]">
+                      当前估算占用：<strong className="text-[var(--text-primary)]">{storageStats.estimatedUsedMb} MB</strong> / {storageStats.freeQuotaMb} MB
+                    </span>
+                    <span className="font-mono font-semibold text-[var(--accent-text)]">
+                      {storageStats.usagePercent}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        storageStats.usagePercent > 80 ? 'bg-amber-500' : 'bg-[var(--accent)]'
+                      }`}
+                      style={{ width: `${Math.max(2, storageStats.usagePercent)}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  {storageStats.breakdown.map((item) => (
+                    <div
+                      key={item.key}
+                      className="p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] space-y-0.5"
+                    >
+                      <div className="font-medium text-[var(--text-primary)] truncate">
+                        {item.label}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)] truncate">
+                        {item.subLabel} · ~{item.estimatedKb} KB
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5 pt-1">
+                  <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    临时缓存清理（试卷与错题均完全保留，由您自行决定删留）：
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(cleaningScope)}
+                      onClick={() => void handleCleanup('jobs_and_drafts')}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] text-[var(--text-primary)] inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                    >
+                      {cleaningScope === 'jobs_and_drafts' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3 h-3 text-[var(--text-muted)]" />
+                      )}
+                      清理旧任务/草稿 ({storageStats.cleanable.finishedJobCount + storageStats.cleanable.draftCount})
+                    </button>
+                  </div>
+                  {storageNotice && (
+                    <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-700 dark:text-emerald-300">
+                      {storageNotice}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)]">
+                正在读取各表容量分布...
+              </div>
+            )}
+          </section>
+
+          {/* Section 6: Render Free-Tier Cold Start & External Keep-Alive Guidance */}
           <section className="space-y-2.5 pt-4 border-t border-[var(--border-subtle)]">
             <h3 className="text-xs font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
               <Server className="w-3.5 h-3.5 text-[var(--accent-text)]" />

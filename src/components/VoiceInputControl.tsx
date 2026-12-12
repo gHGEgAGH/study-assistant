@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2, Mic, MicOff, RefreshCw, Square, Volume2 } from 'lucide-react';
+import { Keyboard, Loader2, Mic, MicOff, RefreshCw, Square, Volume2 } from 'lucide-react';
 
 interface SpeechRecognitionAlternativeLike {
   transcript?: string;
@@ -121,6 +121,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
   const [livePreview, setLivePreview] = useState('');
   const [statusNote, setStatusNote] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [textModelUnsupported, setTextModelUnsupported] = useState(false);
   const [canRetryBlob, setCanRetryBlob] = useState(false);
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
@@ -193,6 +194,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
       setStatus('transcribing');
       setStatusNote('正在上传语音并识别公式/术语...');
       setErrorMsg('');
+      setTextModelUnsupported(false);
 
       try {
         const dataUrl = await blobToDataUrl(blob);
@@ -209,9 +211,22 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
             providerChoice,
           }),
         });
-        const data = (await resp.json()) as { text?: string; error?: string };
+        const data = (await resp.json()) as {
+          text?: string;
+          error?: string;
+          errorCode?: string;
+        };
         if (!resp.ok) {
-          throw new Error(data.error || '云端语音转写失败');
+          const msg = data.error || '云端语音转写失败';
+          if (
+            resp.status === 422 ||
+            resp.status === 404 ||
+            data.errorCode === 'AUDIO_UNSUPPORTED_TEXT_MODEL' ||
+            msg.includes('不支持音频转写')
+          ) {
+            setTextModelUnsupported(true);
+          }
+          throw new Error(msg);
         }
         const text = (data.text || '').trim();
         if (!text) {
@@ -225,6 +240,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
         setStatus('idle');
         setStatusNote('已将语音转写追加至输入框');
         setCanRetryBlob(false);
+        setTextModelUnsupported(false);
         lastAudioBlobRef.current = null;
       } catch (err) {
         setStatus('error');
@@ -661,8 +677,26 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
       )}
 
       {errorMsg && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 space-y-1.5">
-          <p>{errorMsg}</p>
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-2 ${
+            textModelUnsupported
+              ? 'border-sky-500/30 bg-sky-500/8 text-[var(--text-primary)]'
+              : 'border-amber-200 bg-amber-50/80 text-amber-900'
+          }`}
+        >
+          <p className="font-medium leading-relaxed">{errorMsg}</p>
+
+          {/* Clear System-Keyboard Dictation Guide so users never mistake model capability for a broken mic */}
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 space-y-1 text-[11px] text-[var(--text-secondary)]">
+            <div className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+              <Keyboard className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+              <span>推荐直接用「系统键盘听写」（本地极速免等待，非软件故障）</span>
+            </div>
+            <p className="leading-relaxed">
+              1. 点击下方文字输入框呼出手机键盘；2. 点击键盘右下角/工具栏上的「麦克风」图标（iOS 原生听写、搜狗/讯飞/微信输入法均支持），说出题目或卡壳点即可秒速上屏。
+            </p>
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             {canRetryBlob && lastAudioBlobRef.current && (
               <button
@@ -671,10 +705,10 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
                   const last = lastAudioBlobRef.current;
                   if (last) void transcribeAudioBlob(last.blob, last.mimeType);
                 }}
-                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className="w-3 h-3" />
-                重试转写上次录音
+                重试云端转写
               </button>
             )}
             {engine === 'speech' && hasMediaRecorder && (
@@ -683,9 +717,10 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
                 onClick={() => {
                   setEngine('record');
                   setErrorMsg('');
+                  setTextModelUnsupported(false);
                   void startMediaRecording();
                 }}
-                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Mic className="w-3 h-3" />
                 改用录音转写
@@ -697,9 +732,10 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
                 onClick={() => {
                   setEngine('speech');
                   setErrorMsg('');
+                  setTextModelUnsupported(false);
                   startSpeechRecognition();
                 }}
-                className="min-h-[32px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Mic className="w-3 h-3" />
                 切到浏览器实时听写
@@ -708,14 +744,11 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
             <button
               type="button"
               onClick={handleToggleMic}
-              className="min-h-[32px] px-2.5 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="min-h-[34px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className="w-3 h-3" />
               重新收音
             </button>
-            <span className="text-[11px] text-amber-700">
-              提示：若在手机端/套壳 App 内受限，也可直接点击输入框调起系统输入法麦克风听写。
-            </span>
           </div>
         </div>
       )}

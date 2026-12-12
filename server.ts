@@ -1166,6 +1166,70 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/wrong-questions/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的错题记录 ID。' });
+        return;
+      }
+
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+
+      const { data: target, error: findErr } = await admin
+        .from('wrong_questions')
+        .select('id, question_id, user_image_path')
+        .eq('id', id)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (findErr) throw new Error(findErr.message);
+      if (!target) {
+        res.status(404).json({ error: '未找到该错题记录或已被删除。' });
+        return;
+      }
+
+      const { error: delErr } = await admin
+        .from('wrong_questions')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', userId);
+
+      if (delErr) throw new Error(delErr.message);
+
+      if (target.user_image_path) {
+        await admin.storage.from('kaoyan-uploads').remove([target.user_image_path]).catch(() => {});
+      }
+
+      // Clean up orphaned question row if it came from a manual-wrong container exam
+      if (target.question_id) {
+        const { data: qRow } = await admin
+          .from('questions')
+          .select('id, exam_id, exams(units)')
+          .eq('id', target.question_id)
+          .eq('user_id', userId)
+          .maybeSingle();
+        const examUnits = (qRow?.exams as { units?: string } | null)?.units;
+        if (qRow && examUnits === '手动录入') {
+          try {
+            await admin
+              .from('questions')
+              .delete()
+              .eq('id', qRow.id)
+              .eq('user_id', userId);
+          } catch {
+            // Non-blocking orphan cleanup
+          }
+        }
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '删除错题失败' });
+    }
+  });
+
   // Helper: Diagnose student's thought process & auto-classify error category
   async function diagnoseWrongThought(params: {
     subject: '数学一' | '英语一' | '408';
@@ -1758,6 +1822,55 @@ ${params.thoughtProcess}
 
       const admin = getAdminSupabase();
 
+      // Deduplicate identical manual wrong stems within the same subject to save DB rows/storage
+      const normStem = cleanStem.replace(/\s+/g, '').toLowerCase();
+      const { data: existingWrongs } = await admin
+        .from('wrong_questions')
+        .select('id, error_reason, mastery_status, ai_feedback, questions(id, stem)')
+        .eq('user_id', req.authUser!.id)
+        .eq('subject', subj)
+        .order('created_at', { ascending: false })
+        .limit(80);
+
+      const matchedDup = (existingWrongs || []).find((w) => {
+        const st = String((w.questions as { stem?: string } | null)?.stem || '')
+          .replace(/\s+/g, '')
+          .toLowerCase();
+        return Boolean(st) && st === normStem;
+      });
+
+      if (matchedDup) {
+        const { data: updatedDup, error: dupErr } = await admin
+          .from('wrong_questions')
+          .update({
+            mastery_status: '待巩固',
+            error_reason: cleanReason,
+            ai_feedback: cleanThought ? aiFeedbackBlock : matchedDup.ai_feedback,
+            ...(cleanThought ? { thought_process: cleanThought } : {}),
+          })
+          .eq('id', matchedDup.id)
+          .eq('user_id', req.authUser!.id)
+          .select('*, questions(id, exam_id, q_num, q_type, knowledge_point, difficulty, stem, options_json, answer, analysis)')
+          .single();
+
+        if (!dupErr && updatedDup) {
+          await upsertWeakPoint({
+            userId: req.authUser!.id,
+            subject: subj,
+            subModule: cleanUnit,
+            knowledgePoint: cleanKnowledge,
+            pitfallNote: diagnosisPitfall,
+            deltaMastery: -5,
+          });
+          res.json({
+            wrongQuestion: updatedDup,
+            question: updatedDup.questions,
+            deduplicated: true,
+          });
+          return;
+        }
+      }
+
       // Lazily find or create a container exam for manual wrong-book entries (no SQL schema migration required)
       const containerTitle = `手动录入错题集（${subj}）`;
       let { data: containerExam } = await admin
@@ -2292,11 +2405,15 @@ ${params.thoughtProcess}
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '语音转写失败';
-      const status =
-        msg.includes('未配置可用的 AI 模型密钥') || msg.includes('暂不支持直接音频转写')
-          ? 422
-          : 500;
-      res.status(status).json({ error: msg });
+      const isUnsupported =
+        msg.includes('不支持音频转写') ||
+        msg.includes('暂不支持该语音格式') ||
+        msg.includes('未配置独立音频模型');
+      const status = isUnsupported ? 422 : 500;
+      res.status(status).json({
+        error: msg,
+        errorCode: isUnsupported ? 'AUDIO_UNSUPPORTED_TEXT_MODEL' : 'AUDIO_TRANSCRIBE_ERROR',
+      });
     }
   });
 
@@ -2871,9 +2988,18 @@ ${params.thoughtProcess}
 
   app.post('/api/essays/grade', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { essayType, promptTitle, essayText, providerChoice } = req.body as {
+      const {
+        essayType,
+        promptTitle,
+        promptImageBase64,
+        promptImageMimeType,
+        essayText,
+        providerChoice,
+      } = req.body as {
         essayType?: string;
         promptTitle?: string;
+        promptImageBase64?: string;
+        promptImageMimeType?: string;
         essayText?: string;
         providerChoice?: unknown;
       };
@@ -2893,15 +3019,36 @@ ${params.thoughtProcess}
         return;
       }
 
-      const record = await gradeEnglishEssayWorkflow({
+      const cleanPromptImg =
+        typeof promptImageBase64 === 'string'
+          ? promptImageBase64.replace(/^data:image\/[\w+.-]+;base64,/, '').trim()
+          : '';
+      if (cleanPromptImg.length > 3 * 1024 * 1024) {
+        res.status(400).json({ error: '题图体积过大，请裁切压缩后再提交（建议不超过 2MB）。' });
+        return;
+      }
+      const allowedMime = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      const cleanPromptMime =
+        typeof promptImageMimeType === 'string' && allowedMime.has(promptImageMimeType)
+          ? promptImageMimeType
+          : 'image/jpeg';
+
+      const result = await gradeEnglishEssayWorkflow({
         userId: req.authUser!.id,
         essayType,
         promptTitle: typeof promptTitle === 'string' ? promptTitle : '',
+        promptImageBase64: cleanPromptImg || undefined,
+        promptImageMimeType: cleanPromptImg ? cleanPromptMime : undefined,
         essayText: cleanText,
         providerChoice: sanitizeProvider(providerChoice),
       });
 
-      res.json({ essay: record });
+      res.json({
+        essay: result.essay,
+        visionUsed: result.visionUsed,
+        visionDegraded: result.visionDegraded,
+        visionNotice: result.visionNotice,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '英语一作文批改失败';
       const status = msg.includes('essay_gradings') ? 503 : 500;
@@ -3302,6 +3449,170 @@ ${params.thoughtProcess}
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '删除历年真题失败' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Supabase 500MB Free-Tier Storage Audit & Safe Cleanup
+  // ---------------------------------------------------------------------------
+  app.get('/api/storage/stats', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+
+      const [
+        materialsRes,
+        chunksRes,
+        examsRes,
+        questionsRes,
+        wrongsRes,
+        weakRes,
+        jobsRes,
+        draftsRes,
+        essaysRes,
+        reviewsRes,
+        pastRes,
+      ] = await Promise.all([
+        admin.from('materials').select('id, char_count', { count: 'exact' }).eq('user_id', userId),
+        admin.from('material_chunks').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('exams').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('questions').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('wrong_questions').select('id, mastery_status').eq('user_id', userId),
+        admin.from('weak_points').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('background_jobs').select('id, status').eq('user_id', userId),
+        admin.from('grading_drafts').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('essay_gradings').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('targeted_reviews').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        admin.from('past_exam_papers').select('id, char_count').eq('user_id', userId),
+      ]);
+
+      const materialChars = (materialsRes.data || []).reduce(
+        (sum, r) => sum + (Number(r.char_count) || 0),
+        0
+      );
+      const pastExamChars = (pastRes.data || []).reduce(
+        (sum, r) => sum + (Number(r.char_count) || 0),
+        0
+      );
+
+      const materialCount = materialsRes.count ?? (materialsRes.data?.length || 0);
+      const chunkCount = chunksRes.count ?? 0;
+      const examCount = examsRes.count ?? 0;
+      const questionCount = questionsRes.count ?? 0;
+      const wrongList = wrongsRes.data || [];
+      const masteredWrongCount = wrongList.filter((w) => w.mastery_status === '已掌握').length;
+      const weakCount = weakRes.count ?? 0;
+      const jobList = jobsRes.data || [];
+      const finishedJobCount = jobList.filter((j) => j.status !== 'running').length;
+      const draftCount = draftsRes.count ?? 0;
+      const essayCount = essaysRes.error ? 0 : essaysRes.count ?? 0;
+      const reviewCount = reviewsRes.error ? 0 : reviewsRes.count ?? 0;
+      const pastCount = pastRes.error ? 0 : pastRes.data?.length || 0;
+
+      // Conservative UTF-8 + PostgreSQL row/index overhead estimate (bytes)
+      const estMaterialBytes = materialChars * 2.2 + chunkCount * 420 + materialCount * 512;
+      const estPastBytes = pastExamChars * 2.2 + pastCount * 768;
+      const estExamBytes = examCount * 1536 + questionCount * 1800;
+      const estWrongBytes = wrongList.length * 1600 + weakCount * 640;
+      const estArchiveBytes = essayCount * 5500 + reviewCount * 6500;
+      const estTempBytes = jobList.length * 2400 + draftCount * 4096;
+
+      const totalEstimatedBytes = Math.round(
+        estMaterialBytes + estPastBytes + estExamBytes + estWrongBytes + estArchiveBytes + estTempBytes
+      );
+
+      res.json({
+        freeQuotaMb: 500,
+        estimatedUsedMb: Number((totalEstimatedBytes / (1024 * 1024)).toFixed(2)),
+        usagePercent: Math.min(
+          100,
+          Number(((totalEstimatedBytes / (500 * 1024 * 1024)) * 100).toFixed(2))
+        ),
+        breakdown: [
+          {
+            key: 'materials',
+            label: '教辅资料与知识切片',
+            count: chunkCount,
+            subLabel: `${materialCount} 本 / ${chunkCount} 条切片`,
+            estimatedKb: Math.round(estMaterialBytes / 1024),
+          },
+          {
+            key: 'past_exams',
+            label: '近二十年历年真题库',
+            count: pastCount,
+            subLabel: `${pastCount} 套真题`,
+            estimatedKb: Math.round(estPastBytes / 1024),
+          },
+          {
+            key: 'exams',
+            label: '模拟试卷与试题明细',
+            count: examCount,
+            subLabel: `${examCount} 套试卷 / ${questionCount} 题`,
+            estimatedKb: Math.round(estExamBytes / 1024),
+          },
+          {
+            key: 'wrongs',
+            label: '错题本与薄弱点记忆',
+            count: wrongList.length,
+            subLabel: `${wrongList.length} 题（其中已掌握 ${masteredWrongCount} 题）`,
+            estimatedKb: Math.round(estWrongBytes / 1024),
+          },
+          {
+            key: 'archives',
+            label: '作文批改与串讲归档',
+            count: essayCount + reviewCount,
+            subLabel: `${essayCount} 篇作文 / ${reviewCount} 条串讲`,
+            estimatedKb: Math.round(estArchiveBytes / 1024),
+          },
+          {
+            key: 'temp',
+            label: '后台任务记录与暂存草稿',
+            count: finishedJobCount + draftCount,
+            subLabel: `${finishedJobCount} 条历史任务 / ${draftCount} 份草稿`,
+            estimatedKb: Math.round(estTempBytes / 1024),
+          },
+        ],
+        cleanable: {
+          finishedJobCount,
+          draftCount,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '统计数据库空间失败' });
+    }
+  });
+
+  app.post('/api/storage/cleanup', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { scope } = req.body as { scope?: string };
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+
+      if (scope === 'jobs_and_drafts') {
+        const { data: deletedJobs } = await admin
+          .from('background_jobs')
+          .delete()
+          .eq('user_id', userId)
+          .neq('status', 'running')
+          .select('id');
+
+        const { data: deletedDrafts } = await admin
+          .from('grading_drafts')
+          .delete()
+          .eq('user_id', userId)
+          .select('id');
+
+        res.json({
+          ok: true,
+          removedCount: (deletedJobs?.length || 0) + (deletedDrafts?.length || 0),
+          message: `已清理 ${deletedJobs?.length || 0} 条历史异步任务记录与 ${deletedDrafts?.length || 0} 份作答草稿。`,
+        });
+        return;
+      }
+
+      res.status(400).json({ error: '无效的清理范围参数（仅支持清理临时任务与草稿）。' });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '执行数据库瘦身失败' });
     }
   });
 
