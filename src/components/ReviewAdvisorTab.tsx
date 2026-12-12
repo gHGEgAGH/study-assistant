@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -26,6 +26,7 @@ import {
   ProviderChoice,
   PublicConfig,
   Subject,
+  SubjectConfig,
   TargetedReviewArchiveRecord,
   TargetedReviewPayload,
   TargetedReviewVerifyResponse,
@@ -40,6 +41,7 @@ import { VoiceInputControl } from './VoiceInputControl';
 interface ReviewAdvisorTabProps {
   token: string;
   config: PublicConfig;
+  subjects: SubjectConfig[];
   weakPoints: WeakPointRecord[];
   targetedReviews: TargetedReviewArchiveRecord[];
   advisorTask: GlobalAdvisorTask | null;
@@ -59,7 +61,6 @@ interface ReviewAdvisorTabProps {
 }
 
 const ADVISOR_DRAFT_KEY = 'day_in_day_out_advisor_draft_v1';
-const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 function readAdvisorDraft(): {
@@ -83,6 +84,7 @@ function readAdvisorDraft(): {
 export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   token,
   config,
+  subjects,
   weakPoints,
   targetedReviews,
   advisorTask,
@@ -100,10 +102,34 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   onDeleteTargetedReview,
   onVerificationSuccess,
 }) => {
+  const enabledSubjectNames = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    return (active.length > 0 ? active : subjects).map((s) => s.name);
+  }, [subjects]);
+
+  const archiveSubjects = useMemo<Array<'全部' | Subject>>(() => {
+    const extra = targetedReviews
+      .map((r) => r.subject)
+      .filter((s) => s && !enabledSubjectNames.includes(s));
+    return ['全部', ...Array.from(new Set([...enabledSubjectNames, ...extra]))];
+  }, [enabledSubjectNames, targetedReviews]);
+
   const initialDraft = useRef(readAdvisorDraft());
-  const [subject, setSubject] = useState<Subject>(initialDraft.current.subject || '数学一');
+  const [subject, setSubject] = useState<Subject>(() => {
+    const draftSubj = initialDraft.current.subject;
+    if (draftSubj && enabledSubjectNames.includes(draftSubj)) return draftSubj;
+    return enabledSubjectNames[0] || '数学一';
+  });
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [usePastExams, setUsePastExams] = useState(false);
+
+  useEffect(() => {
+    if (enabledSubjectNames.length > 0 && !enabledSubjectNames.includes(subject)) {
+      setSubject(enabledSubjectNames[0]);
+      setSelectedWeakIds([]);
+      setSelectedQuizOptions({});
+    }
+  }, [enabledSubjectNames, subject]);
 
   // Left: External problem, image cropper & draft states
   const [problemText, setProblemText] = useState(initialDraft.current.problemText || '');
@@ -448,8 +474,8 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     <div className="space-y-6">
       {/* Subject Top Switcher */}
       <div className="academic-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
-          {SUBJECTS.map((s) => (
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
+          {enabledSubjectNames.map((s) => (
             <button
               key={s}
               type="button"
@@ -1068,8 +1094,8 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl text-xs">
-              {(['全部', ...SUBJECTS] as const).map((s) => (
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl text-xs">
+              {archiveSubjects.map((s) => (
                 <button
                   key={s}
                   type="button"

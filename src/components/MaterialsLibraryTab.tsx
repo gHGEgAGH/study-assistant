@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -21,8 +21,10 @@ import {
   PublicConfig,
   StudyMaterial,
   Subject,
+  SubjectConfig,
 } from '../types';
 import { apiFetch } from '../lib/api';
+import { getSubjectColorStyle, resolveSubjectConfig } from '../lib/subjects';
 import { MathText } from './MathText';
 
 export interface UploadQueueItem {
@@ -58,6 +60,7 @@ export interface StagedUploadFileInput {
 interface MaterialsLibraryTabProps {
   token: string;
   config: PublicConfig;
+  subjects: SubjectConfig[];
   materials: StudyMaterial[];
   uploadState: GlobalUploadState;
   onStartUpload: (params: {
@@ -75,14 +78,6 @@ interface MaterialsLibraryTabProps {
   onOpenSettings?: () => void;
 }
 
-const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
-
-const MODULE_SUBTAGS: Record<Subject, string[]> = {
-  '数学一': ['全书综合', '高等数学', '线性代数', '概率论与数理统计'],
-  '英语一': ['全书综合', '考研词汇与长难句', '阅读理解', '完形与新题型', '考研写作'],
-  '408': ['全书综合', '数据结构', '计算机组成原理', '操作系统', '计算机网络'],
-};
-
 interface StagedFileDraft {
   id: string;
   file: File;
@@ -93,57 +88,91 @@ interface StagedFileDraft {
 
 function guessModuleFromFilename(
   fileName: string,
+  subjects: SubjectConfig[],
   fallbackSubject: Subject,
   fallbackChapter: string
 ): { subject: Subject; subModule: string } {
   const lower = fileName.toLowerCase();
-  if (/数据结构/.test(fileName)) return { subject: '408', subModule: '数据结构' };
-  if (/计组|组成原理/.test(fileName)) return { subject: '408', subModule: '计算机组成原理' };
-  if (/操作系统/.test(fileName) || /\bos\b/.test(lower)) return { subject: '408', subModule: '操作系统' };
-  if (/计网|计算机网络/.test(fileName)) return { subject: '408', subModule: '计算机网络' };
-  if (/408|王道/.test(fileName)) return { subject: '408', subModule: '全书综合' };
+  const active = subjects.filter((s) => s.enabled);
+  const pool = active.length > 0 ? active : subjects;
 
-  if (/高数|高等数学|微积分/.test(fileName)) return { subject: '数学一', subModule: '高等数学' };
-  if (/线代|线性代数/.test(fileName)) return { subject: '数学一', subModule: '线性代数' };
-  if (/概率|数理统计/.test(fileName)) return { subject: '数学一', subModule: '概率论与数理统计' };
-  if (/数学一|数一|张宇|汤家凤|李永乐|武忠祥|1000题|880|660/.test(fileName)) {
-    return { subject: '数学一', subModule: '全书综合' };
+  const findByCat = (cats: string[]): SubjectConfig | undefined =>
+    pool.find((s) => cats.includes(s.category));
+
+  // Custom major exact match or keyword match first (e.g., 机械原理 / 自控原理)
+  for (const s of pool) {
+    if (s.category === 'custom_major' && fileName.includes(s.name)) {
+      const matchedSub = s.subModules.find(
+        (sub) => sub !== '全书综合' && fileName.includes(sub.slice(0, 4))
+      );
+      return { subject: s.name, subModule: matchedSub || s.subModules[0] || '全书综合' };
+    }
+  }
+  const mechSubject = pool.find((s) => /机械原理|机原/.test(s.name));
+  if (mechSubject && /机械原理|机原|自由度|轮系|凸轮|四杆|飞轮|齿轮/.test(fileName)) {
+    return { subject: mechSubject.name, subModule: mechSubject.subModules[0] || '全书综合' };
   }
 
-  if (/长难句|词汇|单词|红宝书|恋练/.test(fileName)) {
-    return { subject: '英语一', subModule: '考研词汇与长难句' };
+  const cs408 = findByCat(['cs408']);
+  if (cs408) {
+    if (/数据结构/.test(fileName)) return { subject: cs408.name, subModule: '数据结构' };
+    if (/计组|组成原理/.test(fileName)) return { subject: cs408.name, subModule: '计算机组成原理' };
+    if (/操作系统/.test(fileName) || /\bos\b/.test(lower)) return { subject: cs408.name, subModule: '操作系统' };
+    if (/计网|计算机网络/.test(fileName)) return { subject: cs408.name, subModule: '计算机网络' };
+    if (/408|王道/.test(fileName)) return { subject: cs408.name, subModule: '全书综合' };
   }
-  if (/阅读/.test(fileName)) return { subject: '英语一', subModule: '阅读理解' };
-  if (/完形|新题型|翻译/.test(fileName)) return { subject: '英语一', subModule: '完形与新题型' };
-  if (/作文|写作/.test(fileName)) return { subject: '英语一', subModule: '考研写作' };
-  if (/英语|黄皮书|真题英语/.test(fileName)) return { subject: '英语一', subModule: '全书综合' };
+
+  const mathWithProb = findByCat(['math1', 'math3']);
+  const anyMath = findByCat(['math2', 'math1', 'math3']);
+  if (/数学二|数二/.test(fileName)) {
+    const m2 = findByCat(['math2']) || anyMath;
+    if (m2) return { subject: m2.name, subModule: '全书综合' };
+  }
+  if (/数学三|数三/.test(fileName)) {
+    const m3 = findByCat(['math3']) || anyMath;
+    if (m3) return { subject: m3.name, subModule: '全书综合' };
+  }
+  if (anyMath) {
+    if (/高数|高等数学|微积分/.test(fileName)) {
+      return {
+        subject: anyMath.name,
+        subModule: anyMath.subModules.find((m) => /高数|微积分/.test(m)) || '高等数学',
+      };
+    }
+    if (/线代|线性代数/.test(fileName)) {
+      return { subject: anyMath.name, subModule: '线性代数' };
+    }
+    if (/概率|数理统计/.test(fileName) && mathWithProb) {
+      return { subject: mathWithProb.name, subModule: '概率论与数理统计' };
+    }
+    if (/数学|数一|张宇|汤家凤|李永乐|武忠祥|1000题|880|660/.test(fileName)) {
+      return { subject: anyMath.name, subModule: '全书综合' };
+    }
+  }
+
+  const eng = findByCat(['english2', 'english1']);
+  if (eng) {
+    if (/长难句|词汇|单词|红宝书|恋练/.test(fileName)) {
+      return { subject: eng.name, subModule: '考研词汇与长难句' };
+    }
+    if (/阅读/.test(fileName)) return { subject: eng.name, subModule: '阅读理解' };
+    if (/完形|新题型|翻译/.test(fileName)) return { subject: eng.name, subModule: '完形与新题型' };
+    if (/作文|写作/.test(fileName)) {
+      return {
+        subject: eng.name,
+        subModule: eng.subModules.find((m) => /写作/.test(m)) || '考研写作',
+      };
+    }
+    if (/英语|黄皮书|真题英语/.test(fileName)) {
+      return { subject: eng.name, subModule: '全书综合' };
+    }
+  }
 
   return {
     subject: fallbackSubject,
     subModule: fallbackChapter.trim() || '全书综合',
   };
 }
-
-const SUBJECT_STYLES: Record<
-  Subject,
-  { badge: string; bar: string; iconText: string }
-> = {
-  '数学一': {
-    badge: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25',
-    bar: 'bg-indigo-600 dark:bg-indigo-400',
-    iconText: 'text-indigo-600 dark:text-indigo-400',
-  },
-  '英语一': {
-    badge: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
-    bar: 'bg-emerald-600 dark:bg-emerald-400',
-    iconText: 'text-emerald-600 dark:text-emerald-400',
-  },
-  '408': {
-    badge: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25',
-    bar: 'bg-amber-600 dark:bg-amber-400',
-    iconText: 'text-amber-600 dark:text-amber-400',
-  },
-};
 
 const INCREMENTAL_SQL = `ALTER TABLE public.materials ADD COLUMN IF NOT EXISTS book_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE public.materials ADD COLUMN IF NOT EXISTS char_count INTEGER NOT NULL DEFAULT 0;
@@ -182,6 +211,7 @@ function estimateTextStorage(charCount: number, chunkCount: number): string {
 export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   token,
   config,
+  subjects,
   materials,
   uploadState,
   onStartUpload,
@@ -196,8 +226,20 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
 
+  const enabledSubjects = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    return active.length > 0 ? active : subjects;
+  }, [subjects]);
+
+  const enabledSubjectNames = useMemo(
+    () => enabledSubjects.map((s) => s.name),
+    [enabledSubjects]
+  );
+
   // Upload form state (upload execution & progress live in App.tsx so tab switches never cancel)
-  const [uploadSubject, setUploadSubject] = useState<Subject>('数学一');
+  const [uploadSubject, setUploadSubject] = useState<Subject>(
+    () => enabledSubjectNames[0] || '数学一'
+  );
   const [bookName, setBookName] = useState('');
   const [defaultChapter, setDefaultChapter] = useState('全书综合');
   const [pageRange, setPageRange] = useState('');
@@ -205,6 +247,12 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   const [skipOcr, setSkipOcr] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [stagedFiles, setStagedFiles] = useState<StagedFileDraft[]>([]);
+
+  useEffect(() => {
+    if (enabledSubjectNames.length > 0 && !enabledSubjectNames.includes(uploadSubject)) {
+      setUploadSubject(enabledSubjectNames[0]);
+    }
+  }, [enabledSubjectNames, uploadSubject]);
 
   const uploading = uploadState.uploading;
   const uploadProgress = uploadState.progress;
@@ -234,18 +282,24 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   const [deleting, setDeleting] = useState(false);
 
   const groupedMaterials = useMemo(() => {
-    const map: Record<Subject, StudyMaterial[]> = {
-      '数学一': [],
-      '英语一': [],
-      '408': [],
-    };
+    const map: Record<string, StudyMaterial[]> = {};
+    for (const s of enabledSubjectNames) {
+      map[s] = [];
+    }
     for (const mat of materials) {
-      if (mat && map[mat.subject]) {
-        map[mat.subject].push(mat);
-      }
+      if (!mat || !mat.subject) continue;
+      if (!map[mat.subject]) map[mat.subject] = [];
+      map[mat.subject].push(mat);
     }
     return map;
-  }, [materials]);
+  }, [materials, enabledSubjectNames]);
+
+  const displaySubjectGroups = useMemo(() => {
+    const extra = materials
+      .map((m) => m.subject)
+      .filter((s) => s && !enabledSubjectNames.includes(s));
+    return Array.from(new Set([...enabledSubjectNames, ...extra]));
+  }, [enabledSubjectNames, materials]);
 
   const totals = useMemo(() => {
     let chunks = 0;
@@ -313,7 +367,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
     onClearUploadFeedback();
 
     const drafts: StagedFileDraft[] = supported.map((file, idx) => {
-      const guessed = guessModuleFromFilename(file.name, uploadSubject, defaultChapter);
+      const guessed = guessModuleFromFilename(file.name, subjects, uploadSubject, defaultChapter);
       const baseBookName =
         supported.length === 1 && stagedFiles.length === 0 && bookName.trim()
           ? bookName.trim()
@@ -618,7 +672,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                 disabled={uploading}
                 className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
               >
-                {SUBJECTS.map((s) => (
+                {enabledSubjectNames.map((s) => (
                   <option key={s} value={s}>
                     {s}
                   </option>
@@ -815,8 +869,11 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
 
               <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
                 {stagedFiles.map((draft) => {
-                  const subOptions = MODULE_SUBTAGS[draft.subject];
+                  const subOptions = resolveSubjectConfig(draft.subject, subjects).subModules;
                   const isCustomSub = !subOptions.includes(draft.subModule);
+                  const selectableSubjects = enabledSubjectNames.includes(draft.subject)
+                    ? enabledSubjectNames
+                    : [draft.subject, ...enabledSubjectNames];
                   return (
                     <div
                       key={draft.id}
@@ -856,13 +913,14 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                           value={draft.subject}
                           onChange={(e) => {
                             const nextSubj = e.target.value as Subject;
+                            const nextSubs = resolveSubjectConfig(nextSubj, subjects).subModules;
                             setStagedFiles((prev) =>
                               prev.map((it) =>
                                 it.id === draft.id
                                   ? {
                                       ...it,
                                       subject: nextSubj,
-                                      subModule: MODULE_SUBTAGS[nextSubj][0],
+                                      subModule: nextSubs[0] || '全书综合',
                                     }
                                   : it
                               )
@@ -870,7 +928,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                           }}
                           className="px-2.5 py-1.5 text-xs academic-input rounded-lg"
                         >
-                          {SUBJECTS.map((s) => (
+                          {selectableSubjects.map((s) => (
                             <option key={s} value={s}>
                               {s}
                             </option>
@@ -1096,7 +1154,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                   教辅纯文本知识库尚无资料
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)] leading-[1.75]">
-                  在左侧导入你的考研数学、英语或 408 电子教辅后，文档会在浏览器本地完成解析并按章节切分入库，供阶段出卷与查漏补缺精准检索。
+                  在左侧导入你的各科电子教辅后，文档会在浏览器本地完成解析并按章节切分入库，供阶段出卷与查漏补缺按考纲精准检索。
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -1130,11 +1188,11 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
               </div>
             </div>
           ) : (
-            SUBJECTS.map((subj) => {
-              const list = groupedMaterials[subj];
+            displaySubjectGroups.map((subj) => {
+              const list = groupedMaterials[subj] || [];
               const subjChars = list.reduce((s, m) => s + (m.char_count || 0), 0);
               const subjChunks = list.reduce((s, m) => s + (m.chunk_count || 0), 0);
-              const style = SUBJECT_STYLES[subj];
+              const style = getSubjectColorStyle(subj, subjects);
 
               return (
                 <div

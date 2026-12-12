@@ -25,6 +25,7 @@ import {
   ProviderChoice,
   PublicConfig,
   Subject,
+  SubjectConfig,
 } from '../types';
 import { apiFetch } from '../lib/api';
 import { extractDocumentInBrowser } from '../lib/docParser';
@@ -40,21 +41,34 @@ import { MathText } from './MathText';
 interface PastExamsTabProps {
   token: string;
   config: PublicConfig;
+  subjects: SubjectConfig[];
   onGoToExamTab?: () => void;
 }
 
-const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
 const RECENT_YEARS = Array.from({ length: 22 }, (_, idx) => 2026 - idx);
 
 export const PastExamsTab: React.FC<PastExamsTabProps> = ({
   token,
   config,
+  subjects,
   onGoToExamTab,
 }) => {
-  const [subject, setSubject] = useState<Subject>('数学一');
+  const enabledSubjectNames = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    return (active.length > 0 ? active : subjects).map((s) => s.name);
+  }, [subjects]);
+
+  const [subject, setSubject] = useState<Subject>(() => enabledSubjectNames[0] || '数学一');
   const [filterYear, setFilterYear] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [papers, setPapers] = useState<PastExamPaperRecord[]>([]);
+
+  useEffect(() => {
+    if (enabledSubjectNames.length > 0 && !enabledSubjectNames.includes(subject)) {
+      setSubject(enabledSubjectNames[0]);
+      setConfirmDeleteId(null);
+    }
+  }, [enabledSubjectNames, subject]);
   const [loading, setLoading] = useState(false);
   const [tableMissing, setTableMissing] = useState(false);
   const [activePaperId, setActivePaperId] = useState<string | null>(null);
@@ -539,8 +553,8 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
 
         {/* Subject Tabs + Year Filter + Keyword Search */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
-            {SUBJECTS.map((subj) => (
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+            {enabledSubjectNames.map((subj) => (
               <button
                 key={subj}
                 type="button"

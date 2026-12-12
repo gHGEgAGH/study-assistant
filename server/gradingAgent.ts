@@ -5,6 +5,8 @@ import {
   parseJsonSafely,
   ProviderChoice,
 } from './llm.ts';
+import { resolveSubjectConfig } from '../src/lib/subjects.ts';
+import type { SubjectConfig } from '../src/types.ts';
 
 interface GradingPayload {
   score: number;
@@ -19,7 +21,7 @@ interface GradingPayload {
 
 export async function upsertWeakPoint(params: {
   userId: string;
-  subject: '数学一' | '英语一' | '408';
+  subject: string;
   subModule: string;
   knowledgePoint: string;
   pitfallNote: string;
@@ -83,6 +85,7 @@ export async function upsertWeakPoint(params: {
 export async function gradeAnswerWorkflow(params: {
   userId: string;
   questionId: string;
+  subjectConfigs?: SubjectConfig[];
   answerText?: string;
   imageBase64?: string;
   mimeType?: string;
@@ -103,22 +106,25 @@ export async function gradeAnswerWorkflow(params: {
 
   const examInfo = (
     question as unknown as {
-      exams: { subject: '数学一' | '英语一' | '408'; units: string };
+      exams: { subject: string; units: string };
     }
   ).exams;
   const maxScore = Number(question.score_points) || 10;
+  const subjectCfg = resolveSubjectConfig(examInfo.subject, params.subjectConfigs);
+  const subModuleExamples =
+    subjectCfg.subModules.filter((m) => m !== '全书综合').join(' / ') || '核心章节';
 
   const systemInstruction = `你是考研【${examInfo.subject}】阅卷组资深批改老师。
 请对照原题干、标准答案与采分点，对学生的作答过程进行逐步骤客观判分与精准纠错。
-数学公式请用 LaTeX $...$ 包裹。
+数学/工科公式请用 LaTeX $...$ 包裹，代码请使用 Markdown 代码块。
 必须严格返回合法 JSON：
 {
   "score": 6.5,
   "is_full_score": false,
   "recognized_work": "学生关键作答内容摘要",
   "step_feedback": "逐步骤批改详情（指出哪一步正确、哪一步开始出错及扣分依据）",
-  "error_reason": "概念混淆 | 计算失误 | 审题偏差 | 代码边界遗漏 | 步骤缺失 | 答题完整",
-  "sub_module": "所属子模块（如：高等数学 / 线性代数 / 数据结构 / 阅读理解）",
+  "error_reason": "概念混淆 | 计算失误 | 审题偏差 | 边界遗漏 | 步骤缺失 | 答题完整",
+  "sub_module": "所属子模块（优先从：${subModuleExamples} 中选最匹配项）",
   "knowledge_point": "核心考点名称",
   "pitfall_note": "一句话精炼避坑笔记（给未来复习看）"
 }`;

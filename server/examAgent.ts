@@ -3,13 +3,15 @@ import { generateJson, ProviderChoice } from './llm.ts';
 import { rankRelevantChunks, ChunkRow } from './rag.ts';
 import { searchKaoyanRefs, WebReferenceItem } from './webSearch.ts';
 import {
-  FULL_BOOK_SCOPE_DESC,
-  SUBJECT_QUESTION_SPECS,
   QuestionTypeSpec,
   clampQuestionCounts,
   computeSmartQuestionCounts,
+  getFullBookScopeDesc,
+  getQuestionSpecsForSubject,
   sumQuestionCounts,
 } from '../src/lib/examBlueprint.ts';
+import { isChunkOutOfSyllabus, resolveSubjectConfig } from '../src/lib/subjects.ts';
+import type { SubjectCategory, SubjectConfig } from '../src/types.ts';
 
 export interface GeneratedQuestionItem {
   q_num: number;
@@ -38,11 +40,11 @@ interface TypeAllocationTask {
 }
 
 function buildGenerationBatches(
-  subject: '数学一' | '英语一' | '408',
+  category: SubjectCategory,
   tasks: TypeAllocationTask[]
 ): TypeAllocationTask[][] {
   const batches: TypeAllocationTask[][] = [];
-  const maxBatchItems = subject === '英语一' ? 2 : 10;
+  const maxBatchItems = category === 'english1' || category === 'english2' ? 2 : 10;
 
   let currentBatch: TypeAllocationTask[] = [];
   let currentCount = 0;
@@ -75,24 +77,29 @@ function buildGenerationBatches(
   return batches;
 }
 
-function mapQuestionTypeKey(subject: '数学一' | '英语一' | '408', qTypeRaw: string): string {
+function mapQuestionTypeKey(category: SubjectCategory, qTypeRaw: string): string {
   const t = (qTypeRaw || '').toLowerCase();
-  if (subject === '数学一') {
+  if (category === 'math1' || category === 'math2' || category === 'math3') {
     if (t.includes('选择')) return 'choice';
     if (t.includes('填空')) return 'fill';
     return 'essay';
   }
-  if (subject === '408') {
+  if (category === 'cs408') {
     if (t.includes('选择') || t.includes('单选')) return 'choice';
     return 'essay';
   }
-  if (t.includes('完形') || t.includes('完型')) return 'cloze';
-  if (t.includes('阅读')) return 'reading';
-  if (t.includes('新题型')) return 'new_type';
-  if (t.includes('翻译') || t.includes('英译汉')) return 'translation';
-  if (t.includes('小作文') || t.includes('应用文')) return 'small_writing';
-  if (t.includes('大作文') || t.includes('图画')) return 'large_writing';
-  return 'reading';
+  if (category === 'english1' || category === 'english2') {
+    if (t.includes('完形') || t.includes('完型')) return 'cloze';
+    if (t.includes('阅读')) return 'reading';
+    if (t.includes('新题型')) return 'new_type';
+    if (t.includes('翻译') || t.includes('英译汉')) return 'translation';
+    if (t.includes('小作文') || t.includes('应用文')) return 'small_writing';
+    if (t.includes('大作文') || t.includes('图画') || t.includes('图表')) return 'large_writing';
+    return 'reading';
+  }
+  if (t.includes('选择') || t.includes('判断') || t.includes('单选')) return 'choice';
+  if (t.includes('填空') || t.includes('简答') || t.includes('名词解释')) return 'fill';
+  return 'essay';
 }
 
 function sampleDiverseBookChunks(rows: ChunkRow[], maxChunks = 16): ChunkRow[] {
@@ -126,7 +133,7 @@ async function insertExamRowWithFallback(
   payload: {
     user_id: string;
     title: string;
-    subject: '数学一' | '英语一' | '408';
+    subject: string;
     units: string;
     mode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
     difficulty: string;
@@ -136,7 +143,7 @@ async function insertExamRowWithFallback(
   }
 ) {
   let res = await admin.from('exams').insert(payload).select().single();
-  if (res.error && /check|mode/i.test(res.error.message)) {
+  if (res.error && /check|mode/i.test(res.error.message) && !/subject/i.test(res.error.message)) {
     const fallbackMode =
       payload.mode === '错题回顾'
         ? '错题重练'
@@ -157,9 +164,57 @@ async function insertExamRowWithFallback(
   return res.data;
 }
 
+function buildFullBookSpec(cfg: SubjectConfig): string {
+  const mods = cfg.subModules.filter((m) => m !== '全书综合');
+  switch (cfg.category) {
+    case 'math1':
+      return '【全书考核 · 真题对标要求】请覆盖高等数学（约60%）、线性代数（约20%）、概率论与数理统计（约20%）全书重点章节，严格对标历年考研数学一真题的命题深度、计算量与压轴综合度，注重复合函数、积分/微分方程、中值定理、曲线曲面积分、矩阵特征值/二次型与数理统计综合应用。';
+    case 'math2':
+      return '【全书考核 · 数学二考纲铁律】请覆盖高等数学（约78%）与线性代数（约22%）核心章节，严格对标历年考研数学二真题难度与物理/几何应用深度。⚠️严禁出现概率论与数理统计、三重积分、曲线曲面积分、无穷级数、空间解析几何与向量代数等数一专属超纲考点！';
+    case 'math3':
+      return '【全书考核 · 数学三真题对标要求】请覆盖微积分（约60%，含经济应用如边际、弹性与利润最值）、线性代数（约20%）、概率论与数理统计（约20%），严禁出现曲面积分、傅里叶级数与空间向量代数等超纲内容。';
+    case 'cs408':
+      return '【全书考核 · 真题对标要求】请均匀覆盖数据结构（约30%）、计算机组成原理（约30%）、操作系统（约23%）、计算机网络（约17%）整本教材核心章节，严格对标 408 统考真题难度，重点考查算法最优复杂度设计、指令流水线/Cache映射/虚存转换、PV同步与页面置换、TCP拥塞控制与路由协议等硬核真题风格考点。';
+    case 'english1':
+      return '【全书考核 · 英语一真题对标要求】严格对标近年考研英语一真题学术阅读难度、长难句密度、干扰项逻辑（Part A/B）、5句划线英译汉（10分）与图画大作文（20分）命题立意，全面检验词汇语法、篇章逻辑与写作输出能力。';
+    case 'english2':
+      return '【全书考核 · 英语二真题对标要求】严格对标近年考研英语二真题风格：Part A 阅读偏向经济、职场、社会生活与科普应用；Part B 为多项对应或小标题匹配；Part C 为约 150 词整段英译汉（15 分）；大作文为柱状图/饼图/折线图/表格图表作文（15 分）。';
+    default:
+      return `【全书考核 · ${cfg.name}真题对标要求】请均匀覆盖 ${
+        mods.length > 0 ? mods.join('、') : '全部核心章节'
+      }，严格对标专业课考研真题深度，兼顾概念辨析、原理简答与核心计算/综合分析大题。${
+        cfg.syllabusNotes ? `\n考纲重点与范围提示：${cfg.syllabusNotes}` : ''
+      }`;
+  }
+}
+
+function buildSubjectRules(cfg: SubjectConfig): string {
+  switch (cfg.category) {
+    case 'math1':
+      return '数学一涵盖高等数学、线性代数、概率论与数理统计。所有数学符号、上下标、积分、极限、矩阵请严格使用 LaTeX（行内 $...$，独立公式 $$...$$）。务必确保题设严谨、极限存在条件成立、计算结果精确无误。';
+    case 'math2':
+      return '【考研数学二考纲严格约束】仅考查高等数学（一元/多元微积分、二重积分、常微分方程）与线性代数（约占22%）。绝对禁止出现任何超纲考点：严禁概率论与数理统计、随机变量/分布/期望方差、三重积分、第一/二类曲线曲面积分、格林/高斯/斯托克斯公式、无穷级数/幂级数/傅里叶级数、空间解析几何与向量代数。所有公式使用 LaTeX（$...$ / $$...$$），计算精准无误。';
+    case 'math3':
+      return '【考研数学三考纲严格约束】涵盖微积分（可结合边际分析/弹性等经济应用）、线性代数、概率论与数理统计；严禁出现曲线曲面积分、傅里叶级数、空间向量代数与欧拉方程。所有公式使用 LaTeX（$...$ / $$...$$）。';
+    case 'cs408':
+      return '408涵盖数据结构、计算机组成原理、操作系统、计算机网络。涉及算法设计或代码跟踪时，使用标准 C/C++ 代码块（```cpp ... ```），并给出时间复杂度与空间复杂度分析；涉及二进制/地址转换/PV操作/TCP状态时请确保数值精确。';
+    case 'english1':
+      return '英语一涵盖完形填空、阅读理解、新题型、5句划线翻译（10分）与小作文/图画大作文（20分）。阅读与新题型需给出贴合考研英语一风格的学术短文与长难句剖析，解析中需逐项分析干扰项设置逻辑。';
+    case 'english2':
+      return '英语二涵盖完形填空、阅读理解、新题型（多项对应/小标题）、150词整段英译汉（15分）、小作文与图表大作文（15分，stem 需提供清晰的文字版统计图表数据）。解析中需突出英语二的段落结构、句意衔接与得分要点。';
+    default:
+      return `【${cfg.name}专业课命题规范】请依据已入库教辅资料、真题风格与大纲要点出题（覆盖子模块：${
+        cfg.subModules.filter((m) => m !== '全书综合').join('、') || '核心原理与综合应用'
+      }）。涉及计算推导、物理量单位或力学/电路/工程公式时使用规范 LaTeX（$...$ / $$...$$），涉及程序代码时使用标准 Markdown 代码块，并给出清晰分步采分点。${
+        cfg.syllabusNotes ? `\n考纲与重点约束：${cfg.syllabusNotes}` : ''
+      }`;
+  }
+}
+
 export async function generateExamWorkflow(params: {
   userId: string;
-  subject: '数学一' | '英语一' | '408';
+  subject: string;
+  subjectConfigs?: SubjectConfig[];
   units: string;
   materialIds?: string[];
   durationMin: number;
@@ -179,6 +234,7 @@ export async function generateExamWorkflow(params: {
 }) {
   const admin = getAdminSupabase();
   params.onProgress?.({ stageIndex: 0, stageLabel: '检索本地教辅与考纲资料...', pct: 15 });
+  const subjectCfg = resolveSubjectConfig(params.subject, params.subjectConfigs);
   const effectiveDifficulty: '基础' | '强化' | '真题' =
     params.mode === '全书考核' ? '真题' : params.difficulty;
 
@@ -187,18 +243,27 @@ export async function generateExamWorkflow(params: {
   // ---------------------------------------------------------------------------
   let effectiveCounts: Record<string, number>;
   if (params.allocationMode === 'custom' && params.questionCounts) {
-    effectiveCounts = clampQuestionCounts(params.subject, params.questionCounts);
+    effectiveCounts = clampQuestionCounts(
+      params.subject,
+      params.questionCounts,
+      params.subjectConfigs
+    );
     if (sumQuestionCounts(effectiveCounts) <= 0) {
       throw new Error('自定义题型时请至少保留 1 道题（或切换为智能生成题量）。');
     }
   } else if (params.questionCounts && sumQuestionCounts(params.questionCounts) > 0) {
-    effectiveCounts = clampQuestionCounts(params.subject, params.questionCounts);
+    effectiveCounts = clampQuestionCounts(
+      params.subject,
+      params.questionCounts,
+      params.subjectConfigs
+    );
   } else {
     effectiveCounts = computeSmartQuestionCounts({
       subject: params.subject,
       durationMin: params.durationMin,
       mode: params.mode,
       units: params.units,
+      subjectConfigs: params.subjectConfigs,
     });
   }
 
@@ -214,18 +279,13 @@ export async function generateExamWorkflow(params: {
     trimmedUnits === '全书范围（默认全书）';
   let resolvedUnits =
     params.mode === '全书考核'
-      ? FULL_BOOK_SCOPE_DESC[params.subject]
+      ? getFullBookScopeDesc(params.subject, params.subjectConfigs)
       : isFullLibraryScope
       ? '全书（已入库全部内容）'
       : trimmedUnits;
 
   if (params.mode === '全书考核') {
-    const fullBookSpec =
-      params.subject === '数学一'
-        ? '【全书考核 · 真题对标要求】请覆盖高等数学（约60%）、线性代数（约20%）、概率论与数理统计（约20%）全书重点章节，严格对标历年考研数学一真题的命题深度、计算量与压轴综合度，注重复合函数、积分/微分方程、中值定理、矩阵特征值/二次型与数理统计综合应用。'
-        : params.subject === '408'
-        ? '【全书考核 · 真题对标要求】请均匀覆盖数据结构（约30%）、计算机组成原理（约30%）、操作系统（约23%）、计算机网络（约17%）整本教材核心章节，严格对标 408 统考真题难度，重点考查算法最优复杂度设计、指令流水线/Cache映射/虚存转换、PV同步与页面置换、TCP拥塞控制与路由协议等硬核真题风格考点。'
-        : '【全书考核 · 真题对标要求】严格对标近年考研英语一真题学术阅读难度、长难句密度、干扰项逻辑与图画作文命题立意，全面检验词汇语法、篇章逻辑与写作输出能力。';
+    const fullBookSpec = buildFullBookSpec(subjectCfg);
     reviewGuidance = `${reviewGuidance ? `${reviewGuidance}\n\n` : ''}${fullBookSpec}`;
   }
 
@@ -280,7 +340,7 @@ export async function generateExamWorkflow(params: {
           const typeMatched: typeof uniqueRows = [];
           for (const row of uniqueRows) {
             const q = row.questions as { q_type?: string };
-            const key = mapQuestionTypeKey(params.subject, q?.q_type || '');
+            const key = mapQuestionTypeKey(subjectCfg.category, q?.q_type || '');
             if ((remainingByKey[key] || 0) > 0) {
               typeMatched.push(row);
               remainingByKey[key] -= 1;
@@ -410,7 +470,9 @@ export async function generateExamWorkflow(params: {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const rawChunks = (chunkRows || []) as ChunkRow[];
+  const rawChunks = ((chunkRows || []) as ChunkRow[]).filter(
+    (c) => !isChunkOutOfSyllabus(c, subjectCfg.category, resolvedUnits)
+  );
   const relevantChunks = isFullLibraryScope
     ? sampleDiverseBookChunks(rawChunks, 16)
     : rankRelevantChunks(
@@ -470,19 +532,14 @@ export async function generateExamWorkflow(params: {
     }
   }
 
-  const subjectRules =
-    params.subject === '数学一'
-      ? '数学一涵盖高等数学、线性代数、概率论与数理统计。所有数学符号、上下标、积分、极限、矩阵请严格使用 LaTeX（行内 $...$，独立公式 $$...$$）。务必确保题设严谨、极限存在条件成立、计算结果精确无误。'
-      : params.subject === '408'
-      ? '408涵盖数据结构、计算机组成原理、操作系统、计算机网络。涉及算法设计或代码跟踪时，使用标准 C/C++ 代码块（```cpp ... ```），并给出时间复杂度与空间复杂度分析；涉及二进制/地址转换/PV操作/TCP状态时请确保数值精确。'
-      : '英语一涵盖完形填空、阅读理解、新题型、翻译与大小作文。阅读与新题型需给出贴合考研英语一风格的学术短文与长难句剖析，解析中需逐项分析干扰项设置逻辑。';
+  const subjectRules = buildSubjectRules(subjectCfg);
 
-  const specs = SUBJECT_QUESTION_SPECS[params.subject];
+  const specs = getQuestionSpecsForSubject(params.subject, params.subjectConfigs);
   const tasks: TypeAllocationTask[] = specs
     .map((spec) => ({ spec, count: effectiveCounts[spec.key] || 0 }))
     .filter((t) => t.count > 0);
 
-  const batches = buildGenerationBatches(params.subject, tasks);
+  const batches = buildGenerationBatches(subjectCfg.category, tasks);
   const allQuestions: GeneratedQuestionItem[] = [];
   let examTitle = '';
   let checklist: Array<{ topic: string; requirement: string }> = [];
@@ -572,8 +629,15 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
     if (!usedProviderName) usedProviderName = generated.usedProvider;
     let batchPayload = generated.data;
 
+    const shouldVerifyStem =
+      subjectCfg.category === 'math1' ||
+      subjectCfg.category === 'math2' ||
+      subjectCfg.category === 'math3' ||
+      subjectCfg.category === 'cs408' ||
+      subjectCfg.category === 'custom_major';
+
     if (
-      (params.subject === '数学一' || params.subject === '408') &&
+      shouldVerifyStem &&
       Array.isArray(batchPayload.questions) &&
       batchPayload.questions.length > 0
     ) {
@@ -582,14 +646,19 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
         stageIndex: 2,
         stageLabel:
           batches.length > 1
-            ? `正在审题并验算第 ${bIdx + 1}/${batches.length} 批公式与代码...`
-            : '正在逐题审题并验算公式与代码...',
+            ? `正在审题并验算第 ${bIdx + 1}/${batches.length} 批公式、考纲与解答...`
+            : '正在逐题审题并验算公式、考纲与解答...',
         pct: verifyPct,
       });
       try {
+        const extraVerifyRule =
+          subjectCfg.category === 'math2'
+            ? '特别核查：本题不得涉及概率论/数理统计、三重积分、曲线曲面积分、无穷级数或空间向量代数；若误出超纲题，必须立刻替换为合法数二考点同题型题目！'
+            : subjectCfg.category === 'math3'
+            ? '特别核查：本题不得涉及曲面积分、傅里叶级数或空间向量代数。'
+            : '';
         const verified = await generateJson<GeneratedExamPayload>({
-          systemInstruction:
-            '你是严谨的考研试卷审题与验算专家。请逐题验算数学推导、边界条件、C/C++代码指针逻辑与选择题选项唯一性。若发现某题计算错误、多解或选项与答案不一致，请直接修正该题并保持 JSON 结构与题目数量完全不变；若无误则原样返回 JSON。',
+          systemInstruction: `你是严谨的考研试卷审题与验算专家。请逐题验算数学/专业课推导、边界条件、公式单位、代码逻辑与选择题选项唯一性。${extraVerifyRule}若发现某题计算错误、超纲、多解或选项与答案不一致，请直接修正该题并保持 JSON 结构与题目数量完全不变；若无误则原样返回 JSON。`,
           prompt: `请审题并验算以下试卷批次 JSON（科目：${params.subject}）：\n${JSON.stringify(batchPayload)}`,
           provider: params.providerChoice,
         });

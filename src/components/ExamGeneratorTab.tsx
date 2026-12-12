@@ -39,14 +39,15 @@ import {
   ReviewStrategy,
   StudyMaterial,
   Subject,
+  SubjectConfig,
   WrongQuestionRecord,
 } from '../types';
 import { apiFetch } from '../lib/api';
 import {
-  FULL_BOOK_SCOPE_DESC,
-  SUBJECT_QUESTION_SPECS,
   clampQuestionCounts,
   computeSmartQuestionCounts,
+  getFullBookScopeDesc,
+  getQuestionSpecsForSubject,
   getRealExamFullCounts,
   sumQuestionCounts,
 } from '../lib/examBlueprint';
@@ -55,6 +56,7 @@ import { MathText } from './MathText';
 interface ExamGeneratorTabProps {
   token: string;
   config: PublicConfig;
+  subjects: SubjectConfig[];
   materials: StudyMaterial[];
   wrongQuestions: WrongQuestionRecord[];
   exams: ExamRecord[];
@@ -79,7 +81,6 @@ interface ExamGeneratorTabProps {
   onGoToGrader?: () => void;
 }
 
-const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
 const EXAM_MODES: Array<{ id: ExamMode; label: string }> = [
   { id: '单元测验', label: '单元测验' },
   { id: '错题回顾', label: '错题回顾' },
@@ -179,6 +180,7 @@ function groupQuestionsIntoSections(questions: QuestionRecord[]): ExamSection[] 
 export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   token,
   config,
+  subjects,
   materials,
   wrongQuestions,
   exams,
@@ -201,8 +203,13 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 }) => {
   const paperRef = useRef<HTMLElement>(null);
 
+  const enabledSubjectNames = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    return (active.length > 0 ? active : subjects).map((s) => s.name);
+  }, [subjects]);
+
   // Exam Generation States
-  const [subject, setSubject] = useState<Subject>('数学一');
+  const [subject, setSubject] = useState<Subject>(() => enabledSubjectNames[0] || '数学一');
   const [units, setUnits] = useState('');
   const [selectedMaterialIds, setSelectedMaterialIds] = useState<string[]>([]);
   const [mode, setMode] = useState<ExamMode>('单元测验');
@@ -210,7 +217,12 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [durationMin, setDurationMin] = useState(90);
   const [allocationMode, setAllocationMode] = useState<'auto' | 'custom'>('auto');
   const [customCounts, setCustomCounts] = useState<Record<string, number>>(() =>
-    computeSmartQuestionCounts({ subject: '数学一', durationMin: 90, mode: '单元测验' })
+    computeSmartQuestionCounts({
+      subject: enabledSubjectNames[0] || '数学一',
+      durationMin: 90,
+      mode: '单元测验',
+      subjectConfigs: subjects,
+    })
   );
   const [reviewStrategy, setReviewStrategy] = useState<ReviewStrategy>('original');
   const [selectedWrongIds, setSelectedWrongIds] = useState<string[]>([]);
@@ -273,21 +285,42 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     setBatchSelectedExamIds((prev) => prev.filter((id) => exams.some((e) => e.id === id)));
   }, [exams]);
 
+  useEffect(() => {
+    if (enabledSubjectNames.length > 0 && !enabledSubjectNames.includes(subject)) {
+      const nextSubj = enabledSubjectNames[0];
+      setSubject(nextSubj);
+      setSelectedMaterialIds([]);
+      setSelectedWrongIds([]);
+      setCustomCounts(
+        computeSmartQuestionCounts({
+          subject: nextSubj,
+          durationMin,
+          mode,
+          units,
+          subjectConfigs: subjects,
+        })
+      );
+    }
+  }, [enabledSubjectNames, subject, durationMin, mode, units, subjects]);
+
   const generating = examGenTask?.status === 'running';
   const exportingPdf = pdfExportTask?.status === 'running';
 
   const subjectMaterials = materials.filter((m) => m.subject === subject);
   const subjectWrongQuestions = wrongQuestions.filter((w) => w.subject === subject);
-  const typeSpecs = SUBJECT_QUESTION_SPECS[subject];
+  const typeSpecs = getQuestionSpecsForSubject(subject, subjects);
   const effectiveDifficulty: ExamDifficulty = mode === '全书考核' ? '真题' : difficulty;
   const smartCounts = computeSmartQuestionCounts({
     subject,
     durationMin,
     mode,
     units,
+    subjectConfigs: subjects,
   });
   const activeCounts =
-    allocationMode === 'custom' ? clampQuestionCounts(subject, customCounts) : smartCounts;
+    allocationMode === 'custom'
+      ? clampQuestionCounts(subject, customCounts, subjects)
+      : smartCounts;
   const totalSelectedCount = sumQuestionCounts(activeCounts);
   const estimatedPoints = typeSpecs.reduce(
     (sum, spec) => sum + (activeCounts[spec.key] || 0) * spec.defaultPoints,
@@ -355,6 +388,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
         durationMin,
         mode,
         units,
+        subjectConfigs: subjects,
       })
     );
   };
@@ -369,6 +403,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
           subject,
           durationMin: 180,
           mode: '全书考核',
+          subjectConfigs: subjects,
         })
       );
     } else {
@@ -380,6 +415,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
           durationMin: nextDur,
           mode: nextMode,
           units,
+          subjectConfigs: subjects,
         })
       );
     }
@@ -438,7 +474,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
     const payloadUnits =
       mode === '全书考核'
-        ? FULL_BOOK_SCOPE_DESC[subject]
+        ? getFullBookScopeDesc(subject, subjects)
         : units.trim() || (mode === '错题回顾' ? '历史错题回顾' : '');
 
     setSelectedPracticeOptions({});
@@ -654,7 +690,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   阶段模拟卷定制
                 </h2>
                 <p className="text-xs text-[var(--text-muted)] mt-1">
-                  自动结合资料库检索命题 + 数学/408 审题验算
+                  自动结合资料库检索命题 + 分科考纲隔离与审题验算
                 </p>
               </div>
               {onOpenMaterialsTab && (
@@ -671,13 +707,13 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
             <div className="space-y-2">
               <label className="text-xs font-medium text-[var(--text-secondary)]">目标科目</label>
-              <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
-                {SUBJECTS.map((s) => (
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
+                {enabledSubjectNames.map((s) => (
                   <button
                     key={s}
                     type="button"
                     onClick={() => handleSubjectSwitch(s)}
-                    className={`flex-1 py-2 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                    className={`flex-1 min-w-[76px] py-2 px-2.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
                       subject === s
                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -716,7 +752,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   全书考核 · 对标考研真题标准
                 </div>
                 <p className="text-xs text-[var(--text-secondary)] leading-[1.7]">
-                  {FULL_BOOK_SCOPE_DESC[subject]}。无需手动填写局部范围，系统将跨章节抽取全书知识体系并锁定「真题模拟」难度出题。
+                  {getFullBookScopeDesc(subject, subjects)}。无需手动填写局部范围，系统将跨章节抽取全书知识体系并锁定「真题模拟」难度出题。
                 </p>
               </div>
             )}
@@ -844,7 +880,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   placeholder={
                     mode === '错题回顾'
                       ? '选填：留空则覆盖所选历史错题考点'
-                      : '留空即默认覆盖全书已入库全部内容；填写后可限定具体单元如：中值定理 / 线性表与栈'
+                      : '留空即默认覆盖全书已入库全部内容；填写后可限定具体单元如：中值定理 / 线性表与栈 / 机构自由度'
                   }
                   className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl"
                 />
@@ -1021,7 +1057,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setCustomCounts(getRealExamFullCounts(subject))}
+                        onClick={() => setCustomCounts(getRealExamFullCounts(subject, subjects))}
                         className="text-[11px] font-medium text-[var(--text-primary)] hover:underline"
                       >
                         真题全卷上限

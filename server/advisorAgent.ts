@@ -1,8 +1,10 @@
 import { getAdminSupabase } from './supabase.ts';
-import { generateJson, generateWithVision, parseJsonSafely, ProviderChoice } from './llm.ts';
+import { generateJson, generateWithVision, ProviderChoice } from './llm.ts';
 import { rankRelevantChunks, ChunkRow } from './rag.ts';
 import { searchKaoyanRefs, WebReferenceItem } from './webSearch.ts';
 import { upsertWeakPoint } from './gradingAgent.ts';
+import { isChunkOutOfSyllabus, resolveSubjectConfig } from '../src/lib/subjects.ts';
+import type { SubjectConfig } from '../src/types.ts';
 
 interface ExternalProblemAnalysis {
   transcribed_problem: string;
@@ -16,7 +18,8 @@ interface ExternalProblemAnalysis {
 
 export async function analyzeExternalProblemWorkflow(params: {
   userId: string;
-  subject: '数学一' | '英语一' | '408';
+  subject: string;
+  subjectConfigs?: SubjectConfig[];
   problemText?: string;
   imageBase64?: string;
   mimeType?: string;
@@ -24,6 +27,7 @@ export async function analyzeExternalProblemWorkflow(params: {
   providerChoice?: ProviderChoice;
 }) {
   const admin = getAdminSupabase();
+  const subjectCfg = resolveSubjectConfig(params.subject, params.subjectConfigs);
   let combinedProblemText = (params.problemText || '').trim();
 
   // 1. If image screenshot uploaded, transcribe via Vision first (or analyze directly)
@@ -65,8 +69,11 @@ export async function analyzeExternalProblemWorkflow(params: {
       : Promise.resolve({ data: null, error: null }),
   ]);
 
+  const filteredChunks = ((chunkRows || []) as ChunkRow[]).filter(
+    (c) => !isChunkOutOfSyllabus(c, subjectCfg.category, combinedProblemText)
+  );
   const relevantChunks = rankRelevantChunks(
-    (chunkRows || []) as ChunkRow[],
+    filteredChunks,
     combinedProblemText,
     [],
     6
@@ -94,13 +101,16 @@ export async function analyzeExternalProblemWorkflow(params: {
           .join('\n\n')
       : '';
 
+  const subModuleExamples =
+    subjectCfg.subModules.filter((m) => m !== '全书综合').join(' / ') || '核心模块';
+
   // 3. Joint deep analysis
   const systemInstruction = `你是考研【${params.subject}】名师顾问。请结合“学生本地教辅片段”与“联网检索资料”，对外部难题进行深度剖析，并提炼结构化弱点记忆。
-数学公式统一使用 LaTeX（$...$ / $$...$$），408 代码使用 \`\`\`cpp 代码块。
+${subjectCfg.syllabusNotes ? `考纲边界与科目特点：${subjectCfg.syllabusNotes}\n` : ''}数学/工科公式统一使用 LaTeX（$...$ / $$...$$），代码使用 \`\`\`cpp 等 Markdown 代码块。
 必须严格输出 JSON：
 {
   "transcribed_problem": "整理后的清晰题干",
-  "sub_module": "所属子模块（如：高数-中值定理 / 计组-Cache映射 / 英语-长难句与主旨题）",
+  "sub_module": "所属子模块（优先从：${subModuleExamples} 中选最匹配项）",
   "knowledge_point": "精炼的核心薄弱知识点名称（用于长期记忆索引）",
   "difficulty_tag": "基础 | 强化 | 难题",
   "solution_steps": "规范分步解答与思路切入点",
@@ -158,12 +168,14 @@ export interface TargetedReviewPayload {
 
 export async function generateTargetedReviewWorkflow(params: {
   userId: string;
-  subject: '数学一' | '英语一' | '408';
+  subject: string;
+  subjectConfigs?: SubjectConfig[];
   weakPointIds: string[];
   providerChoice?: ProviderChoice;
   onProgress?: (info: { stepIndex: number; stageLabel: string; pct: number }) => void;
 }) {
   const admin = getAdminSupabase();
+  const subjectCfg = resolveSubjectConfig(params.subject, params.subjectConfigs);
 
   params.onProgress?.({
     stepIndex: 0,
@@ -198,9 +210,9 @@ export async function generateTargetedReviewWorkflow(params: {
   });
 
   const systemInstruction = `你是考研【${params.subject}】冲刺查漏补缺导师。
-请基于学生长期暴露的薄弱知识点与历史避坑笔记，结合考研最新考法，生成一份“专属串讲笔记 + 3~4 道定点验收微测验”。
+${subjectCfg.syllabusNotes ? `考纲边界与科目特点：${subjectCfg.syllabusNotes}\n` : ''}请基于学生长期暴露的薄弱知识点与历史避坑笔记，结合考研最新考法，生成一份“专属串讲笔记 + 3~4 道定点验收微测验”。
 为了支持自动判分门禁，每道验收微测验题尽量设置为带 4 个选项（A/B/C/D）的单选题，"answer" 字段填写明确选项字母（如 "A" 或 "B"），并提供详细解析。
-数学公式请用 LaTeX $...$ / $$...$$，408 代码用 \`\`\`cpp 代码块。
+数学/工科公式请用 LaTeX $...$ / $$...$$，代码用 \`\`\`cpp 等代码块。
 必须严格输出 JSON：
 {
   "review_title": "专题查漏补缺串讲标题",

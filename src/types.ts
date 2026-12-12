@@ -1,9 +1,46 @@
-export type Subject = '数学一' | '英语一' | '408';
+export type Subject = string;
+export type SubjectCategory =
+  | 'math1'
+  | 'math2'
+  | 'math3'
+  | 'english1'
+  | 'english2'
+  | 'cs408'
+  | 'custom_major';
+export type SubjectColorTheme = 'indigo' | 'emerald' | 'amber' | 'sky' | 'rose' | 'violet';
 export type ExamMode = '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
 export type ReviewStrategy = 'original' | 'variant';
 export type ExamDifficulty = '基础' | '强化' | '真题';
 export type MasteryStatus = '待巩固' | '已重练' | '已掌握';
 export type ProviderChoice = 'auto' | 'gemini' | 'openai_compatible';
+
+export interface QuestionTypeSpec {
+  key: string;
+  label: string;
+  unit: '题' | '篇';
+  max: number;
+  defaultPoints: number;
+  realExamNote: string;
+  promptHint: string;
+}
+
+export interface SubjectConfig {
+  id: string;
+  name: string;
+  category: SubjectCategory;
+  enabled: boolean;
+  subModules: string[];
+  colorTheme: SubjectColorTheme;
+  syllabusNotes?: string;
+  customQuestionSpecs?: QuestionTypeSpec[];
+}
+
+export interface SubjectPreset {
+  id: string;
+  label: string;
+  description: string;
+  subjects: SubjectConfig[];
+}
 
 export interface PublicConfig {
   supabaseConfigured: boolean;
@@ -16,6 +53,8 @@ export interface PublicConfig {
   essayGradingsReady?: boolean;
   targetedReviewsReady?: boolean;
   pastExamsReady?: boolean;
+  subjectProfilesReady?: boolean;
+  flexibleSubjectsReady?: boolean;
   schemaCheckError: string;
   llm: {
     geminiReady: boolean;
@@ -259,6 +298,7 @@ export interface GlobalTargetedReviewTask {
 }
 
 export type EssayType = 'small' | 'large';
+export type EnglishVariant = '英语一' | '英语二';
 
 export interface EssaySubScoreItem {
   score: number;
@@ -291,6 +331,7 @@ export interface EssayGrammarFix {
 export interface EssayGradingRecord {
   id: string;
   essay_type: EssayType;
+  english_variant?: EnglishVariant;
   prompt_title: string;
   essay_text: string;
   score: number;

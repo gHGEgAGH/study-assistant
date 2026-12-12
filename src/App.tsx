@@ -30,6 +30,7 @@ import {
   QuestionRecord,
   StudyMaterial,
   Subject,
+  SubjectConfig,
   TargetedReviewArchiveRecord,
   TargetedReviewPayload,
   TargetedReviewResult,
@@ -38,6 +39,14 @@ import {
 } from './types';
 import { getBrowserSupabase } from './lib/supabaseClient';
 import { apiFetch } from './lib/api';
+import {
+  clonePresetSubjects,
+  DEFAULT_PRESET_ID,
+  getDefaultSubjectConfigs,
+  resolveSubjectConfig,
+  sanitizeSubjectConfigs,
+  SUBJECT_PRESETS,
+} from './lib/subjects';
 import {
   getUploadPreferences,
   ingestStudyMaterial,
@@ -231,6 +240,10 @@ export default function App() {
   );
 
   // Cloud-synced user workspace state
+  const [subjects, setSubjects] = useState<SubjectConfig[]>(() => getDefaultSubjectConfigs());
+  const [subjectPresetId, setSubjectPresetId] = useState<string>(DEFAULT_PRESET_ID);
+  const [subjectTableMissing, setSubjectTableMissing] = useState(false);
+  const [showOnboardingBanner, setShowOnboardingBanner] = useState(false);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [exams, setExams] = useState<ExamRecord[]>([]);
   const [activeExam, setActiveExam] = useState<ExamRecord | null>(null);
@@ -456,9 +469,119 @@ export default function App() {
     }
   }, [token]);
 
+  const userId = session?.user?.id || '';
+
+  const refreshSubjectsProfile = useCallback(async () => {
+    if (!token || !userId) return;
+    const localKey = `stepwise_subjects_${userId}`;
+    const dismissKey = `stepwise_onboarding_dismissed_${userId}`;
+    let localDraft: { presetId?: string; subjects?: SubjectConfig[] } | null = null;
+    try {
+      const raw = localStorage.getItem(localKey);
+      if (raw) localDraft = JSON.parse(raw);
+    } catch {
+      // Ignore storage errors
+    }
+
+    try {
+      const res = await apiFetch<{
+        presetId: string;
+        subjects: SubjectConfig[];
+        tableMissing?: boolean;
+        hasCustomProfile?: boolean;
+      }>('/api/subjects', token);
+
+      setSubjectTableMissing(Boolean(res.tableMissing));
+
+      if (res.hasCustomProfile) {
+        const cleaned = sanitizeSubjectConfigs(res.subjects);
+        setSubjects(cleaned);
+        setSubjectPresetId(res.presetId || DEFAULT_PRESET_ID);
+        setShowOnboardingBanner(false);
+        try {
+          localStorage.setItem(
+            localKey,
+            JSON.stringify({ presetId: res.presetId, subjects: cleaned })
+          );
+        } catch {
+          // Ignore quota errors
+        }
+      } else if (localDraft?.subjects?.length) {
+        const cleaned = sanitizeSubjectConfigs(localDraft.subjects);
+        setSubjects(cleaned);
+        setSubjectPresetId(localDraft.presetId || DEFAULT_PRESET_ID);
+        setShowOnboardingBanner(false);
+      } else {
+        setSubjects(getDefaultSubjectConfigs());
+        setSubjectPresetId(DEFAULT_PRESET_ID);
+        try {
+          setShowOnboardingBanner(!localStorage.getItem(dismissKey));
+        } catch {
+          setShowOnboardingBanner(true);
+        }
+      }
+    } catch {
+      if (localDraft?.subjects?.length) {
+        setSubjects(sanitizeSubjectConfigs(localDraft.subjects));
+        setSubjectPresetId(localDraft.presetId || DEFAULT_PRESET_ID);
+      }
+    }
+  }, [token, userId]);
+
+  const handleSaveSubjects = useCallback(
+    async (
+      nextPresetId: string,
+      nextSubjects: SubjectConfig[]
+    ): Promise<{ tableMissing?: boolean }> => {
+      const cleaned = sanitizeSubjectConfigs(nextSubjects);
+      setSubjects(cleaned);
+      setSubjectPresetId(nextPresetId);
+      setShowOnboardingBanner(false);
+
+      if (userId) {
+        try {
+          localStorage.setItem(
+            `stepwise_subjects_${userId}`,
+            JSON.stringify({ presetId: nextPresetId, subjects: cleaned })
+          );
+          localStorage.setItem(`stepwise_onboarding_dismissed_${userId}`, '1');
+        } catch {
+          // Ignore storage errors
+        }
+      }
+
+      if (!token) return { tableMissing: false };
+      const res = await apiFetch<{
+        ok: boolean;
+        presetId: string;
+        subjects: SubjectConfig[];
+        tableMissing?: boolean;
+      }>('/api/subjects', token, {
+        method: 'PUT',
+        body: JSON.stringify({ presetId: nextPresetId, subjects: cleaned }),
+      });
+
+      setSubjectTableMissing(Boolean(res.tableMissing));
+      return { tableMissing: res.tableMissing };
+    },
+    [token, userId]
+  );
+
+  const dismissOnboardingBanner = useCallback(() => {
+    setShowOnboardingBanner(false);
+    if (userId) {
+      try {
+        localStorage.setItem(`stepwise_onboarding_dismissed_${userId}`, '1');
+      } catch {
+        // Ignore
+      }
+    }
+  }, [userId]);
+
   useEffect(() => {
     if (!token || !config?.schemaReady) return;
     Promise.all([
+      refreshSubjectsProfile(),
       refreshMaterials(),
       refreshExams(),
       refreshWrongBook(),
@@ -470,6 +593,7 @@ export default function App() {
   }, [
     token,
     config?.schemaReady,
+    refreshSubjectsProfile,
     refreshMaterials,
     refreshExams,
     refreshWrongBook,
@@ -598,6 +722,10 @@ export default function App() {
         });
 
       try {
+        const enrichedPayload = {
+          ...payload,
+          subjectConfig: resolveSubjectConfig(payload.subject, subjects),
+        };
         const startRes = await apiFetch<{
           jobId: string;
           status: 'running' | 'done' | 'error';
@@ -606,7 +734,7 @@ export default function App() {
           pct: number;
         }>('/api/exams/generate-async', token, {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify(enrichedPayload),
           signal: controller.signal,
         });
 
@@ -726,7 +854,7 @@ export default function App() {
         );
       }
     },
-    [token]
+    [token, subjects]
   );
 
   const cancelExamGeneration = useCallback(() => {
@@ -1385,6 +1513,10 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
+    setSubjects(getDefaultSubjectConfigs());
+    setSubjectPresetId(DEFAULT_PRESET_ID);
+    setSubjectTableMissing(false);
+    setShowOnboardingBanner(false);
     setMaterials([]);
     setExams([]);
     setActiveExam(null);
@@ -1414,6 +1546,24 @@ export default function App() {
     () =>
       uploadState.queue.filter((q) => q.status === 'parsing' || q.status === 'uploading').length,
     [uploadState.queue]
+  );
+
+  const enabledSubjects = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    return active.length > 0 ? active : subjects;
+  }, [subjects]);
+
+  const essayTabLabel = useMemo(() => {
+    const hasEng1 = enabledSubjects.some((s) => s.category === 'english1');
+    const hasEng2 = enabledSubjects.some((s) => s.category === 'english2');
+    if (hasEng2 && !hasEng1) return '英语二作文批改';
+    if (hasEng1 && !hasEng2) return '英语一作文批改';
+    return '英语作文批改';
+  }, [enabledSubjects]);
+
+  const activeSubjectsBadgeText = useMemo(
+    () => enabledSubjects.slice(0, 3).map((s) => s.name).join(' · '),
+    [enabledSubjects]
   );
 
   const wallpaperBg = resolveWallpaperBackground(wallpaper);
@@ -1555,12 +1705,22 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="点击切换考试科目组合或新增自定义专业课"
+              className="hidden sm:inline-flex items-center gap-1.5 min-h-[36px] max-w-[220px] px-2.5 py-1 text-[11px] font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0" />
+              <span className="truncate">{activeSubjectsBadgeText}</span>
+            </button>
+
             <PWAInstallButton />
 
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
-              title="壁纸、主题、并发加速与独立 App 设置"
+              title="科目配置、壁纸、主题、并发加速与独立 App 设置"
               className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
             >
               <Sliders className="w-3.5 h-3.5 text-[var(--accent-text)]" />
@@ -1753,10 +1913,70 @@ export default function App() {
       )}
 
       {/* Main Content Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-6 sm:py-7">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-6 sm:py-7 space-y-5">
+        {showOnboardingBanner && (
+          <section className="no-print academic-card rounded-2xl p-4 sm:p-5 border border-[var(--accent)]/35 bg-[var(--accent-soft)]/35 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                  <span>欢迎使用 Stepwise · 先选择你的目标专业与备考科目</span>
+                </div>
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  每个账号的科目配置、教辅资料、试卷与错题均独立隔离。选择一套预设即可自动切换数一/数二考纲、英一/英二作文标准与专业课出题规则：
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={dismissOnboardingBanner}
+                aria-label="关闭科目引导"
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {SUBJECT_PRESETS.map((preset) => {
+                const isSelected = preset.id === subjectPresetId;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      void handleSaveSubjects(preset.id, clonePresetSubjects(preset.id));
+                    }}
+                    className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-colors text-left ${
+                      isSelected
+                        ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-xs'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-text)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                + 自定义专业课 / 细分模块
+              </button>
+              <button
+                type="button"
+                onClick={dismissOnboardingBanner}
+                className="min-h-[38px] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                保持默认（稍后再改）
+              </button>
+            </div>
+          </section>
+        )}
+
         {activeTab === 'exam' && (
           <div className="space-y-5">
-            {/* Consolidated Exam, Grader & English-1 Essay Sub-View Switcher */}
+            {/* Consolidated Exam, Grader & English Essay Sub-View Switcher */}
             <div className="no-print flex flex-wrap items-center justify-between gap-3">
               <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
                 <button
@@ -1793,7 +2013,7 @@ export default function App() {
                   }`}
                 >
                   <BookOpenCheck className="w-3.5 h-3.5" />
-                  英语一作文批改
+                  {essayTabLabel}
                 </button>
               </div>
 
@@ -1808,6 +2028,7 @@ export default function App() {
               <ExamGeneratorTab
                 token={token}
                 config={config}
+                subjects={subjects}
                 materials={materials}
                 wrongQuestions={wrongQuestions}
                 exams={exams}
@@ -1844,7 +2065,7 @@ export default function App() {
                 }}
               />
             ) : (
-              <EssayGraderTab token={token} config={config} />
+              <EssayGraderTab token={token} config={config} subjects={subjects} />
             )}
           </div>
         )}
@@ -1853,6 +2074,7 @@ export default function App() {
           <WrongBookTab
             token={token}
             config={config}
+            subjects={subjects}
             wrongQuestions={wrongQuestions}
             runningRepractice={runningJobs.length > 0}
             onRefreshWrongBook={refreshWrongBook}
@@ -1869,6 +2091,7 @@ export default function App() {
           <MaterialsLibraryTab
             token={token}
             config={config}
+            subjects={subjects}
             materials={materials}
             uploadState={uploadState}
             onStartUpload={startMaterialUpload}
@@ -1889,6 +2112,7 @@ export default function App() {
           <PastExamsTab
             token={token}
             config={config}
+            subjects={subjects}
             onGoToExamTab={() => {
               setActiveTab('exam');
               setExamView('preview');
@@ -1900,6 +2124,7 @@ export default function App() {
           <ReviewAdvisorTab
             token={token}
             config={config}
+            subjects={subjects}
             weakPoints={weakPoints}
             targetedReviews={targetedReviews}
             advisorTask={advisorTask}
@@ -1933,6 +2158,10 @@ export default function App() {
         onWallpaperChange={handleWallpaperChange}
         iconState={pwaIconState}
         onIconStateChange={setPwaIconState}
+        subjects={subjects}
+        presetId={subjectPresetId}
+        subjectTableMissing={subjectTableMissing}
+        onSaveSubjects={handleSaveSubjects}
         onSignOut={handleSignOut}
       />
 

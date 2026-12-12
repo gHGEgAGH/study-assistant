@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BookmarkCheck,
+  BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Database,
   Download,
+  Eye,
+  EyeOff,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
   LogOut,
   Moon,
+  Plus,
   RotateCcw,
   Server,
   Share,
@@ -41,6 +48,15 @@ import {
   WALLPAPER_PRESETS,
   WallpaperConfig,
 } from '../lib/wallpaper';
+import {
+  CATEGORY_LABELS,
+  clonePresetSubjects,
+  inferDefaultSubModules,
+  normalizeSubjectName,
+  SUBJECT_COLOR_THEMES,
+  SUBJECT_PRESETS,
+} from '../lib/subjects';
+import type { SubjectCategory, SubjectColorTheme, SubjectConfig } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsDrawerProps {
@@ -54,6 +70,13 @@ interface SettingsDrawerProps {
   onWallpaperChange: (next: WallpaperConfig) => void;
   iconState: PwaIconState;
   onIconStateChange: (next: PwaIconState) => void;
+  subjects: SubjectConfig[];
+  presetId: string;
+  subjectTableMissing: boolean;
+  onSaveSubjects: (
+    presetId: string,
+    nextSubjects: SubjectConfig[]
+  ) => Promise<{ tableMissing?: boolean }>;
   onSignOut: () => Promise<void>;
 }
 
@@ -78,11 +101,30 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onWallpaperChange,
   iconState,
   onIconStateChange,
+  subjects,
+  presetId,
+  subjectTableMissing,
+  onSaveSubjects,
   onSignOut,
 }) => {
   const [uploadPrefs, setUploadPrefs] = useState<UploadPreferences>(() => getUploadPreferences());
   const [wallpaperError, setWallpaperError] = useState('');
   const [processingWallpaper, setProcessingWallpaper] = useState(false);
+
+  // Subject & Major Configuration state
+  const [savingSubjects, setSavingSubjects] = useState(false);
+  const [subjectNotice, setSubjectNotice] = useState('');
+  const [subjectError, setSubjectError] = useState('');
+  const [expandedSubjectId, setExpandedSubjectId] = useState<string | null>(null);
+  const [editSubModulesText, setEditSubModulesText] = useState('');
+  const [editSyllabusNotes, setEditSyllabusNotes] = useState('');
+  const [showAddSubjectForm, setShowAddSubjectForm] = useState(false);
+  const [newSubjName, setNewSubjName] = useState('');
+  const [newSubjCategory, setNewSubjCategory] = useState<SubjectCategory>('custom_major');
+  const [newSubjColor, setNewSubjColor] = useState<SubjectColorTheme>('sky');
+  const [newSubjModules, setNewSubjModules] = useState('全书综合, 核心概念与原理, 计算与综合应用');
+  const [newSubjNotes, setNewSubjNotes] = useState('');
+  const [copiedSchemaSql, setCopiedSchemaSql] = useState(false);
 
   // Embedded Custom PWA Icon Manager states
   const [bundle, setBundle] = useState<GeneratedIconBundle | null>(null);
@@ -162,6 +204,145 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
       setStorageNotice(err instanceof Error ? err.message : '清理失败');
     } finally {
       setCleaningScope(null);
+    }
+  };
+
+  const commitSubjects = async (
+    nextPresetId: string,
+    nextSubjects: SubjectConfig[],
+    successMsg: string
+  ) => {
+    setSavingSubjects(true);
+    setSubjectError('');
+    setSubjectNotice('');
+    try {
+      const res = await onSaveSubjects(nextPresetId, nextSubjects);
+      setSubjectNotice(
+        res.tableMissing
+          ? `${successMsg}（已暂存本地；如需跨设备同步，请复制下方 SQL 至 Supabase 执行迁移）`
+          : successMsg
+      );
+    } catch (err) {
+      setSubjectError(err instanceof Error ? err.message : '保存科目配置失败');
+    } finally {
+      setSavingSubjects(false);
+    }
+  };
+
+  const handleApplyPreset = async (targetPresetId: string) => {
+    const presetMeta = SUBJECT_PRESETS.find((p) => p.id === targetPresetId);
+    const cloned = clonePresetSubjects(targetPresetId);
+    setExpandedSubjectId(null);
+    await commitSubjects(
+      targetPresetId,
+      cloned,
+      `已切换至「${presetMeta?.label || targetPresetId}」科目体系，各模块已同步更新`
+    );
+  };
+
+  const handleToggleSubjectEnabled = async (subjId: string) => {
+    const enabledCount = subjects.filter((s) => s.enabled).length;
+    const target = subjects.find((s) => s.id === subjId);
+    if (!target) return;
+    if (target.enabled && enabledCount <= 1) {
+      setSubjectError('至少需保留 1 个启用科目，避免工作台无科目可用。');
+      return;
+    }
+    const next = subjects.map((s) => (s.id === subjId ? { ...s, enabled: !s.enabled } : s));
+    await commitSubjects('custom', next, target.enabled ? `已隐藏「${target.name}」` : `已启用「${target.name}」`);
+  };
+
+  const handleOpenEditSubject = (subj: SubjectConfig) => {
+    if (expandedSubjectId === subj.id) {
+      setExpandedSubjectId(null);
+      return;
+    }
+    setExpandedSubjectId(subj.id);
+    setEditSubModulesText(subj.subModules.join(', '));
+    setEditSyllabusNotes(subj.syllabusNotes || '');
+  };
+
+  const handleSaveSubjectDetail = async (subjId: string) => {
+    const parsedModules = Array.from(
+      new Set(
+        editSubModulesText
+          .split(/[,，、;；\n]+/)
+          .map((m) => normalizeSubjectName(m))
+          .filter(Boolean)
+      )
+    );
+    const next = subjects.map((s) =>
+      s.id === subjId
+        ? {
+            ...s,
+            subModules: parsedModules.length > 0 ? parsedModules : ['全书综合'],
+            syllabusNotes: editSyllabusNotes.trim() || undefined,
+          }
+        : s
+    );
+    setExpandedSubjectId(null);
+    await commitSubjects('custom', next, '已更新科目子模块与考纲范围说明');
+  };
+
+  const handleRemoveSubject = async (subjId: string) => {
+    if (subjects.length <= 1) {
+      setSubjectError('至少保留 1 个科目。');
+      return;
+    }
+    const target = subjects.find((s) => s.id === subjId);
+    const next = subjects.filter((s) => s.id !== subjId);
+    if (!next.some((s) => s.enabled)) {
+      next[0] = { ...next[0], enabled: true };
+    }
+    setExpandedSubjectId(null);
+    await commitSubjects('custom', next, `已移除科目「${target?.name || subjId}」`);
+  };
+
+  const handleAddCustomSubject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = normalizeSubjectName(newSubjName);
+    if (!cleanName) {
+      setSubjectError('请输入科目名称（如：机械原理、材料力学、政治）。');
+      return;
+    }
+    if (subjects.some((s) => s.name === cleanName)) {
+      setSubjectError(`科目「${cleanName}」已存在，请直接编辑或启用。`);
+      return;
+    }
+    const parsedModules = Array.from(
+      new Set(
+        newSubjModules
+          .split(/[,，、;；\n]+/)
+          .map((m) => normalizeSubjectName(m))
+          .filter(Boolean)
+      )
+    );
+    const newItem: SubjectConfig = {
+      id: cleanName,
+      name: cleanName,
+      category: newSubjCategory,
+      enabled: true,
+      subModules:
+        parsedModules.length > 0 ? parsedModules : inferDefaultSubModules(cleanName, newSubjCategory),
+      colorTheme: newSubjColor,
+      syllabusNotes: newSubjNotes.trim() || undefined,
+    };
+    const next = [...subjects, newItem];
+    setNewSubjName('');
+    setNewSubjNotes('');
+    setShowAddSubjectForm(false);
+    await commitSubjects('custom', next, `已新增并启用「${cleanName}」`);
+  };
+
+  const handleCopySchemaSql = async () => {
+    try {
+      const res = await fetch('/api/schema-sql');
+      const sql = await res.text();
+      await navigator.clipboard.writeText(sql);
+      setCopiedSchemaSql(true);
+      setTimeout(() => setCopiedSchemaSql(false), 2500);
+    } catch {
+      setSubjectError('读取 supabase_schema.sql 失败');
     }
   };
 
@@ -329,8 +510,326 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          {/* Section 0: Extensible Multi-Subject & Major Presets */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
+                <BookOpen className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                备考科目与专业课配置（多账号独立）
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAddSubjectForm((v) => !v)}
+                className="text-[11px] font-medium text-[var(--accent-text)] hover:underline inline-flex items-center gap-1"
+              >
+                <Plus className="w-3 h-3" />
+                {showAddSubjectForm ? '收起新增' : '新增科目'}
+              </button>
+            </div>
+
+            {/* 1-Click Track Presets */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-[var(--text-muted)]">快捷专业组合预设（点击一键切换）：</div>
+              <div className="grid grid-cols-1 gap-1.5">
+                {SUBJECT_PRESETS.map((preset) => {
+                  const isActivePreset = presetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={savingSubjects}
+                      onClick={() => void handleApplyPreset(preset.id)}
+                      className={`text-left px-3 py-2 rounded-xl border transition-all disabled:opacity-60 ${
+                        isActivePreset
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`text-xs font-semibold ${
+                            isActivePreset ? 'text-[var(--accent-text)]' : 'text-[var(--text-primary)]'
+                          }`}
+                        >
+                          {preset.label}
+                        </span>
+                        {isActivePreset && (
+                          <span className="text-[10px] font-medium text-[var(--accent-text)]">
+                            当前方案
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
+                        {preset.description}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Active Subjects List */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-[var(--text-muted)]">
+                当前科目列表（隐藏后将从出卷/资料库/错题筛选器中屏蔽，历史数据仍保留）：
+              </div>
+              <div className="space-y-1.5">
+                {subjects.map((subj) => {
+                  const themeStyle =
+                    SUBJECT_COLOR_THEMES[subj.colorTheme] || SUBJECT_COLOR_THEMES.sky;
+                  const isExpanded = expandedSubjectId === subj.id;
+                  return (
+                    <div
+                      key={subj.id}
+                      className={`rounded-xl border transition-colors ${
+                        subj.enabled
+                          ? 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] opacity-60'
+                      }`}
+                    >
+                      <div className="px-3 py-2 flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${themeStyle.badge}`}
+                            >
+                              {subj.name}
+                            </span>
+                            <span className="text-[10px] text-[var(--text-muted)] truncate">
+                              {subj.category === 'math2'
+                                ? '数二大纲（禁概率/级数/曲面积分）'
+                                : subj.category === 'english2'
+                                ? '英二（15分图表+15分段译）'
+                                : subj.category === 'custom_major'
+                                ? '专业课（动态配比）'
+                                : CATEGORY_LABELS[subj.category]?.split('（')[0]}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={savingSubjects}
+                            onClick={() => void handleToggleSubjectEnabled(subj.id)}
+                            title={subj.enabled ? '隐藏该科目' : '启用该科目'}
+                            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            {subj.enabled ? (
+                              <Eye className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                            ) : (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditSubject(subj)}
+                            title="编辑章节子模块与考纲约束"
+                            className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="px-3 pb-3 pt-1 border-t border-[var(--border-subtle)] space-y-2.5 text-xs">
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-medium text-[var(--text-muted)]">
+                              章节 / 子模块标签（逗号分隔）
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editSubModulesText}
+                              onChange={(e) => setEditSubModulesText(e.target.value)}
+                              className="w-full px-2.5 py-1.5 rounded-lg academic-input text-xs"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-medium text-[var(--text-muted)]">
+                              考纲重点与命题禁忌提示（供 AI 出题与查漏遵循）
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={editSyllabusNotes}
+                              onChange={(e) => setEditSyllabusNotes(e.target.value)}
+                              placeholder="例如：侧重计算题步骤分，考查机构自由度与复合轮系..."
+                              className="w-full px-2.5 py-1.5 rounded-lg academic-input text-xs"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            {subjects.length > 1 ? (
+                              <button
+                                type="button"
+                                disabled={savingSubjects}
+                                onClick={() => void handleRemoveSubject(subj.id)}
+                                className="text-[11px] text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                移除该科目
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+                            <button
+                              type="button"
+                              disabled={savingSubjects}
+                              onClick={() => void handleSaveSubjectDetail(subj.id)}
+                              className="px-3 py-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium"
+                            >
+                              保存调整
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Inline Custom Subject Creator */}
+            {showAddSubjectForm && (
+              <form
+                onSubmit={handleAddCustomSubject}
+                className="p-3.5 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/35 space-y-2.5 text-xs"
+              >
+                <div className="font-semibold text-[var(--text-primary)]">
+                  新增自定义考研科目 / 专业课
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] text-[var(--text-muted)]">科目名称</label>
+                  <input
+                    type="text"
+                    value={newSubjName}
+                    onChange={(e) => setNewSubjName(e.target.value)}
+                    placeholder="如：机械原理、自动控制原理、英语二、政治"
+                    className="w-full px-2.5 py-1.5 rounded-lg academic-input text-xs"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[var(--text-muted)]">命题与考纲引擎</label>
+                    <select
+                      value={newSubjCategory}
+                      onChange={(e) => {
+                        const cat = e.target.value as SubjectCategory;
+                        setNewSubjCategory(cat);
+                        const defaults = inferDefaultSubModules(newSubjName || '', cat);
+                        setNewSubjModules(defaults.join(', '));
+                      }}
+                      className="w-full px-2 py-1.5 rounded-lg academic-input text-[11px]"
+                    >
+                      {(Object.keys(CATEGORY_LABELS) as SubjectCategory[]).map((cat) => (
+                        <option key={cat} value={cat}>
+                          {CATEGORY_LABELS[cat].split('（')[0]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-[var(--text-muted)]">主题色标</label>
+                    <div className="flex items-center gap-1.5 pt-1">
+                      {(['indigo', 'emerald', 'amber', 'sky', 'rose', 'violet'] as SubjectColorTheme[]).map(
+                        (c) => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => setNewSubjColor(c)}
+                            aria-label={`选择颜色 ${c}`}
+                            className={`w-5 h-5 rounded-full ${SUBJECT_COLOR_THEMES[c].bar} ${
+                              newSubjColor === c ? 'ring-2 ring-offset-2 ring-[var(--accent)]' : 'opacity-65'
+                            }`}
+                          />
+                        )
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] text-[var(--text-muted)]">
+                    章节 / 子模块（逗号分隔）
+                  </label>
+                  <input
+                    type="text"
+                    value={newSubjModules}
+                    onChange={(e) => setNewSubjModules(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg academic-input text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] text-[var(--text-muted)]">
+                    考纲补充提示（选填）
+                  </label>
+                  <input
+                    type="text"
+                    value={newSubjNotes}
+                    onChange={(e) => setNewSubjNotes(e.target.value)}
+                    placeholder="如：侧重计算推导、机构简图分析等"
+                    className="w-full px-2.5 py-1.5 rounded-lg academic-input text-xs"
+                  />
+                </div>
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddSubjectForm(false)}
+                    className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] text-[var(--text-secondary)]"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingSubjects}
+                    className="px-3 py-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-[11px] font-medium inline-flex items-center gap-1"
+                  >
+                    {savingSubjects && <Loader2 className="w-3 h-3 animate-spin" />}
+                    确认添加
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {subjectError && (
+              <div className="p-2.5 rounded-xl bg-red-500/10 border border-red-500/25 text-[11px] text-red-600 dark:text-red-400">
+                {subjectError}
+              </div>
+            )}
+
+            {subjectNotice && (
+              <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-700 dark:text-emerald-300">
+                {subjectNotice}
+              </div>
+            )}
+
+            {subjectTableMissing && (
+              <div className="p-3 rounded-xl border border-amber-500/35 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-200 space-y-2">
+                <div className="flex items-start gap-1.5 leading-relaxed">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    检测到 Supabase 尚未运行多科目增量迁移（旧版数据库仅允许数一/英一/408）。请复制最新建表脚本并在 Supabase SQL Editor 执行一次，即可持久化多专业与自定义科目。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopySchemaSql()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[var(--bg-surface)] border border-amber-500/30 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  {copiedSchemaSql ? (
+                    <Check className="w-3 h-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  {copiedSchemaSql ? '已复制最新 supabase_schema.sql' : '复制最新建表/迁移 SQL'}
+                </button>
+              </div>
+            )}
+          </section>
+
           {/* Section 1: Theme */}
-          <section className="space-y-2.5">
+          <section className="space-y-2.5 pt-4 border-t border-[var(--border-subtle)]">
             <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
               阅读配色主题
             </h3>

@@ -145,7 +145,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             Stepwise
           </h1>
           <p className="text-sm text-[var(--text-secondary)] max-w-xl mx-auto leading-relaxed">
-            面向数学一、英语一与 408 的阶段模拟、手写拍照批改与分科查漏补缺学术工作台
+            面向多专业考研（数一/数二/数三 · 英一/英二 · 408/自命题专业课）的模拟出卷、批改与查漏补缺工作台
           </p>
         </div>
 

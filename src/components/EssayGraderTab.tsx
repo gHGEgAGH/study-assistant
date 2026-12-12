@@ -19,10 +19,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  EnglishVariant,
   EssayGradingRecord,
   EssayType,
   ProviderChoice,
   PublicConfig,
+  SubjectConfig,
 } from '../types';
 import { apiFetch } from '../lib/api';
 import { extractDocumentInBrowser } from '../lib/docParser';
@@ -32,6 +34,7 @@ import { ImageCropperModal } from './ImageCropperModal';
 interface EssayGraderTabProps {
   token: string;
   config: PublicConfig;
+  subjects: SubjectConfig[];
 }
 
 const SUB_SCORE_LABELS: Array<{
@@ -49,11 +52,28 @@ function countEnglishWords(text: string): number {
   return matches ? matches.length : 0;
 }
 
-export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config }) => {
+export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
+  token,
+  config,
+  subjects,
+}) => {
+  const preferredVariant: EnglishVariant = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    const hasEng2 = active.some((s) => s.category === 'english2');
+    const hasEng1 = active.some((s) => s.category === 'english1');
+    if (hasEng2 && !hasEng1) return '英语二';
+    return '英语一';
+  }, [subjects]);
+
+  const [englishVariant, setEnglishVariant] = useState<EnglishVariant>(preferredVariant);
   const [essayType, setEssayType] = useState<EssayType>('large');
   const [promptTitle, setPromptTitle] = useState('');
   const [essayText, setEssayText] = useState('');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
+
+  useEffect(() => {
+    setEnglishVariant(preferredVariant);
+  }, [preferredVariant]);
 
   const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
   const [cropTarget, setCropTarget] = useState<'essay' | 'prompt'>('essay');
@@ -172,6 +192,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
             imageBase64: compressed.dataUrl,
             mimeType: compressed.mimeType,
             essayType,
+            englishVariant,
             providerChoice,
           }),
         }
@@ -241,6 +262,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
       }>('/api/essays/grade', token, {
         method: 'POST',
         body: JSON.stringify({
+          englishVariant,
           essayType,
           promptTitle: promptTitle.trim(),
           ...(attachPromptImg
@@ -325,14 +347,37 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
           <section className="academic-card rounded-2xl p-5 sm:p-6 space-y-5">
             <div className="border-b border-[var(--border-subtle)] pb-4">
               <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                考研英语一作文精批（大作文 + 小作文）
+                考研{englishVariant}作文精批（大作文 + 小作文）
               </h2>
               <p className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
-                支持文字输入、拍照裁切转录与文件导入；自动检测热门套话模板并逐句扣分
+                支持英语一（图画 20 分）与英语二（图表 15 分）双档位标准；自动检测套话模板并逐句扣分
               </p>
             </div>
 
             <form onSubmit={handleGradeEssay} className="space-y-4">
+              {/* Exam Track Variant Switcher (English 1 vs English 2) */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  考卷科目档位（自动随账号科目切换，也可手动切换）
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl">
+                  {(['英语一', '英语二'] as EnglishVariant[]).map((variant) => (
+                    <button
+                      key={variant}
+                      type="button"
+                      onClick={() => setEnglishVariant(variant)}
+                      className={`py-1.5 px-2.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                        englishVariant === variant
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {variant === '英语一' ? '英语一（图画 20 分）' : '英语二（图表 15 分）'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {/* Type Switcher */}
               <div className="space-y-2">
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
@@ -359,7 +404,9 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                         : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    大作文 · 图画/图表（20分）
+                    {englishVariant === '英语二'
+                      ? '大作文 · 图表作文（15分）'
+                      : '大作文 · 图画作文（20分）'}
                   </button>
                 </div>
               </div>
@@ -368,7 +415,9 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
               <div className="space-y-2.5">
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
                   {essayType === 'large'
-                    ? '题目要求 / 图画或图表题源（选填，支持文字 + 附带题图）'
+                    ? englishVariant === '英语二'
+                      ? '题目要求 / 柱状图·折线图·饼图数据说明（选填，支持文字 + 附带题图）'
+                      : '题目要求 / 图画或寓意说明（选填，支持文字 + 附带题图）'
                     : '题目要求 / 书信情境说明（选填）'}
                 </label>
                 {essayType === 'large' ? (
@@ -376,7 +425,11 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                     rows={2}
                     value={promptTitle}
                     onChange={(e) => setPromptTitle(e.target.value)}
-                    placeholder="如：图画内容为青年登山合作、柱状图展示2015-2025高校毕业生去向变化等（可同时在下方附带题图）..."
+                    placeholder={
+                      englishVariant === '英语二'
+                        ? '如：柱状图展示2015-2025某校大学生毕业去向百分比变化、调查居民阅读方式饼图等（可同时在下方附带题图）...'
+                        : '如：图画内容为青年登山合作或“选择与坚持”漫画，寓意面对困难保持探索精神（可同时在下方附带题图）...'
+                    }
                     className="w-full px-3.5 py-2.5 text-sm academic-input rounded-xl leading-relaxed"
                   />
                 ) : (
@@ -552,7 +605,12 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                     英语作文正文
                   </label>
                   <span className="font-mono tabular-nums text-[var(--text-muted)]">
-                    约 {wordCount} 词 · 建议{essayType === 'small' ? '100 词左右' : '160–200 词'}
+                    约 {wordCount} 词 · 建议
+                    {essayType === 'small'
+                      ? '100 词左右'
+                      : englishVariant === '英语二'
+                      ? '150 词左右'
+                      : '160–200 词'}
                   </span>
                 </div>
                 <textarea
@@ -562,7 +620,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                   placeholder={
                     essayType === 'small'
                       ? 'Dear Sir or Madam,\n\nI am writing to...\n\nYours sincerely,\nLi Ming'
-                      : '在此输入或粘贴英语一大作文全文（也可上方拍照裁切或上传 PDF/Word 导入）...'
+                      : `在此输入或粘贴${englishVariant}大作文全文（也可上方拍照裁切或上传 PDF/Word 导入）...`
                   }
                   className="w-full px-3.5 py-3 text-sm academic-input rounded-xl leading-[1.7] font-sans"
                 />
@@ -620,7 +678,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4" />
-                    开始英语一阅卷级批改
+                    开始{englishVariant}阅卷级批改
                   </>
                 )}
               </button>
@@ -661,6 +719,11 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                       >
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                            {item.english_variant ||
+                              (item.essay_type === 'large' && item.max_score === 15
+                                ? '英语二'
+                                : '英语一')}
+                            {' · '}
                             {item.essay_type === 'small' ? '小作文' : '大作文'}
                           </span>
                           <span className="text-xs font-mono font-bold text-[var(--accent-text)]">
@@ -718,10 +781,10 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
               </div>
               <div className="space-y-1.5 max-w-md mx-auto">
                 <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                  提交一篇英语一作文获取精细诊断报告
+                  提交一篇{englishVariant}作文获取精细诊断报告
                 </h3>
                 <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                  系统将严格按考研英语一大纲档位打分，逐条识别高频滥用模板套话、标出逐句扣分点，并生成升格范文。
+                  系统将严格按考研{englishVariant}大纲档位（{englishVariant === '英语二' ? '小作文10分 / 图表大作文15分' : '小作文10分 / 图画大作文20分'}）打分，逐条识别高频滥用模板套话、标出逐句扣分点，并生成升格范文。
                 </p>
               </div>
             </div>
@@ -733,9 +796,17 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
                       <span className="font-semibold text-[var(--accent-text)]">
+                        {activeRecord.english_variant ||
+                          (activeRecord.essay_type === 'large' && activeRecord.max_score === 15
+                            ? '英语二'
+                            : '英语一')}
+                        {' · '}
                         {activeRecord.essay_type === 'small'
                           ? 'Part A 小作文（应用文）'
-                          : 'Part B 大作文（图画/图表）'}
+                          : activeRecord.max_score === 15 ||
+                            activeRecord.english_variant === '英语二'
+                          ? 'Part B 大作文（图表作文）'
+                          : 'Part B 大作文（图画作文）'}
                       </span>
                       <span>·</span>
                       <span>{activeRecord.used_provider}</span>
@@ -743,7 +814,13 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({ token, config })
                       <span>{new Date(activeRecord.created_at).toLocaleString()}</span>
                     </div>
                     <h3 className="text-base font-bold text-[var(--text-primary)]">
-                      {activeRecord.prompt_title || '考研英语一作文精批诊断报告'}
+                      {activeRecord.prompt_title ||
+                        `考研${
+                          activeRecord.english_variant ||
+                          (activeRecord.essay_type === 'large' && activeRecord.max_score === 15
+                            ? '英语二'
+                            : '英语一')
+                        }作文精批诊断报告`}
                     </h3>
                   </div>
 

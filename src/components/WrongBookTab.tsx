@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BookMarked,
   BrainCircuit,
@@ -21,17 +21,20 @@ import {
   ProviderChoice,
   PublicConfig,
   Subject,
+  SubjectConfig,
   WrongQuestionRecord,
 } from '../types';
 import { apiFetch } from '../lib/api';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import { extractDocumentInBrowser } from '../lib/docParser';
+import { getSubjectColorStyle } from '../lib/subjects';
 import { MathText } from './MathText';
 import { ImageCropperModal } from './ImageCropperModal';
 
 interface WrongBookTabProps {
   token: string;
   config: PublicConfig;
+  subjects: SubjectConfig[];
   wrongQuestions: WrongQuestionRecord[];
   runningRepractice?: boolean;
   onRefreshWrongBook: () => Promise<void>;
@@ -43,8 +46,6 @@ interface WrongBookTabProps {
   onGoToGradeTab?: () => void;
 }
 
-const SUBJECTS: Subject[] = ['数学一', '英语一', '408'];
-const SUBJECT_FILTERS: Array<'全部' | Subject> = ['全部', '数学一', '英语一', '408'];
 const STATUS_FILTERS: Array<'全部' | MasteryStatus> = ['全部', '待巩固', '已重练', '已掌握'];
 const CATEGORY_FILTERS = [
   '全部',
@@ -79,12 +80,6 @@ const QUESTION_TYPES = [
   '英语阅读/写作',
 ];
 
-const SUBJECT_BADGE: Record<Subject, string> = {
-  '数学一': 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/25',
-  '英语一': 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
-  '408': 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/25',
-};
-
 function extractInitialThoughtProcess(item: WrongQuestionRecord): string {
   if (item.thought_process && item.thought_process.trim()) {
     return item.thought_process.trim();
@@ -98,6 +93,7 @@ function extractInitialThoughtProcess(item: WrongQuestionRecord): string {
 export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   token,
   config,
+  subjects,
   wrongQuestions,
   runningRepractice = false,
   onRefreshWrongBook,
@@ -105,6 +101,18 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   onStartBackgroundRepractice,
   onGoToGradeTab,
 }) => {
+  const enabledSubjectNames = useMemo(() => {
+    const active = subjects.filter((s) => s.enabled);
+    return (active.length > 0 ? active : subjects).map((s) => s.name);
+  }, [subjects]);
+
+  const subjectFilters = useMemo<Array<'全部' | Subject>>(() => {
+    const extra = wrongQuestions
+      .map((w) => w.subject)
+      .filter((s) => s && !enabledSubjectNames.includes(s));
+    return ['全部', ...Array.from(new Set([...enabledSubjectNames, ...extra]))];
+  }, [enabledSubjectNames, wrongQuestions]);
+
   const [subjectFilter, setSubjectFilter] = useState<'全部' | Subject>('全部');
   const [statusFilter, setStatusFilter] = useState<'全部' | MasteryStatus>('全部');
   const [categoryFilter, setCategoryFilter] = useState<string>('全部');
@@ -129,7 +137,21 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
 
   // Manual Wrong Entry Modal States (Zero-Answer supported + Thought Process)
   const [showManualModal, setShowManualModal] = useState(false);
-  const [manualSubject, setManualSubject] = useState<Subject>('数学一');
+  const [manualSubject, setManualSubject] = useState<Subject>(
+    () => enabledSubjectNames[0] || '数学一'
+  );
+
+  useEffect(() => {
+    if (enabledSubjectNames.length > 0 && !enabledSubjectNames.includes(manualSubject)) {
+      setManualSubject(enabledSubjectNames[0]);
+    }
+  }, [enabledSubjectNames, manualSubject]);
+
+  useEffect(() => {
+    if (subjectFilter !== '全部' && !subjectFilters.includes(subjectFilter)) {
+      setSubjectFilter('全部');
+    }
+  }, [subjectFilters, subjectFilter]);
   const [manualUnitTag, setManualUnitTag] = useState('');
   const [manualKnowledgePoint, setManualKnowledgePoint] = useState('');
   const [manualQType, setManualQType] = useState('综合题');
@@ -287,6 +309,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
     setManualHint('');
     if (subjectFilter !== '全部') {
       setManualSubject(subjectFilter);
+    } else if (enabledSubjectNames.length > 0 && !enabledSubjectNames.includes(manualSubject)) {
+      setManualSubject(enabledSubjectNames[0]);
     }
     setShowManualModal(true);
   };
@@ -450,7 +474,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 p-1 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-x-auto max-w-full">
-              {SUBJECT_FILTERS.map((subj) => (
+              {subjectFilters.map((subj) => (
                 <button
                   key={subj}
                   type="button"
@@ -738,7 +762,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                     <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-2">
                       <span
                         className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
-                          SUBJECT_BADGE[item.subject]
+                          getSubjectColorStyle(item.subject, subjects).badge
                         }`}
                       >
                         {item.subject}
@@ -1161,7 +1185,10 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                     onChange={(e) => setManualSubject(e.target.value as Subject)}
                     className="w-full px-3 py-2 text-xs academic-input rounded-xl"
                   >
-                    {SUBJECTS.map((s) => (
+                    {(enabledSubjectNames.includes(manualSubject)
+                      ? enabledSubjectNames
+                      : [manualSubject, ...enabledSubjectNames]
+                    ).map((s) => (
                       <option key={s} value={s}>
                         {s}
                       </option>

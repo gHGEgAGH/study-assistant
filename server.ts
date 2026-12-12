@@ -31,15 +31,36 @@ import {
   gradeEnglishEssayWorkflow,
   ocrEssayImageWorkflow,
 } from './server/essayAgent.ts';
+import {
+  DEFAULT_PRESET_ID,
+  getDefaultSubjectConfigs,
+  normalizeSubjectName,
+  sanitizeSubjectConfigs,
+} from './src/lib/subjects.ts';
+import type { SubjectConfig } from './src/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
-const VALID_SUBJECTS = new Set(['数学一', '英语一', '408']);
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_ICON_FILES = new Set(['180.png', '192.png', '512.png', 'maskable-512.png']);
 
 function sanitizeProvider(val: unknown): ProviderChoice {
   if (val === 'gemini' || val === 'openai_compatible') return val;
   return 'auto';
+}
+
+function parseSubjectParam(raw: unknown): string {
+  return normalizeSubjectName(raw);
+}
+
+function wrapSubjectSchemaError(errMsg: string): string {
+  const lower = (errMsg || '').toLowerCase();
+  if (
+    lower.includes('subject') &&
+    (lower.includes('check constraint') || lower.includes('23514'))
+  ) {
+    return '数据库当前仍保留旧版三科目（数一/英一/408）约束限制。请前往「系统设置」复制并到 Supabase SQL Editor 执行最新版 supabase_schema.sql 迁移脚本，即可支持数二、英二、机械原理及任意自定义专业课。';
+  }
+  return errMsg;
 }
 
 function isMissingTableErr(
@@ -53,6 +74,57 @@ function isMissingTableErr(
     lower.includes(tableName.toLowerCase()) &&
     (lower.includes('does not exist') || lower.includes('could not find'))
   );
+}
+
+async function loadUserSubjectProfile(userId: string): Promise<{
+  presetId: string;
+  subjects: SubjectConfig[];
+  tableMissing: boolean;
+  hasCustomProfile: boolean;
+}> {
+  try {
+    const admin = getAdminSupabase();
+    const { data, error } = await admin
+      .from('user_subject_profiles')
+      .select('preset_id, subjects_json')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      if (isMissingTableErr(error, 'user_subject_profiles')) {
+        return {
+          presetId: DEFAULT_PRESET_ID,
+          subjects: getDefaultSubjectConfigs(),
+          tableMissing: true,
+          hasCustomProfile: false,
+        };
+      }
+      throw new Error(error.message);
+    }
+
+    if (!data) {
+      return {
+        presetId: DEFAULT_PRESET_ID,
+        subjects: getDefaultSubjectConfigs(),
+        tableMissing: false,
+        hasCustomProfile: false,
+      };
+    }
+
+    return {
+      presetId: String(data.preset_id || DEFAULT_PRESET_ID),
+      subjects: sanitizeSubjectConfigs(data.subjects_json),
+      tableMissing: false,
+      hasCustomProfile: true,
+    };
+  } catch {
+    return {
+      presetId: DEFAULT_PRESET_ID,
+      subjects: getDefaultSubjectConfigs(),
+      tableMissing: false,
+      hasCustomProfile: false,
+    };
+  }
 }
 
 async function startServer() {
@@ -85,6 +157,7 @@ async function startServer() {
     let essayGradingsReady = false;
     let targetedReviewsReady = false;
     let pastExamsReady = false;
+    let subjectProfilesReady = false;
     let schemaCheckError = '';
 
     if (sb.configured) {
@@ -93,7 +166,7 @@ async function startServer() {
         const { error } = await admin.from('exams').select('id').limit(1);
         if (!error) {
           schemaReady = true;
-          const [matCheck, chunkCheck, draftCheck, essayCheck, reviewCheck, pastCheck] =
+          const [matCheck, chunkCheck, draftCheck, essayCheck, reviewCheck, pastCheck, subjCheck] =
             await Promise.all([
               admin.from('materials').select('id, book_name, char_count').limit(1),
               admin.from('material_chunks').select('id, chapter').limit(1),
@@ -101,12 +174,14 @@ async function startServer() {
               admin.from('essay_gradings').select('id').limit(1),
               admin.from('targeted_reviews').select('id').limit(1),
               admin.from('past_exam_papers').select('id').limit(1),
+              admin.from('user_subject_profiles').select('user_id').limit(1),
             ]);
           materialColsReady = !matCheck.error && !chunkCheck.error;
           gradingDraftsReady = !draftCheck.error;
           essayGradingsReady = !essayCheck.error;
           targetedReviewsReady = !reviewCheck.error;
           pastExamsReady = !pastCheck.error;
+          subjectProfilesReady = !subjCheck.error;
         } else {
           schemaCheckError = error.message;
         }
@@ -126,6 +201,8 @@ async function startServer() {
       essayGradingsReady,
       targetedReviewsReady,
       pastExamsReady,
+      subjectProfilesReady,
+      flexibleSubjectsReady: subjectProfilesReady,
       schemaCheckError,
       llm,
     });
@@ -142,19 +219,76 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
+  // User Subject & Major Profile Configuration (Strict user_id Isolation)
+  // ---------------------------------------------------------------------------
+  app.get('/api/subjects', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const profile = await loadUserSubjectProfile(req.authUser!.id);
+      res.json(profile);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取科目配置失败' });
+    }
+  });
+
+  app.put('/api/subjects', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const { presetId, subjects } = req.body as {
+        presetId?: string;
+        subjects?: unknown;
+      };
+      const cleanSubjects = sanitizeSubjectConfigs(subjects);
+      const cleanPresetId = String(presetId || 'custom').trim().slice(0, 60) || 'custom';
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+
+      const { error } = await admin.from('user_subject_profiles').upsert(
+        {
+          user_id: userId,
+          preset_id: cleanPresetId,
+          subjects_json: cleanSubjects,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+
+      if (error) {
+        if (isMissingTableErr(error, 'user_subject_profiles')) {
+          res.json({
+            ok: true,
+            presetId: cleanPresetId,
+            subjects: cleanSubjects,
+            tableMissing: true,
+          });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({
+        ok: true,
+        presetId: cleanPresetId,
+        subjects: cleanSubjects,
+        tableMissing: false,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存科目配置失败' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // Tab 1: Materials (RAG Ingestion) & Exam Generation
   // ---------------------------------------------------------------------------
   app.get('/api/materials', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const admin = getAdminSupabase();
-      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      const subject = parseSubjectParam(req.query.subject);
       let query = admin
         .from('materials')
         .select('*')
         .eq('user_id', req.authUser!.id)
         .order('created_at', { ascending: false });
 
-      if (VALID_SUBJECTS.has(subject)) {
+      if (subject) {
         query = query.eq('subject', subject);
       }
 
@@ -253,9 +387,9 @@ async function startServer() {
         summary?: string;
       };
 
-      const subj = String(subject || '').trim();
-      if (!VALID_SUBJECTS.has(subj)) {
-        res.status(400).json({ error: '科目必须为 数学一、英语一 或 408。' });
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
+        res.status(400).json({ error: '请先选择或填写有效科目名称。' });
         return;
       }
       const cleanBookName = String(bookName || filename || '')
@@ -290,7 +424,7 @@ async function startServer() {
         .single();
 
       if (matErr || !materialRow) {
-        throw new Error(matErr?.message || '初始化教辅记录失败');
+        throw new Error(wrapSubjectSchemaError(matErr?.message || '初始化教辅记录失败'));
       }
 
       res.json({ materialId: materialRow.id });
@@ -766,9 +900,10 @@ async function startServer() {
     }
   }
 
-  function buildExamWorkflowInput(userId: string, body: Record<string, unknown>) {
+  async function buildExamWorkflowInput(userId: string, body: Record<string, unknown>) {
     const {
       subject,
+      subjectConfig,
       units,
       materialIds,
       durationMin,
@@ -785,9 +920,9 @@ async function startServer() {
       providerChoice,
     } = body;
 
-    const subj = String(subject || '');
-    if (!VALID_SUBJECTS.has(subj)) {
-      throw new Error('请选择有效科目：数学一、英语一或 408。');
+    const subj = parseSubjectParam(subject);
+    if (!subj) {
+      throw new Error('请选择有效科目。');
     }
 
     const validMode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收' =
@@ -818,9 +953,21 @@ async function startServer() {
           .slice(0, 10)
       : undefined;
 
+    const profile = await loadUserSubjectProfile(userId);
+    const mergedConfigs = [...profile.subjects];
+    if (subjectConfig && typeof subjectConfig === 'object') {
+      const sanitizedOne = sanitizeSubjectConfigs([subjectConfig])[0];
+      if (sanitizedOne) {
+        const idx = mergedConfigs.findIndex((s) => s.name === sanitizedOne.name);
+        if (idx >= 0) mergedConfigs[idx] = sanitizedOne;
+        else mergedConfigs.push(sanitizedOne);
+      }
+    }
+
     return {
       userId,
-      subject: subj as '数学一' | '英语一' | '408',
+      subject: subj,
+      subjectConfigs: mergedConfigs,
       units: cleanUnits,
       materialIds: Array.isArray(materialIds) ? materialIds.map(String) : undefined,
       durationMin: Math.max(15, Math.min(240, Number(durationMin) || 90)),
@@ -847,14 +994,14 @@ async function startServer() {
 
   app.post('/api/exams/generate', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const workflowInput = buildExamWorkflowInput(
+      const workflowInput = await buildExamWorkflowInput(
         req.authUser!.id,
         (req.body || {}) as Record<string, unknown>
       );
       const result = await generateExamWorkflow(workflowInput);
       res.json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '智能出卷失败';
+      const msg = wrapSubjectSchemaError(err instanceof Error ? err.message : '智能出卷失败');
       const status = msg.includes('请选择有效科目') ? 400 : 500;
       res.status(status).json({ error: msg });
     }
@@ -863,7 +1010,7 @@ async function startServer() {
   app.post('/api/exams/generate-async', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       pruneOldExamJobs();
-      const workflowInput = buildExamWorkflowInput(
+      const workflowInput = await buildExamWorkflowInput(
         req.authUser!.id,
         (req.body || {}) as Record<string, unknown>
       );
@@ -901,7 +1048,9 @@ async function startServer() {
           job.updatedAt = Date.now();
         } catch (err) {
           job.status = 'error';
-          job.errorMessage = err instanceof Error ? err.message : '智能出卷失败';
+          job.errorMessage = wrapSubjectSchemaError(
+            err instanceof Error ? err.message : '智能出卷失败'
+          );
           job.updatedAt = Date.now();
         }
       });
@@ -1074,7 +1223,7 @@ async function startServer() {
   app.get('/api/wrong-questions', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const admin = getAdminSupabase();
-      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      const subject = parseSubjectParam(req.query.subject);
       const status = typeof req.query.status === 'string' ? req.query.status : '';
 
       let query = admin
@@ -1083,7 +1232,7 @@ async function startServer() {
         .eq('user_id', req.authUser!.id)
         .order('created_at', { ascending: false });
 
-      if (VALID_SUBJECTS.has(subject)) {
+      if (subject) {
         query = query.eq('subject', subject);
       }
       if (status === '待巩固' || status === '已重练' || status === '已掌握') {
@@ -1232,7 +1381,7 @@ async function startServer() {
 
   // Helper: Diagnose student's thought process & auto-classify error category
   async function diagnoseWrongThought(params: {
-    subject: '数学一' | '英语一' | '408';
+    subject: string;
     stem: string;
     answer: string;
     analysis: string;
@@ -1242,7 +1391,7 @@ async function startServer() {
   }) {
     const systemInstruction = `你是考研【${params.subject}】思维诊断与错因归类专家。
 请阅读原题干、参考答案解析（如有）与学生填写的「解题思路与错误过程」，完成两件事：
-1. 针对学生卡壳或误判的那一步，给出清晰、精准、可落地的纠正反馈（数学公式用 LaTeX $...$ 或 $$...$$，408 代码用代码块）。
+1. 针对学生卡壳或误判的那一步，给出清晰、精准、可落地的纠正反馈（数学/工科公式用 LaTeX $...$ 或 $$...$$，代码用代码块）。
 2. 自动提炼最准确的错因主分类（必须从以下标签中选一个最匹配的：概念混淆 | 计算失误 | 边界遗漏 | 审题偏差 | 步骤缺失 | 方法低效 | 知识盲区）并写一句避坑提示。
 必须严格返回合法 JSON：
 {
@@ -1321,7 +1470,7 @@ ${params.thoughtProcess}
       };
 
       const diagnosis = await diagnoseWrongThought({
-        subject: row.subject as '数学一' | '英语一' | '408',
+        subject: String(row.subject || '数学一'),
         stem: q.stem || row.unit_tag || '错题记录',
         answer: q.answer || '',
         analysis: q.analysis || '',
@@ -1370,7 +1519,7 @@ ${params.thoughtProcess}
 
       await upsertWeakPoint({
         userId: req.authUser!.id,
-        subject: row.subject as '数学一' | '英语一' | '408',
+        subject: String(row.subject || '数学一'),
         subModule: row.unit_tag || '错题思路复盘',
         knowledgePoint: diagnosis.refinedKnowledgePoint,
         pitfallNote: `[${diagnosis.errorCategory}] ${diagnosis.pitfallNote || cleanThought.slice(0, 80)}`,
@@ -1403,7 +1552,8 @@ ${params.thoughtProcess}
       throw new Error('未找到选中的错题记录。');
     }
 
-    const targetSubject = rows[0].subject as '数学一' | '英语一' | '408';
+    const targetSubject = String(rows[0].subject || '数学一');
+    const profile = await loadUserSubjectProfile(params.userId);
     const points = Array.from(
       new Set(
         rows.map(
@@ -1429,6 +1579,7 @@ ${params.thoughtProcess}
     const generated = await generateExamWorkflow({
       userId: params.userId,
       subject: targetSubject,
+      subjectConfigs: profile.subjects,
       units: points,
       durationMin: Math.max(30, rows.length * 15),
       difficulty: '强化',
@@ -1696,7 +1847,7 @@ ${params.thoughtProcess}
         providerChoice?: unknown;
       };
 
-      const subj = VALID_SUBJECTS.has(String(subject)) ? String(subject) : '数学一';
+      const subj = parseSubjectParam(subject) || '数学一';
       if (!imageBase64 || !mimeType) {
         res.status(400).json({ error: '请先上传题目图片。' });
         return;
@@ -1704,7 +1855,7 @@ ${params.thoughtProcess}
 
       const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
       const visionRes = await generateWithVision({
-        systemInstruction: `你是考研【${subj}】错题录入整理助手。请精准识别图片中的题目与已知解答/笔记，整理为规范文本（数学公式使用 LaTeX $...$ / $$...$$，408 代码使用代码块）。
+        systemInstruction: `你是考研【${subj}】错题录入整理助手。请精准识别图片中的题目与已知解答/笔记，整理为规范文本（数学/工科公式使用 LaTeX $...$ / $$...$$，代码使用代码块）。
 必须严格返回合法 JSON：
 {
   "stem": "完整清晰的题干文本（含选项，如有）",
@@ -1769,9 +1920,9 @@ ${params.thoughtProcess}
         mimeType?: string;
       };
 
-      const subj = String(subject || '').trim() as '数学一' | '英语一' | '408';
-      if (!VALID_SUBJECTS.has(subj)) {
-        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
+        res.status(400).json({ error: '请选择或填写有效科目。' });
         return;
       }
 
@@ -1899,7 +2050,7 @@ ${params.thoughtProcess}
           .single();
 
         if (examErr || !createdExam) {
-          throw new Error(examErr?.message || '初始化手动错题容器失败');
+          throw new Error(wrapSubjectSchemaError(examErr?.message || '初始化手动错题容器失败'));
         }
         containerExam = createdExam;
       }
@@ -2294,7 +2445,7 @@ ${params.thoughtProcess}
         name: 'Stepwise',
         short_name: 'Stepwise',
         description:
-          '面向数学一、英语一与408的智能阶段出卷、批量批改、错题归档与查漏补缺系统。',
+          '多专业考研智能阶段出卷、批量批改、错题归档与查漏补缺备考系统。',
         theme_color: '#4F46E5',
         background_color: '#FAF9F6',
         display: 'standalone',
@@ -2315,7 +2466,7 @@ ${params.thoughtProcess}
   app.get('/api/weak-points', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const admin = getAdminSupabase();
-      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      const subject = parseSubjectParam(req.query.subject);
       let query = admin
         .from('weak_points')
         .select('*')
@@ -2323,7 +2474,7 @@ ${params.thoughtProcess}
         .order('mastery_score', { ascending: true })
         .order('hit_count', { ascending: false });
 
-      if (VALID_SUBJECTS.has(subject)) {
+      if (subject) {
         query = query.eq('subject', subject);
       }
 
@@ -2347,7 +2498,8 @@ ${params.thoughtProcess}
           providerChoice?: unknown;
         };
 
-      if (!subject || !VALID_SUBJECTS.has(subject)) {
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
         res.status(400).json({ error: '请选择有效科目。' });
         return;
       }
@@ -2356,9 +2508,11 @@ ${params.thoughtProcess}
         ? imageBase64.replace(/^data:image\/\w+;base64,/, '')
         : undefined;
 
+      const profile = await loadUserSubjectProfile(req.authUser!.id);
       const result = await analyzeExternalProblemWorkflow({
         userId: req.authUser!.id,
-        subject: subject as '数学一' | '英语一' | '408',
+        subject: subj,
+        subjectConfigs: profile.subjects,
         problemText,
         imageBase64: cleanBase64,
         mimeType,
@@ -2368,7 +2522,9 @@ ${params.thoughtProcess}
 
       res.json(result);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '难题联合剖析失败' });
+      res.status(500).json({
+        error: wrapSubjectSchemaError(err instanceof Error ? err.message : '难题联合剖析失败'),
+      });
     }
   });
 
@@ -2392,13 +2548,11 @@ ${params.thoughtProcess}
         return;
       }
 
+      const cleanSubjectHint = parseSubjectParam(subjectHint);
       const result = await transcribeAudio({
         base64Audio: cleanBase64,
         mimeType: typeof mimeType === 'string' ? mimeType : 'audio/webm',
-        subjectHint:
-          typeof subjectHint === 'string' && VALID_SUBJECTS.has(subjectHint)
-            ? subjectHint
-            : undefined,
+        subjectHint: cleanSubjectHint || undefined,
         provider: sanitizeProvider(providerChoice),
       });
 
@@ -2450,7 +2604,8 @@ ${params.thoughtProcess}
         providerChoice?: unknown;
       };
 
-      if (!subject || !VALID_SUBJECTS.has(subject)) {
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
         res.status(400).json({ error: '请选择有效科目。' });
         return;
       }
@@ -2459,6 +2614,7 @@ ${params.thoughtProcess}
         return;
       }
 
+      const profile = await loadUserSubjectProfile(req.authUser!.id);
       const jobId = crypto.randomUUID();
       const now = Date.now();
       const job: TargetedReviewJobState = {
@@ -2480,7 +2636,8 @@ ${params.thoughtProcess}
         try {
           const result = await generateTargetedReviewWorkflow({
             userId: req.authUser!.id,
-            subject: subject as '数学一' | '英语一' | '408',
+            subject: subj,
+            subjectConfigs: profile.subjects,
             weakPointIds: cleanWeakIds,
             providerChoice: cleanProvider,
             onProgress: (info) => {
@@ -2566,7 +2723,8 @@ ${params.thoughtProcess}
         providerChoice?: unknown;
       };
 
-      if (!subject || !VALID_SUBJECTS.has(subject)) {
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
         res.status(400).json({ error: '请选择有效科目。' });
         return;
       }
@@ -2575,9 +2733,11 @@ ${params.thoughtProcess}
         return;
       }
 
+      const profile = await loadUserSubjectProfile(req.authUser!.id);
       const result = await generateTargetedReviewWorkflow({
         userId: req.authUser!.id,
-        subject: subject as '数学一' | '英语一' | '408',
+        subject: subj,
+        subjectConfigs: profile.subjects,
         weakPointIds,
         providerChoice: sanitizeProvider(providerChoice),
       });
@@ -2624,14 +2784,14 @@ ${params.thoughtProcess}
   app.get('/api/targeted-reviews', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const admin = getAdminSupabase();
-      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      const subject = parseSubjectParam(req.query.subject);
       let query = admin
         .from('targeted_reviews')
         .select('*')
         .eq('user_id', req.authUser!.id)
         .order('created_at', { ascending: false });
 
-      if (VALID_SUBJECTS.has(subject)) {
+      if (subject) {
         query = query.eq('subject', subject);
       }
 
@@ -2959,10 +3119,11 @@ ${params.thoughtProcess}
 
   app.post('/api/essays/ocr-image', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { imageBase64, mimeType, essayType, providerChoice } = req.body as {
+      const { imageBase64, mimeType, essayType, englishVariant, providerChoice } = req.body as {
         imageBase64?: string;
         mimeType?: string;
         essayType?: string;
+        englishVariant?: string;
         providerChoice?: unknown;
       };
 
@@ -2973,10 +3134,12 @@ ${params.thoughtProcess}
 
       const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
       const normalizedType: EssayType = essayType === 'small' ? 'small' : 'large';
+      const normalizedVariant = englishVariant === '英语二' ? '英语二' : '英语一';
       const result = await ocrEssayImageWorkflow({
         base64Data: cleanBase64,
         mimeType,
         essayType: normalizedType,
+        englishVariant: normalizedVariant,
         providerChoice: sanitizeProvider(providerChoice),
       });
 
@@ -2990,6 +3153,7 @@ ${params.thoughtProcess}
     try {
       const {
         essayType,
+        englishVariant,
         promptTitle,
         promptImageBase64,
         promptImageMimeType,
@@ -2997,6 +3161,7 @@ ${params.thoughtProcess}
         providerChoice,
       } = req.body as {
         essayType?: string;
+        englishVariant?: string;
         promptTitle?: string;
         promptImageBase64?: string;
         promptImageMimeType?: string;
@@ -3033,9 +3198,11 @@ ${params.thoughtProcess}
           ? promptImageMimeType
           : 'image/jpeg';
 
+      const normalizedVariant = englishVariant === '英语二' ? '英语二' : '英语一';
       const result = await gradeEnglishEssayWorkflow({
         userId: req.authUser!.id,
         essayType,
+        englishVariant: normalizedVariant,
         promptTitle: typeof promptTitle === 'string' ? promptTitle : '',
         promptImageBase64: cleanPromptImg || undefined,
         promptImageMimeType: cleanPromptImg ? cleanPromptMime : undefined,
@@ -3050,7 +3217,7 @@ ${params.thoughtProcess}
         visionNotice: result.visionNotice,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '英语一作文批改失败';
+      const msg = err instanceof Error ? err.message : '考研英语作文批改失败';
       const status = msg.includes('essay_gradings') ? 503 : 500;
       res.status(status).json({ error: msg });
     }
@@ -3078,12 +3245,12 @@ ${params.thoughtProcess}
   });
 
   // ---------------------------------------------------------------------------
-  // Independent 20-Year Real Exam Bank (数学一 / 英语一 / 408)
+  // Independent 20-Year Real Exam Bank (Multi-Subject Extensible)
   // ---------------------------------------------------------------------------
   app.get('/api/past-exams', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const admin = getAdminSupabase();
-      const subject = typeof req.query.subject === 'string' ? req.query.subject : '';
+      const subject = parseSubjectParam(req.query.subject);
       const yearRaw = typeof req.query.year === 'string' ? Number(req.query.year) : NaN;
       const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
@@ -3094,7 +3261,7 @@ ${params.thoughtProcess}
         .order('exam_year', { ascending: false })
         .order('created_at', { ascending: false });
 
-      if (VALID_SUBJECTS.has(subject)) {
+      if (subject) {
         query = query.eq('subject', subject);
       }
       if (Number.isInteger(yearRaw) && yearRaw >= 1995 && yearRaw <= 2035) {
@@ -3134,7 +3301,7 @@ ${params.thoughtProcess}
         providerChoice?: unknown;
       };
 
-      const subj = VALID_SUBJECTS.has(String(subject)) ? String(subject) : '数学一';
+      const subj = parseSubjectParam(subject) || '数学一';
       if (!imageBase64 || !mimeType) {
         res.status(400).json({ error: '请先上传真题照片。' });
         return;
@@ -3143,7 +3310,7 @@ ${params.thoughtProcess}
       const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
       const partLabel = targetPart === 'answer' ? '参考答案与解析' : '真题试卷正文';
       const visionRes = await generateWithVision({
-        systemInstruction: `你是考研【${subj}】历年真题数字化转录助手。请精准还原图片中的${partLabel}，数学公式严格使用 LaTeX（$...$ / $$...$$），408 代码使用 Markdown 代码块，保留题号与选项结构。只输出整理后的文本，不要多余寒暄。`,
+        systemInstruction: `你是考研【${subj}】历年真题数字化转录助手。请精准还原图片中的${partLabel}，数学/工科公式严格使用 LaTeX（$...$ / $$...$$），代码使用 Markdown 代码块，保留题号与选项结构。只输出整理后的文本，不要多余寒暄。`,
         prompt: `请精准提取这张考研【${subj}】历年真题图片中的${partLabel}：`,
         base64Data: cleanBase64,
         mimeType,
@@ -3169,9 +3336,9 @@ ${params.thoughtProcess}
           sourceType?: string;
         };
 
-      const subj = String(subject || '').trim();
-      if (!VALID_SUBJECTS.has(subj)) {
-        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
+        res.status(400).json({ error: '请选择有效科目。' });
         return;
       }
 
@@ -3229,7 +3396,7 @@ ${params.thoughtProcess}
           });
           return;
         }
-        throw new Error(error.message);
+        throw new Error(wrapSubjectSchemaError(error.message));
       }
 
       res.json({ paper });
@@ -3253,9 +3420,9 @@ ${params.thoughtProcess}
         }>;
       };
 
-      const subj = String(subject || '').trim();
-      if (!VALID_SUBJECTS.has(subj)) {
-        res.status(400).json({ error: '请选择有效科目：数学一、英语一或 408。' });
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
+        res.status(400).json({ error: '请选择有效科目。' });
         return;
       }
 

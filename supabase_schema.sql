@@ -1,6 +1,6 @@
 -- ============================================================================
--- day in and day out · 考研（数学一 / 英语一 / 408）阶段模拟与查漏补缺系统
--- Supabase PostgreSQL + RLS 多账号隔离 + Storage 初始化脚本
+-- Stepwise · 多专业考研智能备考与查漏补缺系统
+-- Supabase PostgreSQL + RLS 多账号隔离 + Storage 初始化/增量升级脚本
 -- 请在 Supabase Dashboard -> SQL Editor 中粘贴全部内容并点击 Run 执行
 -- ============================================================================
 
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS public.materials (
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   filename TEXT NOT NULL,
   book_name TEXT NOT NULL DEFAULT '',
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   unit_tag TEXT NOT NULL DEFAULT '通用章节',
   file_type TEXT NOT NULL,
   chunk_count INTEGER NOT NULL DEFAULT 0,
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS public.material_chunks (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   material_id UUID NOT NULL REFERENCES public.materials(id) ON DELETE CASCADE,
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   unit_tag TEXT NOT NULL DEFAULT '通用章节',
   chapter TEXT NOT NULL DEFAULT '未分章节',
   filename TEXT NOT NULL,
@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS public.exams (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   units TEXT NOT NULL,
   mode TEXT NOT NULL CHECK (mode IN ('单元测验', '错题回顾', '错题重练', '全书考核', '查漏验收')),
   difficulty TEXT NOT NULL DEFAULT '强化',
@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS public.wrong_questions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   question_id UUID NOT NULL REFERENCES public.questions(id) ON DELETE CASCADE,
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   unit_tag TEXT DEFAULT '',
   user_image_path TEXT DEFAULT '',
   score NUMERIC(5,1) NOT NULL DEFAULT 0,
@@ -98,7 +98,7 @@ ALTER TABLE public.wrong_questions ADD COLUMN IF NOT EXISTS thought_process TEXT
 CREATE TABLE IF NOT EXISTS public.weak_points (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   sub_module TEXT NOT NULL DEFAULT '核心模块',
   knowledge_point TEXT NOT NULL,
   hit_count INTEGER NOT NULL DEFAULT 1,
@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS public.essay_gradings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   essay_type TEXT NOT NULL CHECK (essay_type IN ('small', 'large')),
+  english_variant TEXT NOT NULL DEFAULT '英语一',
   prompt_title TEXT NOT NULL DEFAULT '',
   essay_text TEXT NOT NULL,
   score NUMERIC(4,1) NOT NULL DEFAULT 0,
@@ -209,7 +210,7 @@ CREATE TABLE IF NOT EXISTS public.essay_gradings (
 CREATE TABLE IF NOT EXISTS public.targeted_reviews (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   review_title TEXT NOT NULL,
   lecture_markdown TEXT NOT NULL,
   verification_quiz_json JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -228,7 +229,7 @@ CREATE TABLE IF NOT EXISTS public.targeted_reviews (
 CREATE TABLE IF NOT EXISTS public.past_exam_papers (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  subject TEXT NOT NULL CHECK (subject IN ('数学一', '英语一', '408')),
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
   exam_year INTEGER NOT NULL CHECK (exam_year >= 1995 AND exam_year <= 2035),
   title TEXT NOT NULL,
   source_type TEXT NOT NULL DEFAULT 'manual' CHECK (source_type IN ('manual', 'file', 'ocr')),
@@ -257,6 +258,49 @@ CREATE POLICY "targeted_reviews_user_isolation" ON public.targeted_reviews
 
 DROP POLICY IF EXISTS "past_exam_papers_user_isolation" ON public.past_exam_papers;
 CREATE POLICY "past_exam_papers_user_isolation" ON public.past_exam_papers
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- 11B. 多专业/多科目可扩展架构增量迁移（安全移除旧版 3 科目 CHECK 限制 + 补齐字段 + 用户科目配置表）
+ALTER TABLE public.essay_gradings
+  ADD COLUMN IF NOT EXISTS english_variant TEXT NOT NULL DEFAULT '英语一';
+
+DO $$
+DECLARE
+  r RECORD;
+BEGIN
+  FOR r IN
+    SELECT con.conname, rel.relname
+    FROM pg_constraint con
+    JOIN pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND rel.relname IN (
+        'materials',
+        'material_chunks',
+        'exams',
+        'wrong_questions',
+        'weak_points',
+        'targeted_reviews',
+        'past_exam_papers'
+      )
+      AND con.contype = 'c'
+      AND pg_get_constraintdef(con.oid) LIKE '%subject%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I DROP CONSTRAINT IF EXISTS %I', r.relname, r.conname);
+  END LOOP;
+END $$;
+
+CREATE TABLE IF NOT EXISTS public.user_subject_profiles (
+  user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  preset_id TEXT NOT NULL DEFAULT 'kaoyan_cs',
+  subjects_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.user_subject_profiles ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_subject_profiles_isolation" ON public.user_subject_profiles;
+CREATE POLICY "user_subject_profiles_isolation" ON public.user_subject_profiles
   FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
 
 -- 12. 私有 Storage 存储桶（存放手写答题卡照片、难题截图与自定义 PWA 图标）
