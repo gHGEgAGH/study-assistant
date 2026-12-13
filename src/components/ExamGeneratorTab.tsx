@@ -103,13 +103,7 @@ function stripOptionPrefix(opt: string): string {
   return opt.trim().replace(/^\(?[A-F]\)?[\.\s、:：)）]+\s*/i, '');
 }
 
-function getWorkbookSpaceClass(qType: string, hasOptions: boolean): string {
-  if (hasOptions) {
-    return 'min-h-[88px] print:min-h-[115px]';
-  }
-  if (/填空/.test(qType)) {
-    return 'min-h-[96px] print:min-h-[125px]';
-  }
+function getWorkbookSpaceClass(qType: string): string {
   if (/小作文/.test(qType)) {
     return 'min-h-[400px] print:min-h-[480px]';
   }
@@ -1493,7 +1487,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               <button
                 type="button"
                 onClick={() => setWorkbookSpacing((v) => !v)}
-                title="开启后在每题下方保留做题本式留白区，方便手写演算或导出刷题"
+                title="开启后在大题下方保留做题本式留白区，方便手写演算或导出刷题"
                 className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
                   workbookSpacing
                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
@@ -1894,6 +1888,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                         const selectedIdx = selectedPracticeOptions[q.id];
                         const hasOptions =
                           Array.isArray(q.options_json) && q.options_json.length > 0;
+                        const isChoiceQuestion =
+                          hasOptions || /选择|单选|多选/.test(q.q_type || '');
                         const isFillBlank = /填空/.test(q.q_type || '');
 
                         const isMarked = selectedMarkQuestionIds.includes(q.id);
@@ -2010,41 +2006,25 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               </div>
                             )}
 
-                            {/* Workbook-style Blank Answer Area (visible on screen & clean pure paper space on print/PDF) */}
-                            {workbookSpacing ? (
-                              <div
-                                className={`pdf-workbook-box ml-6 mt-3 rounded-xl border border-dashed border-[var(--border-subtle)]/90 bg-[var(--bg-canvas)]/45 p-3 flex flex-col justify-between print:border-0 print:bg-transparent print:p-0 print:rounded-none ${getWorkbookSpaceClass(
-                                  q.q_type || '',
-                                  hasOptions
-                                )}`}
-                              >
-                                <span
-                                  aria-hidden="true"
-                                  className="print:hidden no-print text-[11px] text-[var(--text-muted)]/60 select-none"
+                            {/* Workbook-style Blank Answer Area (big/essay questions only; choice & fill-in-the-blank have no scratch box) */}
+                            {!isChoiceQuestion &&
+                              !isFillBlank &&
+                              (workbookSpacing ? (
+                                <div
+                                  className={`pdf-workbook-box ml-6 mt-3 rounded-xl border border-dashed border-[var(--border-subtle)]/90 bg-[var(--bg-canvas)]/45 p-3 flex flex-col justify-between print:border-0 print:bg-transparent print:p-0 print:rounded-none ${getWorkbookSpaceClass(
+                                    q.q_type || ''
+                                  )}`}
                                 >
-                                  {hasOptions
-                                    ? '演算 / 草稿留白区'
-                                    : isFillBlank
-                                    ? '填空作答与草稿留白区'
-                                    : '解答与演算留白区'}
-                                </span>
-                                {isFillBlank && (
-                                  <div className="hidden print:block pdf-only pt-2">
-                                    <span className="text-xs text-slate-500 mr-2">答：</span>
-                                    <span className="inline-block w-60 border-b border-slate-400 h-4" />
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              !hasOptions &&
-                              (isFillBlank ? (
-                                <div className="hidden print:block pdf-only pl-6 pt-1">
-                                  <span className="inline-block w-56 border-b border-slate-400 h-5" />
+                                  <span
+                                    aria-hidden="true"
+                                    className="print:hidden no-print text-[11px] text-[var(--text-muted)]/60 select-none"
+                                  >
+                                    解答与演算留白区
+                                  </span>
                                 </div>
                               ) : (
                                 <div className="hidden print:block pdf-only h-24" />
-                              ))
-                            )}
+                              ))}
                           </div>
                         );
                       })}
