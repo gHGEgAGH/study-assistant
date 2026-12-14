@@ -39,7 +39,30 @@ import {
 } from './src/lib/subjects.ts';
 import type { SubjectConfig } from './src/types.ts';
 
-const PORT = Number(process.env.PORT) || 3000;
+function resolveServerPort(): number {
+  for (let i = 0; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    if (arg === '--port' && process.argv[i + 1]) {
+      const parsed = Number(process.argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT) || 3000;
+  if (Number.isInteger(envPort) && envPort > 0 && envPort < 65536) {
+    if (nginxPort && envPort === nginxPort) {
+      return defaultAppPort;
+    }
+    return envPort;
+  }
+  return defaultAppPort;
+}
+
+const PORT = resolveServerPort();
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_ICON_FILES = new Set(['180.png', '192.png', '512.png', 'maskable-512.png']);
 
@@ -3806,11 +3829,12 @@ ${params.thoughtProcess}
   // Vite Middleware (Dev) or Static Assets (Prod)
   // ---------------------------------------------------------------------------
   if (process.env.NODE_ENV !== 'production') {
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         ws: { server: httpServer },
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: disableHmr ? false : { server: httpServer },
       },
       appType: 'spa',
     });
@@ -3823,10 +3847,18 @@ ${params.thoughtProcess}
     });
   }
 
+  httpServer.on('error', (err) => {
+    console.error('HTTP server error:', err);
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Kaoyan Exam Studio running on http://0.0.0.0:${PORT}`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection in server:', reason);
+});
 
 startServer().catch((err) => {
   console.error('Failed to start server:', err);
