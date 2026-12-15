@@ -329,3 +329,1362 @@ CREATE POLICY "kaoyan_storage_delete" ON storage.objects
   FOR DELETE TO authenticated
   USING (bucket_id = 'kaoyan-uploads' AND (storage.foldername(name))[1] = auth.uid()::text);
 
+-- ============================================================================
+-- 13. Stepwise 2.0 学习中心增量迁移（幂等追加，零破坏旧表结构）
+-- 新增 6 张核心业务表：
+--   1. study_plans      学习日计划
+--   2. review_schedule  间隔重复复习调度队列（关联 wrong_questions / weak_points）
+--   3. study_tasks      每日学习任务（可关联学习计划与复习调度）
+--   4. study_sessions   专注学习计时会话（单用户同时仅允许 1 个活动会话）
+--   5. daily_reviews    每日学习复盘记录
+--   6. review_attempts  复习作答与纠错不可变历史记录（append-only）
+-- ============================================================================
+
+-- 13.1 学习日计划表 (study_plans)
+CREATE TABLE IF NOT EXISTS public.study_plans (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  plan_date DATE NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  goal_summary TEXT NOT NULL DEFAULT '',
+  target_minutes INTEGER NOT NULL DEFAULT 240 CHECK (target_minutes BETWEEN 15 AND 960),
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'ai_confirmed')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'archived')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_study_plans_id_user UNIQUE (id, user_id),
+  CONSTRAINT uq_study_plans_user_date UNIQUE (user_id, plan_date)
+);
+
+-- 13.2 间隔重复复习调度表 (review_schedule)
+-- 新表 -> 旧表采用单列外键 ON DELETE SET NULL + 同用户归属触发器 + 快照字段
+-- 当原错题或薄弱点被删除置空时，BEFORE UPDATE 触发器自动置为 status = 'archived'，避免与二选一约束冲突
+CREATE TABLE IF NOT EXISTS public.review_schedule (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  wrong_question_id UUID REFERENCES public.wrong_questions(id) ON DELETE SET NULL,
+  weak_point_id UUID REFERENCES public.weak_points(id) ON DELETE SET NULL,
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
+  knowledge_point TEXT NOT NULL DEFAULT '',
+  source_title TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL CHECK (source_type IN ('wrong_question', 'weak_point')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'completed', 'archived')),
+  archived_reason TEXT NOT NULL DEFAULT '',
+  step_index INTEGER NOT NULL DEFAULT 0 CHECK (step_index BETWEEN 0 AND 4),
+  interval_days INTEGER NOT NULL DEFAULT 1 CHECK (interval_days >= 1 AND interval_days <= 365),
+  due_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  consecutive_correct INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_correct >= 0),
+  repeat_error_count INTEGER NOT NULL DEFAULT 0 CHECK (repeat_error_count >= 0),
+  schedule_epoch_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_reviewed_at TIMESTAMPTZ,
+  understanding_score NUMERIC(5,2) NOT NULL DEFAULT 0 CHECK (understanding_score >= 0 AND understanding_score <= 100),
+  application_score NUMERIC(5,2) NOT NULL DEFAULT 0 CHECK (application_score >= 0 AND application_score <= 100),
+  stability_score NUMERIC(5,2) NOT NULL DEFAULT 0 CHECK (stability_score >= 0 AND stability_score <= 100),
+  overall_mastery NUMERIC(5,2) NOT NULL DEFAULT 0 CHECK (overall_mastery >= 0 AND overall_mastery <= 100),
+  mastery_label TEXT NOT NULL DEFAULT 'insufficient_data' CHECK (mastery_label IN ('insufficient_data', 'not_mastered', 'unstable', 'fragile_application', 'mastered')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_review_schedule_id_user UNIQUE (id, user_id),
+  CONSTRAINT chk_review_schedule_source_xor CHECK (
+    (status = 'archived') OR ((wrong_question_id IS NOT NULL) <> (weak_point_id IS NOT NULL))
+  ),
+  CONSTRAINT chk_review_schedule_source_type_match CHECK (
+    (status = 'archived')
+    OR (source_type = 'wrong_question' AND wrong_question_id IS NOT NULL AND weak_point_id IS NULL)
+    OR (source_type = 'weak_point' AND weak_point_id IS NOT NULL AND wrong_question_id IS NULL)
+  )
+);
+
+-- 13.3 每日学习任务表 (study_tasks)
+CREATE TABLE IF NOT EXISTS public.study_tasks (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  plan_id UUID NOT NULL,
+  review_schedule_id UUID,
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
+  title TEXT NOT NULL CHECK (char_length(trim(title)) BETWEEN 1 AND 200),
+  task_type TEXT NOT NULL DEFAULT 'study' CHECK (task_type IN ('study', 'review', 'practice', 'mock_exam', 'summary')),
+  planned_minutes INTEGER NOT NULL DEFAULT 45 CHECK (planned_minutes BETWEEN 5 AND 600),
+  completed_minutes INTEGER NOT NULL DEFAULT 0 CHECK (completed_minutes >= 0),
+  priority INTEGER NOT NULL DEFAULT 2 CHECK (priority BETWEEN 1 AND 5),
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_progress', 'completed', 'skipped')),
+  notes TEXT NOT NULL DEFAULT '',
+  completed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_study_tasks_id_user UNIQUE (id, user_id),
+  CONSTRAINT fk_study_tasks_plan FOREIGN KEY (plan_id, user_id)
+    REFERENCES public.study_plans(id, user_id) ON DELETE CASCADE,
+  CONSTRAINT fk_study_tasks_schedule FOREIGN KEY (review_schedule_id, user_id)
+    REFERENCES public.review_schedule(id, user_id) MATCH SIMPLE ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED
+);
+
+-- 13.4 专注学习计时会话表 (study_sessions)
+CREATE TABLE IF NOT EXISTS public.study_sessions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  task_id UUID,
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
+  activity_type TEXT NOT NULL DEFAULT 'deep_study' CHECK (activity_type IN ('deep_study', 'review', 'practice', 'mock_exam')),
+  title TEXT NOT NULL DEFAULT '',
+  study_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'paused', 'completed', 'aborted')),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  segment_started_at TIMESTAMPTZ DEFAULT NOW(),
+  ended_at TIMESTAMPTZ,
+  accumulated_seconds INTEGER NOT NULL DEFAULT 0 CHECK (accumulated_seconds >= 0),
+  focus_score INTEGER CHECK (focus_score IS NULL OR (focus_score BETWEEN 1 AND 5)),
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_study_sessions_id_user UNIQUE (id, user_id),
+  CONSTRAINT fk_study_sessions_task FOREIGN KEY (task_id, user_id)
+    REFERENCES public.study_tasks(id, user_id) MATCH SIMPLE ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  CONSTRAINT chk_study_sessions_state CHECK (
+    (status = 'running' AND segment_started_at IS NOT NULL AND ended_at IS NULL AND segment_started_at >= started_at)
+    OR (status = 'paused' AND segment_started_at IS NULL AND ended_at IS NULL)
+    OR (status IN ('completed', 'aborted') AND segment_started_at IS NULL AND ended_at IS NOT NULL AND ended_at >= started_at)
+  )
+);
+
+-- 13.5 每日复盘记录表 (daily_reviews)
+CREATE TABLE IF NOT EXISTS public.daily_reviews (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  review_date DATE NOT NULL,
+  study_minutes INTEGER NOT NULL DEFAULT 0 CHECK (study_minutes >= 0),
+  completed_tasks INTEGER NOT NULL DEFAULT 0 CHECK (completed_tasks >= 0),
+  reviewed_items INTEGER NOT NULL DEFAULT 0 CHECK (reviewed_items >= 0),
+  mood_score INTEGER CHECK (mood_score IS NULL OR (mood_score BETWEEN 1 AND 5)),
+  efficiency_score INTEGER CHECK (efficiency_score IS NULL OR (efficiency_score BETWEEN 1 AND 5)),
+  summary_text TEXT NOT NULL DEFAULT '',
+  blockers_text TEXT NOT NULL DEFAULT '',
+  tomorrow_focus TEXT NOT NULL DEFAULT '',
+  ai_draft_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'ai_confirmed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_daily_reviews_user_date UNIQUE (user_id, review_date)
+);
+
+-- 13.6 复习作答与纠错不可变历史记录表 (review_attempts)
+CREATE TABLE IF NOT EXISTS public.review_attempts (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  schedule_id UUID,
+  session_id UUID,
+  wrong_question_id UUID REFERENCES public.wrong_questions(id) ON DELETE SET NULL,
+  weak_point_id UUID REFERENCES public.weak_points(id) ON DELETE SET NULL,
+  question_id UUID REFERENCES public.questions(id) ON DELETE SET NULL,
+  subject TEXT NOT NULL CHECK (char_length(trim(subject)) BETWEEN 1 AND 60),
+  knowledge_point TEXT NOT NULL DEFAULT '',
+  attempt_kind TEXT NOT NULL DEFAULT 'attempt' CHECK (attempt_kind IN ('attempt', 'correction')),
+  correction_of_attempt_id UUID,
+  practice_mode TEXT NOT NULL DEFAULT 'original' CHECK (practice_mode IN ('original', 'variant', 'recall')),
+  outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'skipped')),
+  rating TEXT NOT NULL CHECK (rating IN ('again', 'hard', 'good', 'easy', 'skipped')),
+  is_correct BOOLEAN,
+  objective_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  objective_score NUMERIC(6,2),
+  objective_max_score NUMERIC(6,2),
+  duration_seconds INTEGER NOT NULL DEFAULT 0 CHECK (duration_seconds >= 0),
+  client_attempt_id TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  study_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  answered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_review_attempts_id_user UNIQUE (id, user_id),
+  CONSTRAINT fk_review_attempts_schedule FOREIGN KEY (schedule_id, user_id)
+    REFERENCES public.review_schedule(id, user_id) MATCH SIMPLE ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  CONSTRAINT fk_review_attempts_session FOREIGN KEY (session_id, user_id)
+    REFERENCES public.study_sessions(id, user_id) MATCH SIMPLE ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  CONSTRAINT fk_review_attempts_correction FOREIGN KEY (correction_of_attempt_id, user_id)
+    REFERENCES public.review_attempts(id, user_id) MATCH SIMPLE ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
+  CONSTRAINT chk_review_attempts_outcome_rating CHECK (
+    (outcome = 'skipped' AND rating = 'skipped' AND is_correct IS NULL)
+    OR (outcome = 'completed' AND rating IN ('again', 'hard', 'good', 'easy') AND is_correct IS NOT NULL)
+  ),
+  CONSTRAINT chk_review_attempts_correction_link CHECK (
+    (attempt_kind = 'attempt' AND correction_of_attempt_id IS NULL)
+    OR (attempt_kind = 'correction' AND correction_of_attempt_id IS NOT NULL)
+  ),
+  CONSTRAINT chk_review_attempts_objective_integrity CHECK (
+    (objective_verified = FALSE AND objective_score IS NULL AND objective_max_score IS NULL)
+    OR (
+      objective_verified = TRUE
+      AND objective_score IS NOT NULL
+      AND objective_max_score IS NOT NULL
+      AND objective_max_score > 0
+      AND objective_max_score <= 1000
+      AND objective_score >= 0
+      AND objective_score <= objective_max_score
+      AND outcome = 'completed'
+    )
+  )
+);
+
+-- 13.7 索引与单用户并发约束索引
+CREATE INDEX IF NOT EXISTS idx_study_plans_user_date
+  ON public.study_plans(user_id, plan_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_study_tasks_plan_sort
+  ON public.study_tasks(plan_id, sort_order ASC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_study_tasks_user_status
+  ON public.study_tasks(user_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_study_sessions_user_date
+  ON public.study_sessions(user_id, study_date DESC, started_at DESC);
+-- 强制单用户同时仅允许 1 个活动会话（running / paused）
+CREATE UNIQUE INDEX IF NOT EXISTS uq_study_sessions_one_active_per_user
+  ON public.study_sessions(user_id)
+  WHERE status IN ('running', 'paused');
+
+CREATE INDEX IF NOT EXISTS idx_daily_reviews_user_date
+  ON public.daily_reviews(user_id, review_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_review_schedule_user_due
+  ON public.review_schedule(user_id, status, due_date ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_review_schedule_live_wq
+  ON public.review_schedule(user_id, wrong_question_id)
+  WHERE wrong_question_id IS NOT NULL AND status IN ('active', 'paused');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_review_schedule_live_wp
+  ON public.review_schedule(user_id, weak_point_id)
+  WHERE weak_point_id IS NOT NULL AND status IN ('active', 'paused');
+
+CREATE INDEX IF NOT EXISTS idx_review_attempts_user_answered
+  ON public.review_attempts(user_id, answered_at DESC);
+CREATE INDEX IF NOT EXISTS idx_review_attempts_schedule_created
+  ON public.review_attempts(schedule_id, created_at DESC, id DESC)
+  WHERE schedule_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_review_attempts_correction
+  ON public.review_attempts(correction_of_attempt_id, created_at DESC, id DESC)
+  WHERE correction_of_attempt_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_review_attempts_client_id
+  ON public.review_attempts(user_id, client_attempt_id)
+  WHERE client_attempt_id <> '';
+
+-- 13.8 行级安全策略 (RLS)
+ALTER TABLE public.study_plans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.review_schedule ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.study_tasks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.study_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.review_attempts ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "study_plans_user_isolation" ON public.study_plans;
+CREATE POLICY "study_plans_user_isolation" ON public.study_plans
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "review_schedule_user_isolation" ON public.review_schedule;
+CREATE POLICY "review_schedule_user_isolation" ON public.review_schedule
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "study_tasks_user_isolation" ON public.study_tasks;
+CREATE POLICY "study_tasks_user_isolation" ON public.study_tasks
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "study_sessions_user_isolation" ON public.study_sessions;
+CREATE POLICY "study_sessions_user_isolation" ON public.study_sessions
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "daily_reviews_user_isolation" ON public.daily_reviews;
+CREATE POLICY "daily_reviews_user_isolation" ON public.daily_reviews
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "review_attempts_user_select" ON public.review_attempts;
+CREATE POLICY "review_attempts_user_select" ON public.review_attempts
+  FOR SELECT USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "review_attempts_user_insert" ON public.review_attempts;
+CREATE POLICY "review_attempts_user_insert" ON public.review_attempts
+  FOR INSERT WITH CHECK (auth.uid() = user_id);
+
+-- 13.9 触发器函数与约束联动保护
+CREATE OR REPLACE FUNCTION public.stepwise_v2_touch_updated_at()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  NEW.updated_at := NOW();
+  RETURN NEW;
+END;
+$$;
+
+-- 校验 review_schedule 对旧表 wrong_questions / weak_points 的同用户归属
+CREATE OR REPLACE FUNCTION public.stepwise_v2_verify_review_schedule_owner()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.wrong_question_id IS NOT NULL THEN
+    PERFORM 1
+    FROM public.wrong_questions w
+    WHERE w.id = NEW.wrong_question_id AND w.user_id = NEW.user_id
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'wrong_question_id % does not belong to user %', NEW.wrong_question_id, NEW.user_id
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+
+  IF NEW.weak_point_id IS NOT NULL THEN
+    PERFORM 1
+    FROM public.weak_points wp
+    WHERE wp.id = NEW.weak_point_id AND wp.user_id = NEW.user_id
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'weak_point_id % does not belong to user %', NEW.weak_point_id, NEW.user_id
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+-- 当旧错题或薄弱点删除触发 ON DELETE SET NULL 时，自动将 review_schedule 置为 archived，避免违反 XOR 约束
+CREATE OR REPLACE FUNCTION public.stepwise_v2_review_schedule_auto_archive()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.wrong_question_id IS NULL AND NEW.weak_point_id IS NULL AND NEW.status <> 'archived' THEN
+    NEW.status := 'archived';
+    IF COALESCE(NEW.archived_reason, '') = '' THEN
+      NEW.archived_reason := 'source_deleted';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+-- 校验 review_attempts 对旧表（wrong_questions / weak_points / questions）的同用户归属
+CREATE OR REPLACE FUNCTION public.stepwise_v2_verify_review_attempts_owner()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.wrong_question_id IS NOT NULL THEN
+    PERFORM 1
+    FROM public.wrong_questions w
+    WHERE w.id = NEW.wrong_question_id AND w.user_id = NEW.user_id
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'wrong_question_id % does not belong to user %', NEW.wrong_question_id, NEW.user_id
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+
+  IF NEW.weak_point_id IS NOT NULL THEN
+    PERFORM 1
+    FROM public.weak_points wp
+    WHERE wp.id = NEW.weak_point_id AND wp.user_id = NEW.user_id
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'weak_point_id % does not belong to user %', NEW.weak_point_id, NEW.user_id
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+
+  IF NEW.question_id IS NOT NULL THEN
+    PERFORM 1
+    FROM public.questions q
+    WHERE q.id = NEW.question_id AND q.user_id = NEW.user_id
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'question_id % does not belong to user %', NEW.question_id, NEW.user_id
+        USING ERRCODE = '23503';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+-- 父表 AFTER DELETE 清理外键（在父行已被移除后执行，保证 review_attempts 不可变检查安全通过）
+CREATE OR REPLACE FUNCTION public.stepwise_v2_on_review_schedule_after_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  UPDATE public.study_tasks
+  SET review_schedule_id = NULL
+  WHERE review_schedule_id = OLD.id;
+
+  UPDATE public.review_attempts
+  SET schedule_id = NULL
+  WHERE schedule_id = OLD.id;
+
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_on_study_sessions_after_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  UPDATE public.review_attempts
+  SET session_id = NULL
+  WHERE session_id = OLD.id;
+
+  RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_on_study_tasks_after_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  UPDATE public.study_sessions
+  SET task_id = NULL
+  WHERE task_id = OLD.id;
+
+  RETURN NULL;
+END;
+$$;
+
+-- 保护 review_attempts 不可篡改：仅当对应父记录已被删除时才允许合法置空对应外键
+CREATE OR REPLACE FUNCTION public.stepwise_v2_review_attempts_immutable_update()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.user_id IS DISTINCT FROM OLD.user_id
+     OR NEW.subject IS DISTINCT FROM OLD.subject
+     OR NEW.knowledge_point IS DISTINCT FROM OLD.knowledge_point
+     OR NEW.attempt_kind IS DISTINCT FROM OLD.attempt_kind
+     OR NEW.correction_of_attempt_id IS DISTINCT FROM OLD.correction_of_attempt_id
+     OR NEW.practice_mode IS DISTINCT FROM OLD.practice_mode
+     OR NEW.outcome IS DISTINCT FROM OLD.outcome
+     OR NEW.rating IS DISTINCT FROM OLD.rating
+     OR NEW.is_correct IS DISTINCT FROM OLD.is_correct
+     OR NEW.objective_verified IS DISTINCT FROM OLD.objective_verified
+     OR NEW.objective_score IS DISTINCT FROM OLD.objective_score
+     OR NEW.objective_max_score IS DISTINCT FROM OLD.objective_max_score
+     OR NEW.duration_seconds IS DISTINCT FROM OLD.duration_seconds
+     OR NEW.client_attempt_id IS DISTINCT FROM OLD.client_attempt_id
+     OR NEW.note IS DISTINCT FROM OLD.note
+     OR NEW.study_date IS DISTINCT FROM OLD.study_date
+     OR NEW.answered_at IS DISTINCT FROM OLD.answered_at
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+    RAISE EXCEPTION 'review_attempts history is append-only and cannot be modified'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF NEW.schedule_id IS DISTINCT FROM OLD.schedule_id THEN
+    IF NEW.schedule_id IS NOT NULL OR EXISTS (SELECT 1 FROM public.review_schedule rs WHERE rs.id = OLD.schedule_id) THEN
+      RAISE EXCEPTION 'review_attempts.schedule_id can only be cleared when parent schedule is deleted'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF NEW.session_id IS DISTINCT FROM OLD.session_id THEN
+    IF NEW.session_id IS NOT NULL OR EXISTS (SELECT 1 FROM public.study_sessions ss WHERE ss.id = OLD.session_id) THEN
+      RAISE EXCEPTION 'review_attempts.session_id can only be cleared when parent session is deleted'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF NEW.wrong_question_id IS DISTINCT FROM OLD.wrong_question_id THEN
+    IF NEW.wrong_question_id IS NOT NULL OR EXISTS (SELECT 1 FROM public.wrong_questions wq WHERE wq.id = OLD.wrong_question_id) THEN
+      RAISE EXCEPTION 'review_attempts.wrong_question_id can only be cleared when parent wrong_question is deleted'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF NEW.weak_point_id IS DISTINCT FROM OLD.weak_point_id THEN
+    IF NEW.weak_point_id IS NOT NULL OR EXISTS (SELECT 1 FROM public.weak_points wp WHERE wp.id = OLD.weak_point_id) THEN
+      RAISE EXCEPTION 'review_attempts.weak_point_id can only be cleared when parent weak_point is deleted'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF NEW.question_id IS DISTINCT FROM OLD.question_id THEN
+    IF NEW.question_id IS NOT NULL OR EXISTS (SELECT 1 FROM public.questions q WHERE q.id = OLD.question_id) THEN
+      RAISE EXCEPTION 'review_attempts.question_id can only be cleared when parent question is deleted'
+        USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_review_attempts_block_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM auth.users u WHERE u.id = OLD.user_id) THEN
+    RAISE EXCEPTION 'review_attempts history cannot be deleted while user exists'
+      USING ERRCODE = '42501';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_v2_study_plans_updated_at ON public.study_plans;
+CREATE TRIGGER trg_v2_study_plans_updated_at
+  BEFORE UPDATE ON public.study_plans
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_touch_updated_at();
+
+DROP TRIGGER IF EXISTS trg_v2_study_tasks_updated_at ON public.study_tasks;
+CREATE TRIGGER trg_v2_study_tasks_updated_at
+  BEFORE UPDATE ON public.study_tasks
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_touch_updated_at();
+
+DROP TRIGGER IF EXISTS trg_v2_study_sessions_updated_at ON public.study_sessions;
+CREATE TRIGGER trg_v2_study_sessions_updated_at
+  BEFORE UPDATE ON public.study_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_touch_updated_at();
+
+DROP TRIGGER IF EXISTS trg_v2_daily_reviews_updated_at ON public.daily_reviews;
+CREATE TRIGGER trg_v2_daily_reviews_updated_at
+  BEFORE UPDATE ON public.daily_reviews
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_touch_updated_at();
+
+DROP TRIGGER IF EXISTS trg_v2_review_schedule_updated_at ON public.review_schedule;
+CREATE TRIGGER trg_v2_review_schedule_updated_at
+  BEFORE UPDATE ON public.review_schedule
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_touch_updated_at();
+
+DROP TRIGGER IF EXISTS trg_v2_review_schedule_verify_owner ON public.review_schedule;
+CREATE TRIGGER trg_v2_review_schedule_verify_owner
+  BEFORE INSERT OR UPDATE ON public.review_schedule
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_verify_review_schedule_owner();
+
+DROP TRIGGER IF EXISTS trg_v2_review_schedule_auto_archive ON public.review_schedule;
+CREATE TRIGGER trg_v2_review_schedule_auto_archive
+  BEFORE UPDATE ON public.review_schedule
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_review_schedule_auto_archive();
+
+DROP TRIGGER IF EXISTS trg_v2_review_schedule_after_delete ON public.review_schedule;
+CREATE TRIGGER trg_v2_review_schedule_after_delete
+  AFTER DELETE ON public.review_schedule
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_on_review_schedule_after_delete();
+
+DROP TRIGGER IF EXISTS trg_v2_study_sessions_after_delete ON public.study_sessions;
+CREATE TRIGGER trg_v2_study_sessions_after_delete
+  AFTER DELETE ON public.study_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_on_study_sessions_after_delete();
+
+DROP TRIGGER IF EXISTS trg_v2_study_tasks_after_delete ON public.study_tasks;
+CREATE TRIGGER trg_v2_study_tasks_after_delete
+  AFTER DELETE ON public.study_tasks
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_on_study_tasks_after_delete();
+
+DROP TRIGGER IF EXISTS trg_v2_review_attempts_verify_owner ON public.review_attempts;
+CREATE TRIGGER trg_v2_review_attempts_verify_owner
+  BEFORE INSERT ON public.review_attempts
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_verify_review_attempts_owner();
+
+DROP TRIGGER IF EXISTS trg_v2_review_attempts_immutable_update ON public.review_attempts;
+CREATE TRIGGER trg_v2_review_attempts_immutable_update
+  BEFORE UPDATE ON public.review_attempts
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_review_attempts_immutable_update();
+
+DROP TRIGGER IF EXISTS trg_v2_review_attempts_block_delete ON public.review_attempts;
+CREATE TRIGGER trg_v2_review_attempts_block_delete
+  BEFORE DELETE ON public.review_attempts
+  FOR EACH ROW EXECUTE FUNCTION public.stepwise_v2_review_attempts_block_delete();
+
+-- 13.10 原子化学习计时、复习入队与作答提交 RPC（仅授权 service_role 执行）
+CREATE OR REPLACE FUNCTION public.stepwise_v2_start_study_session(
+  p_user_id UUID,
+  p_task_id UUID,
+  p_subject TEXT,
+  p_activity_type TEXT DEFAULT 'deep_study',
+  p_title TEXT DEFAULT '',
+  p_study_date DATE DEFAULT CURRENT_DATE
+)
+RETURNS public.study_sessions
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_task public.study_tasks;
+  v_subject TEXT;
+  v_title TEXT;
+  v_created public.study_sessions;
+BEGIN
+  IF p_user_id IS NULL THEN
+    RAISE EXCEPTION 'user_id is required' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_task_id IS NOT NULL THEN
+    SELECT * INTO v_task
+    FROM public.study_tasks
+    WHERE id = p_task_id AND user_id = p_user_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'study_task not found' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_task.status = 'pending' THEN
+      UPDATE public.study_tasks SET status = 'in_progress' WHERE id = v_task.id;
+    END IF;
+    v_subject := COALESCE(NULLIF(trim(p_subject), ''), v_task.subject);
+    v_title := COALESCE(NULLIF(trim(p_title), ''), v_task.title);
+  ELSE
+    v_subject := trim(COALESCE(p_subject, ''));
+    v_title := trim(COALESCE(p_title, ''));
+  END IF;
+
+  IF char_length(v_subject) < 1 OR char_length(v_subject) > 60 THEN
+    RAISE EXCEPTION 'invalid subject' USING ERRCODE = '22023';
+  END IF;
+
+  INSERT INTO public.study_sessions (
+    user_id, task_id, subject, activity_type, title, study_date,
+    status, started_at, segment_started_at, ended_at, accumulated_seconds
+  )
+  VALUES (
+    p_user_id,
+    p_task_id,
+    v_subject,
+    COALESCE(NULLIF(p_activity_type, ''), 'deep_study'),
+    v_title,
+    COALESCE(p_study_date, CURRENT_DATE),
+    'running',
+    NOW(),
+    NOW(),
+    NULL,
+    0
+  )
+  RETURNING * INTO v_created;
+
+  RETURN v_created;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_transition_study_session(
+  p_user_id UUID,
+  p_session_id UUID,
+  p_action TEXT,
+  p_focus_score INTEGER DEFAULT NULL,
+  p_note TEXT DEFAULT NULL
+)
+RETURNS public.study_sessions
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_task_id UUID;
+  v_sess public.study_sessions;
+  v_now TIMESTAMPTZ;
+  v_delta_sec INTEGER := 0;
+  v_next_accum INTEGER;
+  v_added_min INTEGER := 0;
+  v_updated public.study_sessions;
+BEGIN
+  IF p_action NOT IN ('pause', 'resume', 'complete', 'abort') THEN
+    RAISE EXCEPTION 'invalid session action: %', p_action USING ERRCODE = '22023';
+  END IF;
+
+  -- 先读取 task_id 并按 study_tasks -> study_sessions 顺序加锁，避免死锁
+  SELECT task_id INTO v_task_id
+  FROM public.study_sessions
+  WHERE id = p_session_id AND user_id = p_user_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'study_session not found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_task_id IS NOT NULL AND p_action IN ('complete', 'abort') THEN
+    PERFORM 1 FROM public.study_tasks WHERE id = v_task_id AND user_id = p_user_id FOR UPDATE;
+  END IF;
+
+  SELECT * INTO v_sess
+  FROM public.study_sessions
+  WHERE id = p_session_id AND user_id = p_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'study_session not found' USING ERRCODE = 'P0002';
+  END IF;
+
+  v_now := GREATEST(NOW(), v_sess.started_at, COALESCE(v_sess.segment_started_at, v_sess.started_at));
+
+  IF p_action = 'pause' THEN
+    IF v_sess.status <> 'running' THEN
+      RAISE EXCEPTION 'only running session can be paused' USING ERRCODE = 'P0001';
+    END IF;
+    v_delta_sec := GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (v_now - v_sess.segment_started_at)))::INTEGER);
+    v_next_accum := v_sess.accumulated_seconds + v_delta_sec;
+
+    UPDATE public.study_sessions
+    SET status = 'paused',
+        segment_started_at = NULL,
+        accumulated_seconds = v_next_accum,
+        note = COALESCE(p_note, note)
+    WHERE id = v_sess.id
+    RETURNING * INTO v_updated;
+
+  ELSIF p_action = 'resume' THEN
+    IF v_sess.status <> 'paused' THEN
+      RAISE EXCEPTION 'only paused session can be resumed' USING ERRCODE = 'P0001';
+    END IF;
+
+    UPDATE public.study_sessions
+    SET status = 'running',
+        segment_started_at = v_now,
+        note = COALESCE(p_note, note)
+    WHERE id = v_sess.id
+    RETURNING * INTO v_updated;
+
+  ELSE
+    IF v_sess.status NOT IN ('running', 'paused') THEN
+      RAISE EXCEPTION 'session already finished' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_sess.status = 'running' AND v_sess.segment_started_at IS NOT NULL THEN
+      v_delta_sec := GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (v_now - v_sess.segment_started_at)))::INTEGER);
+    END IF;
+    v_next_accum := v_sess.accumulated_seconds + v_delta_sec;
+
+    UPDATE public.study_sessions
+    SET status = CASE WHEN p_action = 'complete' THEN 'completed' ELSE 'aborted' END,
+        segment_started_at = NULL,
+        ended_at = v_now,
+        accumulated_seconds = v_next_accum,
+        focus_score = COALESCE(p_focus_score, focus_score),
+        note = COALESCE(p_note, note)
+    WHERE id = v_sess.id
+    RETURNING * INTO v_updated;
+
+    IF p_action = 'complete' AND v_sess.task_id IS NOT NULL THEN
+      v_added_min := GREATEST(0, ROUND(v_next_accum / 60.0)::INTEGER);
+      IF v_added_min > 0 THEN
+        UPDATE public.study_tasks
+        SET completed_minutes = completed_minutes + v_added_min
+        WHERE id = v_sess.task_id AND user_id = p_user_id;
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN v_updated;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_enqueue_review_schedule(
+  p_user_id UUID,
+  p_source_type TEXT,
+  p_source_id UUID,
+  p_due_date DATE DEFAULT CURRENT_DATE
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_wq RECORD;
+  v_wp RECORD;
+  v_subject TEXT;
+  v_kp TEXT;
+  v_title TEXT;
+  v_existing public.review_schedule;
+  v_row public.review_schedule;
+BEGIN
+  IF p_source_type NOT IN ('wrong_question', 'weak_point') THEN
+    RAISE EXCEPTION 'invalid source_type' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_source_type = 'wrong_question' THEN
+    SELECT w.id, w.subject, w.unit_tag, COALESCE(q.knowledge_point, w.unit_tag, '错题巩固') AS kp,
+           left(COALESCE(q.stem, w.unit_tag, '错题记录'), 120) AS title
+    INTO v_wq
+    FROM public.wrong_questions w
+    LEFT JOIN public.questions q ON q.id = w.question_id
+    WHERE w.id = p_source_id AND w.user_id = p_user_id
+    FOR KEY SHARE OF w;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'wrong_question not found' USING ERRCODE = 'P0002';
+    END IF;
+    v_subject := v_wq.subject;
+    v_kp := v_wq.kp;
+    v_title := v_wq.title;
+  ELSE
+    SELECT wp.id, wp.subject, wp.knowledge_point, wp.sub_module
+    INTO v_wp
+    FROM public.weak_points wp
+    WHERE wp.id = p_source_id AND wp.user_id = p_user_id
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'weak_point not found' USING ERRCODE = 'P0002';
+    END IF;
+    v_subject := v_wp.subject;
+    v_kp := v_wp.knowledge_point;
+    v_title := '[' || COALESCE(v_wp.sub_module, '核心模块') || '] ' || v_wp.knowledge_point;
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('enqueue:' || p_user_id::text || ':' || p_source_id::text));
+
+  IF p_source_type = 'wrong_question' THEN
+    SELECT * INTO v_existing
+    FROM public.review_schedule
+    WHERE user_id = p_user_id AND wrong_question_id = p_source_id AND status IN ('active', 'paused')
+    FOR UPDATE;
+  ELSE
+    SELECT * INTO v_existing
+    FROM public.review_schedule
+    WHERE user_id = p_user_id AND weak_point_id = p_source_id AND status IN ('active', 'paused')
+    FOR UPDATE;
+  END IF;
+
+  IF FOUND THEN
+    RETURN jsonb_build_object('schedule', to_jsonb(v_existing), 'already_exists', true);
+  END IF;
+
+  INSERT INTO public.review_schedule (
+    user_id,
+    wrong_question_id,
+    weak_point_id,
+    subject,
+    knowledge_point,
+    source_title,
+    source_type,
+    status,
+    step_index,
+    interval_days,
+    due_date,
+    consecutive_correct,
+    schedule_epoch_at
+  )
+  VALUES (
+    p_user_id,
+    CASE WHEN p_source_type = 'wrong_question' THEN p_source_id ELSE NULL END,
+    CASE WHEN p_source_type = 'weak_point' THEN p_source_id ELSE NULL END,
+    v_subject,
+    v_kp,
+    v_title,
+    p_source_type,
+    'active',
+    0,
+    1,
+    COALESCE(p_due_date, CURRENT_DATE),
+    0,
+    NOW()
+  )
+  RETURNING * INTO v_row;
+
+  RETURN jsonb_build_object('schedule', to_jsonb(v_row), 'already_exists', false);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_recompute_schedule_state(
+  p_user_id UUID,
+  p_schedule_id UUID
+)
+RETURNS public.review_schedule
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sched public.review_schedule;
+  v_intervals INTEGER[] := ARRAY[1, 3, 7, 14];
+  v_step INTEGER := 0;
+  v_interval INTEGER := 1;
+  v_due DATE;
+  v_consec INTEGER := 0;
+  v_status TEXT;
+  v_repeat_errors INTEGER := 0;
+  v_last_rev TIMESTAMPTZ := NULL;
+  v_u_num NUMERIC := 0;
+  v_u_den NUMERIC := 0;
+  v_a_num NUMERIC := 0;
+  v_a_den NUMERIC := 0;
+  v_s_num NUMERIC := 0;
+  v_s_den NUMERIC := 0;
+  v_u_score NUMERIC(5,2) := 0;
+  v_a_score NUMERIC(5,2) := 0;
+  v_s_score NUMERIC(5,2) := 0;
+  v_overall NUMERIC(5,2) := 0;
+  v_label TEXT := 'insufficient_data';
+  v_n_completed INTEGER := 0;
+  v_d_distinct INTEGER := 0;
+  v_min_ans TIMESTAMPTZ := NULL;
+  v_max_ans TIMESTAMPTZ := NULL;
+  v_span_days NUMERIC := 0;
+  v_rec RECORD;
+  v_q NUMERIC;
+  v_age_days NUMERIC;
+  v_wu NUMERIC;
+  v_wa NUMERIC;
+  v_ws NUMERIC;
+  v_updated public.review_schedule;
+BEGIN
+  SELECT * INTO v_sched
+  FROM public.review_schedule
+  WHERE id = p_schedule_id AND user_id = p_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'review_schedule not found' USING ERRCODE = 'P0002';
+  END IF;
+
+  v_due := (v_sched.schedule_epoch_at AT TIME ZONE 'Asia/Shanghai')::DATE;
+  v_status := CASE WHEN v_sched.status IN ('paused', 'archived') THEN v_sched.status ELSE 'active' END;
+
+  FOR v_rec IN
+    WITH dedup AS (
+      SELECT DISTINCT ON (COALESCE(a.correction_of_attempt_id, a.id))
+        a.id,
+        a.practice_mode,
+        a.outcome,
+        a.rating,
+        a.is_correct,
+        a.objective_verified,
+        a.objective_score,
+        a.objective_max_score,
+        COALESCE(parent.study_date, a.study_date) AS eff_study_date,
+        COALESCE(parent.answered_at, a.answered_at) AS eff_answered_at
+      FROM public.review_attempts a
+      LEFT JOIN public.review_attempts parent ON parent.id = a.correction_of_attempt_id
+      WHERE a.user_id = p_user_id AND a.schedule_id = p_schedule_id
+      ORDER BY COALESCE(a.correction_of_attempt_id, a.id), a.created_at DESC, a.id DESC
+    )
+    SELECT * FROM dedup ORDER BY eff_answered_at ASC, id ASC
+  LOOP
+    IF v_rec.outcome = 'completed' THEN
+      v_n_completed := v_n_completed + 1;
+      v_last_rev := GREATEST(COALESCE(v_last_rev, v_rec.eff_answered_at), v_rec.eff_answered_at);
+      IF v_min_ans IS NULL OR v_rec.eff_answered_at < v_min_ans THEN
+        v_min_ans := v_rec.eff_answered_at;
+      END IF;
+      IF v_max_ans IS NULL OR v_rec.eff_answered_at > v_max_ans THEN
+        v_max_ans := v_rec.eff_answered_at;
+      END IF;
+
+      IF v_rec.objective_verified THEN
+        v_q := LEAST(1.0, GREATEST(0.0, v_rec.objective_score / NULLIF(v_rec.objective_max_score, 0)));
+      ELSE
+        v_q := CASE WHEN v_rec.is_correct THEN 1.0 ELSE 0.0 END;
+      END IF;
+
+      IF (v_rec.is_correct = FALSE) OR (v_q < 0.60) THEN
+        v_repeat_errors := v_repeat_errors + 1;
+      END IF;
+
+      v_age_days := GREATEST(0.0, EXTRACT(EPOCH FROM (NOW() - v_rec.eff_answered_at)) / 86400.0);
+      v_wu := EXP(-LN(2.0) * v_age_days / 21.0);
+      v_wa := EXP(-LN(2.0) * v_age_days / 14.0);
+      v_ws := EXP(-LN(2.0) * v_age_days / 28.0);
+
+      IF v_rec.practice_mode IN ('original', 'recall') THEN
+        v_u_num := v_u_num + v_wu * (v_q * 100.0);
+        v_u_den := v_u_den + v_wu;
+      END IF;
+      IF v_rec.practice_mode = 'variant' THEN
+        v_a_num := v_a_num + v_wa * (v_q * 100.0);
+        v_a_den := v_a_den + v_wa;
+      END IF;
+      v_s_num := v_s_num + v_ws * (v_q * 100.0);
+      v_s_den := v_s_den + v_ws;
+    END IF;
+
+    -- 当前复习周期推进状态
+    IF v_rec.eff_answered_at >= v_sched.schedule_epoch_at THEN
+      IF v_rec.outcome = 'skipped' THEN
+        v_interval := 1;
+        v_due := v_rec.eff_study_date + 1;
+      ELSIF (v_rec.rating = 'again') OR (v_rec.is_correct = FALSE) OR (v_rec.objective_verified AND v_q < 0.60) THEN
+        v_step := 0;
+        v_interval := 1;
+        v_consec := 0;
+        v_due := v_rec.eff_study_date + 1;
+      ELSIF (v_rec.rating = 'hard') OR (v_rec.objective_verified AND v_q >= 0.60 AND v_q < 0.80) THEN
+        v_consec := 0;
+        v_due := v_rec.eff_study_date + GREATEST(1, v_interval);
+      ELSE
+        v_consec := v_consec + 1;
+        v_step := LEAST(4, v_step + CASE WHEN v_rec.rating = 'easy' THEN 2 ELSE 1 END);
+        IF v_step >= 4 THEN
+          v_interval := 14;
+          IF v_status = 'active' THEN
+            v_status := 'completed';
+          END IF;
+        ELSE
+          v_interval := v_intervals[v_step + 1];
+        END IF;
+        v_due := v_rec.eff_study_date + v_interval;
+      END IF;
+    END IF;
+  END LOOP;
+
+  SELECT COUNT(DISTINCT eff_date)::INTEGER INTO v_d_distinct
+  FROM (
+    SELECT DISTINCT ON (COALESCE(a.correction_of_attempt_id, a.id))
+      COALESCE(parent.study_date, a.study_date) AS eff_date,
+      a.outcome
+    FROM public.review_attempts a
+    LEFT JOIN public.review_attempts parent ON parent.id = a.correction_of_attempt_id
+    WHERE a.user_id = p_user_id AND a.schedule_id = p_schedule_id
+    ORDER BY COALESCE(a.correction_of_attempt_id, a.id), a.created_at DESC, a.id DESC
+  ) t
+  WHERE t.outcome = 'completed';
+
+  IF v_min_ans IS NOT NULL AND v_max_ans IS NOT NULL THEN
+    v_span_days := EXTRACT(EPOCH FROM (v_max_ans - v_min_ans)) / 86400.0;
+  END IF;
+
+  v_u_score := CASE WHEN v_u_den > 0 THEN ROUND(v_u_num / v_u_den, 2) ELSE 0 END;
+  v_a_score := CASE WHEN v_a_den > 0 THEN ROUND(v_a_num / v_a_den, 2) ELSE v_u_score END;
+  v_s_score := CASE WHEN v_s_den > 0 THEN ROUND(v_s_num / v_s_den, 2) ELSE 0 END;
+  v_overall := ROUND(0.35 * v_u_score + 0.35 * v_a_score + 0.30 * v_s_score, 2);
+
+  IF v_n_completed < 3 OR v_d_distinct < 2 OR v_span_days < 1.0 THEN
+    v_label := 'insufficient_data';
+  ELSIF v_overall >= 80 AND v_s_score >= 70 AND v_a_score >= 70 THEN
+    v_label := 'mastered';
+  ELSIF v_u_score >= 70 AND v_a_score < 60 THEN
+    v_label := 'fragile_application';
+  ELSIF v_overall >= 55 THEN
+    v_label := 'unstable';
+  ELSE
+    v_label := 'not_mastered';
+  END IF;
+
+  UPDATE public.review_schedule
+  SET step_index = v_step,
+      interval_days = v_interval,
+      due_date = v_due,
+      consecutive_correct = v_consec,
+      repeat_error_count = v_repeat_errors,
+      last_reviewed_at = v_last_rev,
+      status = v_status,
+      understanding_score = v_u_score,
+      application_score = v_a_score,
+      stability_score = v_s_score,
+      overall_mastery = v_overall,
+      mastery_label = v_label
+  WHERE id = v_sched.id
+  RETURNING * INTO v_updated;
+
+  RETURN v_updated;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_submit_review_attempt(
+  p_user_id UUID,
+  p_schedule_id UUID,
+  p_session_id UUID DEFAULT NULL,
+  p_practice_mode TEXT DEFAULT 'original',
+  p_outcome TEXT DEFAULT 'completed',
+  p_rating TEXT DEFAULT 'good',
+  p_is_correct BOOLEAN DEFAULT TRUE,
+  p_objective_verified BOOLEAN DEFAULT FALSE,
+  p_objective_score NUMERIC DEFAULT NULL,
+  p_objective_max_score NUMERIC DEFAULT NULL,
+  p_duration_seconds INTEGER DEFAULT 0,
+  p_client_attempt_id TEXT DEFAULT '',
+  p_note TEXT DEFAULT '',
+  p_study_date DATE DEFAULT CURRENT_DATE
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_pre_wq_id UUID;
+  v_pre_wp_id UUID;
+  v_question_id UUID := NULL;
+  v_sched public.review_schedule;
+  v_existing public.review_attempts;
+  v_attempt public.review_attempts;
+  v_updated_sched public.review_schedule;
+  v_clean_cid TEXT := trim(COALESCE(p_client_attempt_id, ''));
+  v_eff_correct BOOLEAN;
+  v_eff_obj_verified BOOLEAN;
+  v_constraint TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_schedule_id IS NULL THEN
+    RAISE EXCEPTION 'user_id and schedule_id are required' USING ERRCODE = '22023';
+  END IF;
+
+  -- 无锁预读关联外键 ID，确保后续按 questions -> wrong_questions/weak_points -> review_schedule -> study_sessions -> review_attempts 单向加锁
+  SELECT wrong_question_id, weak_point_id
+  INTO v_pre_wq_id, v_pre_wp_id
+  FROM public.review_schedule
+  WHERE id = p_schedule_id AND user_id = p_user_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'review_schedule not found' USING ERRCODE = 'P0002';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('schedule:' || p_user_id::text || ':' || p_schedule_id::text));
+
+  IF v_clean_cid <> '' THEN
+    SELECT * INTO v_existing
+    FROM public.review_attempts
+    WHERE user_id = p_user_id AND client_attempt_id = v_clean_cid;
+    IF FOUND THEN
+      IF v_existing.schedule_id IS DISTINCT FROM p_schedule_id THEN
+        RAISE EXCEPTION 'client_attempt_id conflict with another schedule' USING ERRCODE = '23505';
+      END IF;
+      SELECT * INTO v_updated_sched FROM public.review_schedule WHERE id = p_schedule_id AND user_id = p_user_id;
+      RETURN jsonb_build_object('attempt', to_jsonb(v_existing), 'schedule', to_jsonb(v_updated_sched), 'idempotent', true);
+    END IF;
+  END IF;
+
+  IF v_pre_wq_id IS NOT NULL THEN
+    SELECT w.question_id INTO v_question_id
+    FROM public.wrong_questions w
+    WHERE w.id = v_pre_wq_id AND w.user_id = p_user_id;
+
+    IF v_question_id IS NOT NULL THEN
+      PERFORM 1 FROM public.questions q WHERE q.id = v_question_id AND q.user_id = p_user_id FOR KEY SHARE;
+    END IF;
+    PERFORM 1 FROM public.wrong_questions w WHERE w.id = v_pre_wq_id AND w.user_id = p_user_id FOR KEY SHARE;
+  END IF;
+
+  IF v_pre_wp_id IS NOT NULL THEN
+    PERFORM 1 FROM public.weak_points wp WHERE wp.id = v_pre_wp_id AND wp.user_id = p_user_id FOR KEY SHARE;
+  END IF;
+
+  SELECT * INTO v_sched
+  FROM public.review_schedule
+  WHERE id = p_schedule_id AND user_id = p_user_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'review_schedule not found' USING ERRCODE = 'P0002';
+  END IF;
+  IF v_sched.status = 'archived' THEN
+    RAISE EXCEPTION 'cannot submit attempt for archived schedule' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF p_session_id IS NOT NULL THEN
+    PERFORM 1 FROM public.study_sessions WHERE id = p_session_id AND user_id = p_user_id FOR KEY SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'study_session not found' USING ERRCODE = 'P0002';
+    END IF;
+  END IF;
+
+  IF p_outcome = 'skipped' THEN
+    v_eff_obj_verified := FALSE;
+    v_eff_correct := NULL;
+  ELSIF COALESCE(p_objective_verified, FALSE) THEN
+    v_eff_obj_verified := TRUE;
+    IF p_objective_score IS NULL OR p_objective_max_score IS NULL OR p_objective_max_score <= 0 OR p_objective_max_score > 1000 OR p_objective_score < 0 OR p_objective_score > p_objective_max_score THEN
+      RAISE EXCEPTION 'invalid objective score range' USING ERRCODE = '22023';
+    END IF;
+    v_eff_correct := (p_objective_score / p_objective_max_score) >= 0.60;
+  ELSE
+    v_eff_obj_verified := FALSE;
+    v_eff_correct := COALESCE(p_is_correct, p_rating IN ('good', 'easy'));
+  END IF;
+
+  BEGIN
+    INSERT INTO public.review_attempts (
+      user_id, schedule_id, session_id, wrong_question_id, weak_point_id, question_id,
+      subject, knowledge_point, attempt_kind, practice_mode, outcome, rating,
+      is_correct, objective_verified, objective_score, objective_max_score,
+      duration_seconds, client_attempt_id, note, study_date, answered_at, created_at
+    )
+    VALUES (
+      p_user_id, v_sched.id, p_session_id, v_sched.wrong_question_id, v_sched.weak_point_id,
+      CASE WHEN v_sched.wrong_question_id IS NOT NULL THEN v_question_id ELSE NULL END,
+      v_sched.subject, v_sched.knowledge_point, 'attempt', p_practice_mode, p_outcome,
+      CASE WHEN p_outcome = 'skipped' THEN 'skipped' ELSE p_rating END,
+      v_eff_correct, v_eff_obj_verified,
+      CASE WHEN v_eff_obj_verified THEN p_objective_score ELSE NULL END,
+      CASE WHEN v_eff_obj_verified THEN p_objective_max_score ELSE NULL END,
+      GREATEST(0, COALESCE(p_duration_seconds, 0)),
+      v_clean_cid, COALESCE(p_note, ''), COALESCE(p_study_date, CURRENT_DATE), NOW(), clock_timestamp()
+    )
+    RETURNING * INTO v_attempt;
+  EXCEPTION
+    WHEN unique_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      IF v_clean_cid <> '' AND v_constraint = 'uq_review_attempts_client_id' THEN
+        SELECT * INTO v_existing
+        FROM public.review_attempts
+        WHERE user_id = p_user_id AND client_attempt_id = v_clean_cid;
+        IF FOUND AND v_existing.schedule_id = p_schedule_id THEN
+          SELECT * INTO v_updated_sched FROM public.review_schedule WHERE id = p_schedule_id AND user_id = p_user_id;
+          RETURN jsonb_build_object('attempt', to_jsonb(v_existing), 'schedule', to_jsonb(v_updated_sched), 'idempotent', true);
+        END IF;
+      END IF;
+      RAISE;
+  END;
+
+  v_updated_sched := public.stepwise_v2_recompute_schedule_state(p_user_id, v_sched.id);
+
+  RETURN jsonb_build_object('attempt', to_jsonb(v_attempt), 'schedule', to_jsonb(v_updated_sched), 'idempotent', false);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.stepwise_v2_submit_attempt_correction(
+  p_user_id UUID,
+  p_target_attempt_id UUID,
+  p_outcome TEXT DEFAULT 'completed',
+  p_rating TEXT DEFAULT 'good',
+  p_is_correct BOOLEAN DEFAULT TRUE,
+  p_objective_verified BOOLEAN DEFAULT FALSE,
+  p_objective_score NUMERIC DEFAULT NULL,
+  p_objective_max_score NUMERIC DEFAULT NULL,
+  p_client_attempt_id TEXT DEFAULT '',
+  p_note TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_parent public.review_attempts;
+  v_sched public.review_schedule;
+  v_existing public.review_attempts;
+  v_corr public.review_attempts;
+  v_updated_sched public.review_schedule;
+  v_clean_cid TEXT := trim(COALESCE(p_client_attempt_id, ''));
+  v_eff_correct BOOLEAN;
+  v_eff_obj_verified BOOLEAN;
+  v_constraint TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_target_attempt_id IS NULL THEN
+    RAISE EXCEPTION 'user_id and target_attempt_id are required' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_parent
+  FROM public.review_attempts
+  WHERE id = p_target_attempt_id AND user_id = p_user_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'target attempt not found' USING ERRCODE = 'P0002';
+  END IF;
+  IF v_parent.attempt_kind <> 'attempt' THEN
+    RAISE EXCEPTION 'correction target must be an original attempt' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_parent.schedule_id IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(hashtext('schedule:' || p_user_id::text || ':' || v_parent.schedule_id::text));
+  END IF;
+
+  IF v_clean_cid <> '' THEN
+    SELECT * INTO v_existing
+    FROM public.review_attempts
+    WHERE user_id = p_user_id AND client_attempt_id = v_clean_cid;
+    IF FOUND THEN
+      IF v_existing.correction_of_attempt_id IS DISTINCT FROM p_target_attempt_id THEN
+        RAISE EXCEPTION 'client_attempt_id conflict with another target attempt' USING ERRCODE = '23505';
+      END IF;
+      IF v_existing.schedule_id IS NOT NULL THEN
+        SELECT * INTO v_updated_sched FROM public.review_schedule WHERE id = v_existing.schedule_id AND user_id = p_user_id;
+      END IF;
+      RETURN jsonb_build_object('attempt', to_jsonb(v_existing), 'schedule', to_jsonb(v_updated_sched), 'idempotent', true);
+    END IF;
+  END IF;
+
+  IF v_parent.question_id IS NOT NULL THEN
+    PERFORM 1 FROM public.questions q WHERE q.id = v_parent.question_id AND q.user_id = p_user_id FOR KEY SHARE;
+  END IF;
+  IF v_parent.wrong_question_id IS NOT NULL THEN
+    PERFORM 1 FROM public.wrong_questions w WHERE w.id = v_parent.wrong_question_id AND w.user_id = p_user_id FOR KEY SHARE;
+  END IF;
+  IF v_parent.weak_point_id IS NOT NULL THEN
+    PERFORM 1 FROM public.weak_points wp WHERE wp.id = v_parent.weak_point_id AND wp.user_id = p_user_id FOR KEY SHARE;
+  END IF;
+
+  IF v_parent.schedule_id IS NOT NULL THEN
+    SELECT * INTO v_sched
+    FROM public.review_schedule
+    WHERE id = v_parent.schedule_id AND user_id = p_user_id
+    FOR UPDATE;
+  END IF;
+
+  IF v_parent.session_id IS NOT NULL THEN
+    PERFORM 1 FROM public.study_sessions WHERE id = v_parent.session_id AND user_id = p_user_id FOR KEY SHARE;
+  END IF;
+  PERFORM 1 FROM public.review_attempts WHERE id = v_parent.id AND user_id = p_user_id FOR KEY SHARE;
+
+  IF p_outcome = 'skipped' THEN
+    v_eff_obj_verified := FALSE;
+    v_eff_correct := NULL;
+  ELSIF COALESCE(p_objective_verified, FALSE) THEN
+    v_eff_obj_verified := TRUE;
+    IF p_objective_score IS NULL OR p_objective_max_score IS NULL OR p_objective_max_score <= 0 OR p_objective_max_score > 1000 OR p_objective_score < 0 OR p_objective_score > p_objective_max_score THEN
+      RAISE EXCEPTION 'invalid objective score range' USING ERRCODE = '22023';
+    END IF;
+    v_eff_correct := (p_objective_score / p_objective_max_score) >= 0.60;
+  ELSE
+    v_eff_obj_verified := FALSE;
+    v_eff_correct := COALESCE(p_is_correct, p_rating IN ('good', 'easy'));
+  END IF;
+
+  BEGIN
+    INSERT INTO public.review_attempts (
+      user_id, schedule_id, session_id, wrong_question_id, weak_point_id, question_id,
+      subject, knowledge_point, attempt_kind, correction_of_attempt_id,
+      practice_mode, outcome, rating, is_correct,
+      objective_verified, objective_score, objective_max_score,
+      duration_seconds, client_attempt_id, note, study_date, answered_at, created_at
+    )
+    VALUES (
+      p_user_id, v_parent.schedule_id, v_parent.session_id,
+      v_parent.wrong_question_id, v_parent.weak_point_id, v_parent.question_id,
+      v_parent.subject, v_parent.knowledge_point, 'correction', v_parent.id,
+      v_parent.practice_mode, p_outcome,
+      CASE WHEN p_outcome = 'skipped' THEN 'skipped' ELSE p_rating END,
+      v_eff_correct, v_eff_obj_verified,
+      CASE WHEN v_eff_obj_verified THEN p_objective_score ELSE NULL END,
+      CASE WHEN v_eff_obj_verified THEN p_objective_max_score ELSE NULL END,
+      v_parent.duration_seconds, v_clean_cid, COALESCE(p_note, ''),
+      v_parent.study_date, v_parent.answered_at, clock_timestamp()
+    )
+    RETURNING * INTO v_corr;
+  EXCEPTION
+    WHEN unique_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      IF v_clean_cid <> '' AND v_constraint = 'uq_review_attempts_client_id' THEN
+        SELECT * INTO v_existing
+        FROM public.review_attempts
+        WHERE user_id = p_user_id AND client_attempt_id = v_clean_cid;
+        IF FOUND AND v_existing.correction_of_attempt_id = p_target_attempt_id THEN
+          IF v_existing.schedule_id IS NOT NULL THEN
+            SELECT * INTO v_updated_sched FROM public.review_schedule WHERE id = v_existing.schedule_id AND user_id = p_user_id;
+          END IF;
+          RETURN jsonb_build_object('attempt', to_jsonb(v_existing), 'schedule', to_jsonb(v_updated_sched), 'idempotent', true);
+        END IF;
+      END IF;
+      RAISE;
+  END;
+
+  IF v_parent.schedule_id IS NOT NULL AND v_sched.id IS NOT NULL THEN
+    v_updated_sched := public.stepwise_v2_recompute_schedule_state(p_user_id, v_sched.id);
+  END IF;
+
+  RETURN jsonb_build_object('attempt', to_jsonb(v_corr), 'schedule', to_jsonb(v_updated_sched), 'idempotent', false);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.stepwise_v2_recompute_schedule_state(UUID, UUID) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.stepwise_v2_start_study_session(UUID, UUID, TEXT, TEXT, TEXT, DATE) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.stepwise_v2_start_study_session(UUID, UUID, TEXT, TEXT, TEXT, DATE) TO service_role;
+REVOKE ALL ON FUNCTION public.stepwise_v2_transition_study_session(UUID, UUID, TEXT, INTEGER, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.stepwise_v2_transition_study_session(UUID, UUID, TEXT, INTEGER, TEXT) TO service_role;
+REVOKE ALL ON FUNCTION public.stepwise_v2_enqueue_review_schedule(UUID, TEXT, UUID, DATE) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.stepwise_v2_enqueue_review_schedule(UUID, TEXT, UUID, DATE) TO service_role;
+REVOKE ALL ON FUNCTION public.stepwise_v2_submit_review_attempt(UUID, UUID, UUID, TEXT, TEXT, TEXT, BOOLEAN, BOOLEAN, NUMERIC, NUMERIC, INTEGER, TEXT, TEXT, DATE) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.stepwise_v2_submit_review_attempt(UUID, UUID, UUID, TEXT, TEXT, TEXT, BOOLEAN, BOOLEAN, NUMERIC, NUMERIC, INTEGER, TEXT, TEXT, DATE) TO service_role;
+REVOKE ALL ON FUNCTION public.stepwise_v2_submit_attempt_correction(UUID, UUID, TEXT, TEXT, BOOLEAN, BOOLEAN, NUMERIC, NUMERIC, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.stepwise_v2_submit_attempt_correction(UUID, UUID, TEXT, TEXT, BOOLEAN, BOOLEAN, NUMERIC, NUMERIC, TEXT, TEXT) TO service_role;
+
+
+

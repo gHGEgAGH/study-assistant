@@ -55,6 +55,7 @@ export interface PublicConfig {
   pastExamsReady?: boolean;
   subjectProfilesReady?: boolean;
   flexibleSubjectsReady?: boolean;
+  studyCenterReady?: boolean;
   schemaCheckError: string;
   llm: {
     geminiReady: boolean;
@@ -407,5 +408,584 @@ export interface PastExamPaperRecord {
   char_count: number;
   created_at: string;
 }
+
+// =============================================================================
+// Stepwise 2.0: Study Center Types (All DB fields snake_case + English enums)
+// =============================================================================
+
+export type StudyPlanSource = 'manual' | 'ai_confirmed';
+export type StudyPlanStatus = 'active' | 'completed' | 'archived';
+
+export type StudyTaskType = 'study' | 'review' | 'practice' | 'mock_exam' | 'summary';
+export type StudyTaskStatus = 'pending' | 'in_progress' | 'completed' | 'skipped';
+
+export type StudySessionActivityType = 'deep_study' | 'review' | 'practice' | 'mock_exam';
+export type StudySessionStatus = 'running' | 'paused' | 'completed' | 'aborted';
+export type StudySessionTransitionAction = 'pause' | 'resume' | 'complete' | 'abort';
+
+export type ReviewSourceType = 'wrong_question' | 'weak_point';
+export type ReviewScheduleStatus = 'active' | 'paused' | 'completed' | 'archived';
+export type MasteryLabel =
+  | 'insufficient_data'
+  | 'not_mastered'
+  | 'unstable'
+  | 'fragile_application'
+  | 'mastered';
+
+export type ReviewPracticeMode = 'original' | 'variant' | 'recall';
+export type ReviewAttemptKind = 'attempt' | 'correction';
+export type ReviewAttemptOutcome = 'completed' | 'skipped';
+export type ReviewRating = 'again' | 'hard' | 'good' | 'easy' | 'skipped';
+
+export interface StudyTaskRecord {
+  id: string;
+  user_id: string;
+  plan_id: string;
+  review_schedule_id: string | null;
+  subject: Subject;
+  title: string;
+  task_type: StudyTaskType;
+  planned_minutes: number;
+  completed_minutes: number;
+  priority: number;
+  sort_order: number;
+  status: StudyTaskStatus;
+  notes: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudyPlanRecord {
+  id: string;
+  user_id: string;
+  plan_date: string;
+  title: string;
+  goal_summary: string;
+  target_minutes: number;
+  source: StudyPlanSource;
+  status: StudyPlanStatus;
+  created_at: string;
+  updated_at: string;
+  tasks?: StudyTaskRecord[];
+}
+
+export interface StudySessionRecord {
+  id: string;
+  user_id: string;
+  task_id: string | null;
+  subject: Subject;
+  activity_type: StudySessionActivityType;
+  title: string;
+  study_date: string;
+  status: StudySessionStatus;
+  started_at: string;
+  segment_started_at: string | null;
+  ended_at: string | null;
+  accumulated_seconds: number;
+  focus_score: number | null;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyReviewRecord {
+  id: string;
+  user_id: string;
+  review_date: string;
+  study_minutes: number;
+  completed_tasks: number;
+  reviewed_items: number;
+  mood_score: number | null;
+  efficiency_score: number | null;
+  summary_text: string;
+  blockers_text: string;
+  tomorrow_focus: string;
+  ai_draft_json: Record<string, unknown>;
+  source: StudyPlanSource;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DailyReviewLiveStats {
+  review_date: string;
+  study_minutes: number;
+  completed_tasks: number;
+  reviewed_items: number;
+}
+
+export interface DailyReviewWrongQuestionItem {
+  id: string;
+  subject: string;
+  unit_tag: string;
+  score: number;
+  max_score: number;
+  error_reason: string;
+  mastery_status: string;
+  created_at: string;
+  questions?:
+    | {
+        id: string;
+        stem: string;
+        q_type: string;
+        knowledge_point: string;
+      }
+    | Array<{
+        id: string;
+        stem: string;
+        q_type: string;
+        knowledge_point: string;
+      }>
+    | null;
+}
+
+export interface DailyReviewWeakPointItem {
+  id: string;
+  subject: string;
+  sub_module: string;
+  knowledge_point: string;
+  hit_count: number;
+  ai_summary?: string;
+  mastery_score: number;
+  last_reviewed_at: string;
+  created_at?: string;
+}
+
+export interface DailyReviewRepeatedWrongPoint {
+  subject: string;
+  knowledge_point: string;
+  total_count: number;
+  pending_count: number;
+  error_reasons: string[];
+}
+
+export interface DailyReviewDayContext {
+  review_date: string;
+  total_seconds: number;
+  activity_seconds: Record<StudySessionActivityType, number>;
+  sessions: StudySessionRecord[];
+  plan: StudyPlanRecord | null;
+  tasks: StudyTaskRecord[];
+  wrong_questions_today: DailyReviewWrongQuestionItem[];
+  weak_points_today: DailyReviewWeakPointItem[];
+  repeated_weak_points: DailyReviewWeakPointItem[];
+  repeated_wrong_knowledge_points: DailyReviewRepeatedWrongPoint[];
+  attempts_today: ReviewAttemptRecord[];
+  due_schedules_count: number;
+}
+
+export interface DailyReviewMasteredPoint {
+  key: string;
+  subject: string;
+  knowledge_point: string;
+  source?: string;
+  confirmed_at: string;
+}
+
+export interface DailyReviewAiTomorrowTaskDraft {
+  id?: string;
+  subject: string;
+  title: string;
+  task_type: StudyTaskType;
+  planned_minutes: number;
+  priority: number;
+  notes: string;
+}
+
+export interface DailyReviewAiTomorrowPlanDraft {
+  plan_date: string;
+  title: string;
+  goal_summary: string;
+  target_minutes: number;
+  tasks: DailyReviewAiTomorrowTaskDraft[];
+}
+
+export interface DailyReviewAiAnalysis {
+  sufficient_data: boolean;
+  data_status_label: string;
+  overall_diagnosis: string;
+  lecture_vs_practice_status: 'balanced' | 'lecture_heavy' | 'practice_heavy' | 'insufficient_data';
+  lecture_vs_practice_warning: string;
+  untested_points: Array<{
+    subject: string;
+    knowledge_point: string;
+    reason: string;
+  }>;
+  repeated_error_alerts: Array<{
+    subject: string;
+    knowledge_point: string;
+    repeat_count: number;
+    suggestion: string;
+  }>;
+  tomorrow_plan_draft: DailyReviewAiTomorrowPlanDraft | null;
+}
+
+export interface DailyReviewAiAnalyzeResponse {
+  sufficient_data: boolean;
+  usedProvider: string;
+  analysis: DailyReviewAiAnalysis;
+}
+
+export interface DailyReviewAiDraftPayload {
+  confirmed_mastered_points?: DailyReviewMasteredPoint[];
+  custom_points?: Array<{ key: string; subject: string; knowledge_point: string }>;
+  ai_analysis?: DailyReviewAiAnalysis | null;
+  editable_tomorrow_plan?: DailyReviewAiTomorrowPlanDraft | null;
+  confirmed_tomorrow_plan_date?: string | null;
+}
+
+export interface ReviewScheduleRecord {
+  id: string;
+  user_id: string;
+  wrong_question_id: string | null;
+  weak_point_id: string | null;
+  subject: Subject;
+  knowledge_point: string;
+  source_title: string;
+  source_type: ReviewSourceType;
+  status: ReviewScheduleStatus;
+  archived_reason: string;
+  step_index: number;
+  interval_days: number;
+  due_date: string;
+  next_review_at_iso?: string;
+  consecutive_correct: number;
+  repeat_error_count: number;
+  schedule_epoch_at: string;
+  last_reviewed_at: string | null;
+  understanding_score: number;
+  application_score: number;
+  stability_score: number;
+  overall_mastery: number;
+  mastery_label: MasteryLabel;
+  created_at: string;
+  updated_at: string;
+  wrong_questions?: {
+    id: string;
+    subject: string;
+    unit_tag: string;
+    error_reason: string;
+    mastery_status: string;
+    questions?: {
+      id: string;
+      q_type?: string;
+      stem: string;
+      options_json?: string[] | null;
+      answer: string;
+      analysis: string;
+      knowledge_point: string;
+      score_points?: number;
+    } | null;
+  } | null;
+  weak_points?: {
+    id: string;
+    subject: string;
+    sub_module: string;
+    knowledge_point: string;
+    hit_count?: number;
+    mastery_score: number;
+    ai_summary: string;
+  } | null;
+}
+
+export interface OverdueStudyTaskItem {
+  id: string;
+  plan_id: string;
+  subject: string;
+  title: string;
+  task_type: StudyTaskType;
+  planned_minutes: number;
+  status: StudyTaskStatus;
+  priority: number;
+  plan_date: string;
+  plan_title: string;
+}
+
+export interface ReviewQueueTodaySummary {
+  today: string;
+  completed_today_count: number;
+  objective_pass_today_count: number;
+}
+
+export interface VerifyReviewAnswerResponse {
+  objective_score: number;
+  objective_max_score: number;
+  is_correct: boolean;
+  feedback: string;
+  usedProvider: string;
+}
+
+export interface ReviewAttemptRecord {
+  id: string;
+  user_id: string;
+  schedule_id: string | null;
+  session_id: string | null;
+  wrong_question_id: string | null;
+  weak_point_id: string | null;
+  question_id: string | null;
+  subject: Subject;
+  knowledge_point: string;
+  attempt_kind: ReviewAttemptKind;
+  correction_of_attempt_id: string | null;
+  practice_mode: ReviewPracticeMode;
+  outcome: ReviewAttemptOutcome;
+  rating: ReviewRating;
+  is_correct: boolean | null;
+  objective_verified: boolean;
+  objective_score: number | null;
+  objective_max_score: number | null;
+  duration_seconds: number;
+  client_attempt_id: string;
+  note: string;
+  study_date: string;
+  answered_at: string;
+  created_at: string;
+}
+
+export interface ExamGoalConfig {
+  exam_year: number;
+  target_school: string;
+  target_major: string;
+  target_score: number | null;
+  estimated_retest_line: number | null;
+  subject_target_scores: Record<string, number>;
+  weekly_target_minutes: number;
+  daily_target_minutes: number;
+  subject_notes: string;
+  updated_at: string;
+}
+
+export interface MasteryDimensionMetric {
+  key: 'understanding' | 'application' | 'stability';
+  label: string;
+  score: number | null;
+  sufficientData: boolean;
+  sampleCount: number;
+  formulaDescription: string;
+  evidenceSources: string[];
+  missingDataNotes: string[];
+}
+
+export interface RepeatedErrorAlertItem {
+  id: string;
+  alertType: 'same_knowledge_point' | 'same_error_reason' | 'relapse_after_correction';
+  alertLabel: string;
+  subject: string;
+  title: string;
+  count: number;
+  detail: string;
+  lastOccurredDate: string;
+}
+
+export interface DailyTrendPoint {
+  date: string;
+  minutes: number;
+  inputMinutes: number;
+  outputMinutes: number;
+  deepStudyMinutes: number;
+  practiceMinutes: number;
+  reviewMinutes: number;
+  mockExamMinutes: number;
+  completedTasks: number;
+  reviewAttempts: number;
+}
+
+export interface SubjectTimeDistribution {
+  subject: string;
+  minutes: number;
+  inputMinutes: number;
+  outputMinutes: number;
+  sharePct: number;
+  avgFocusScore: number | null;
+}
+
+export interface StudyAnalyticsResponse {
+  days: number;
+  sinceDate: string;
+  today?: string;
+  totalMinutes: number;
+  dueTodayCount: number;
+  overdueCount?: number;
+  totalScheduleCount: number;
+  taskStats: {
+    total: number;
+    completed: number;
+    completionRatePct?: number;
+  };
+  dailyMinutes: Array<{ date: string; minutes: number }>;
+  subjectMinutes: Array<{ subject: string; minutes: number }>;
+  masteryDistribution: Record<MasteryLabel, number>;
+  inputOutput?: {
+    totalMinutes: number;
+    inputMinutes: number;
+    outputMinutes: number;
+    deepStudyMinutes: number;
+    practiceMinutes: number;
+    reviewMinutes: number;
+    mockExamMinutes: number;
+    inputRatioPct: number;
+    outputRatioPct: number;
+    weeklyMinutes7d: number;
+    weeklyTargetMinutes: number | null;
+    weeklyCompletionPct: number | null;
+  };
+  trend7d?: DailyTrendPoint[];
+  trend30d?: DailyTrendPoint[];
+  subjectBreakdown?: SubjectTimeDistribution[];
+  dimensions?: {
+    understanding: MasteryDimensionMetric;
+    application: MasteryDimensionMetric;
+    stability: MasteryDimensionMetric;
+    overallCompositeScore: number | null;
+    overallSufficientData: boolean;
+  };
+  repeatedErrorAlerts?: RepeatedErrorAlertItem[];
+  dataSufficiency?: {
+    hasAnyData: boolean;
+    hasSessions: boolean;
+    hasReviewAttempts: boolean;
+    hasDailyReviews: boolean;
+    hasWrongOrWeakPoints: boolean;
+    summaryNote: string;
+  };
+  goalConfig?: ExamGoalConfig | null;
+}
+
+export interface StudyQualityAiReport {
+  sufficient_data: boolean;
+  data_status_label: string;
+  learningAnalyst: {
+    summary: string;
+    time_io_diagnosis: string;
+    mastery_3d_diagnosis: string;
+    evidence_citations: string[];
+  };
+  reviewScheduler: {
+    schedule_pressure_note: string;
+    priority_review_items: Array<{
+      subject: string;
+      knowledge_point: string;
+      reason: string;
+      recommended_mode: ReviewPracticeMode;
+    }>;
+  };
+  studyPlanner: {
+    alignment_with_goal: string;
+    draft_disclaimer: string;
+    unconfirmed_plan_draft: {
+      plan_date: string;
+      title: string;
+      goal_summary: string;
+      target_minutes: number;
+      tasks: Array<{
+        subject: string;
+        title: string;
+        task_type: StudyTaskType;
+        planned_minutes: number;
+        priority: number;
+        notes: string;
+      }>;
+    } | null;
+  };
+}
+
+export interface StudyQualityAiReportResponse {
+  sufficient_data: boolean;
+  usedProvider: string;
+  analytics: StudyAnalyticsResponse;
+  report: StudyQualityAiReport;
+}
+
+export interface GoalGapSubjectRow {
+  subject: string;
+  target_score: number | null;
+  study_minutes_30d: number;
+  objective_accuracy_pct: number | null;
+  wrong_mastered_pct: number | null;
+  essay_avg_pct: number | null;
+  sample_count: number;
+  gap_status: string;
+  feedback: string;
+}
+
+export interface GoalGapEvaluationReport {
+  sufficient_data: boolean;
+  data_status_label: string;
+  positive_feedback: string;
+  score_gap_summary: string;
+  school_reference_note: string;
+  reference_disclaimer: string;
+  subject_gaps: GoalGapSubjectRow[];
+  next_milestone_actions: string[];
+  evidence_citations: string[];
+}
+
+export interface GoalGapEvaluationResponse {
+  sufficient_data: boolean;
+  usedProvider: string;
+  webSearchUsed: boolean;
+  webSources: WebSource[];
+  goal: ExamGoalConfig;
+  report: GoalGapEvaluationReport;
+}
+
+export const STUDY_UI_LABELS = {
+  planStatus: {
+    active: '进行中',
+    completed: '已完成',
+    archived: '已归档',
+  } as Record<StudyPlanStatus, string>,
+  taskType: {
+    study: '新学',
+    review: '复习',
+    practice: '刷题',
+    mock_exam: '模考',
+    summary: '总结',
+  } as Record<StudyTaskType, string>,
+  taskStatus: {
+    pending: '待开始',
+    in_progress: '进行中',
+    completed: '已完成',
+    skipped: '已跳过',
+  } as Record<StudyTaskStatus, string>,
+  sessionStatus: {
+    running: '计时中',
+    paused: '已暂停',
+    completed: '已完成',
+    aborted: '已中止',
+  } as Record<StudySessionStatus, string>,
+  activityType: {
+    deep_study: '深度学习',
+    review: '错题复习',
+    practice: '专项刷题',
+    mock_exam: '全真模考',
+  } as Record<StudySessionActivityType, string>,
+  scheduleStatus: {
+    active: '待复习',
+    paused: '已暂停',
+    completed: '已完成',
+    archived: '已归档',
+  } as Record<ReviewScheduleStatus, string>,
+  masteryLabel: {
+    insufficient_data: '数据不足',
+    not_mastered: '未掌握',
+    unstable: '掌握不稳',
+    fragile_application: '迁移薄弱',
+    mastered: '已掌握',
+  } as Record<MasteryLabel, string>,
+  practiceMode: {
+    original: '原题重做',
+    variant: '变式迁移',
+    recall: '回忆复述',
+  } as Record<ReviewPracticeMode, string>,
+  rating: {
+    again: '完全忘记',
+    hard: '比较吃力',
+    good: '顺利想起',
+    easy: '非常熟练',
+    skipped: '已跳过',
+  } as Record<ReviewRating, string>,
+} as const;
+
 
 

@@ -38,6 +38,11 @@ import {
   sanitizeSubjectConfigs,
 } from './src/lib/subjects.ts';
 import type { SubjectConfig } from './src/types.ts';
+import {
+  probeStudyCenterTables,
+  registerStudyRoutes,
+  safeEnqueueReviewSchedule,
+} from './server/studyRoutes.ts';
 
 function resolveServerPort(): number {
   for (let i = 0; i < process.argv.length; i++) {
@@ -181,6 +186,7 @@ async function startServer() {
     let targetedReviewsReady = false;
     let pastExamsReady = false;
     let subjectProfilesReady = false;
+    let studyCenterReady = false;
     let schemaCheckError = '';
 
     if (sb.configured) {
@@ -189,22 +195,32 @@ async function startServer() {
         const { error } = await admin.from('exams').select('id').limit(1);
         if (!error) {
           schemaReady = true;
-          const [matCheck, chunkCheck, draftCheck, essayCheck, reviewCheck, pastCheck, subjCheck] =
-            await Promise.all([
-              admin.from('materials').select('id, book_name, char_count').limit(1),
-              admin.from('material_chunks').select('id, chapter').limit(1),
-              admin.from('grading_drafts').select('id').limit(1),
-              admin.from('essay_gradings').select('id').limit(1),
-              admin.from('targeted_reviews').select('id').limit(1),
-              admin.from('past_exam_papers').select('id').limit(1),
-              admin.from('user_subject_profiles').select('user_id').limit(1),
-            ]);
+          const [
+            matCheck,
+            chunkCheck,
+            draftCheck,
+            essayCheck,
+            reviewCheck,
+            pastCheck,
+            subjCheck,
+            studyStatus,
+          ] = await Promise.all([
+            admin.from('materials').select('id, book_name, char_count').limit(1),
+            admin.from('material_chunks').select('id, chapter').limit(1),
+            admin.from('grading_drafts').select('id').limit(1),
+            admin.from('essay_gradings').select('id').limit(1),
+            admin.from('targeted_reviews').select('id').limit(1),
+            admin.from('past_exam_papers').select('id').limit(1),
+            admin.from('user_subject_profiles').select('user_id').limit(1),
+            probeStudyCenterTables(),
+          ]);
           materialColsReady = !matCheck.error && !chunkCheck.error;
           gradingDraftsReady = !draftCheck.error;
           essayGradingsReady = !essayCheck.error;
           targetedReviewsReady = !reviewCheck.error;
           pastExamsReady = !pastCheck.error;
           subjectProfilesReady = !subjCheck.error;
+          studyCenterReady = studyStatus.ready;
         } else {
           schemaCheckError = error.message;
         }
@@ -226,6 +242,7 @@ async function startServer() {
       pastExamsReady,
       subjectProfilesReady,
       flexibleSubjectsReady: subjectProfilesReady,
+      studyCenterReady,
       schemaCheckError,
       llm,
     });
@@ -2028,6 +2045,11 @@ ${params.thoughtProcess}
           .single();
 
         if (!dupErr && updatedDup) {
+          await safeEnqueueReviewSchedule({
+            userId: req.authUser!.id,
+            sourceType: 'wrong_question',
+            sourceId: updatedDup.id,
+          });
           await upsertWeakPoint({
             userId: req.authUser!.id,
             subject: subj,
@@ -2160,6 +2182,14 @@ ${params.thoughtProcess}
         wrongRow = firstInsert.data;
       }
 
+      if (wrongRow?.id) {
+        await safeEnqueueReviewSchedule({
+          userId: req.authUser!.id,
+          sourceType: 'wrong_question',
+          sourceId: wrongRow.id,
+        });
+      }
+
       await upsertWeakPoint({
         userId: req.authUser!.id,
         subject: subj,
@@ -2238,9 +2268,20 @@ ${params.thoughtProcess}
           mastery_status: '待巩固',
         }));
 
-        const { error: insErr } = await admin.from('wrong_questions').insert(rows);
+        const { data: insertedRows, error: insErr } = await admin
+          .from('wrong_questions')
+          .insert(rows)
+          .select('id');
         if (insErr) {
           throw new Error(`批量写入错题本失败：${insErr.message}`);
+        }
+
+        for (const inserted of insertedRows || []) {
+          await safeEnqueueReviewSchedule({
+            userId: req.authUser!.id,
+            sourceType: 'wrong_question',
+            sourceId: inserted.id,
+          });
         }
 
         for (const q of toInsert) {
@@ -3805,6 +3846,9 @@ ${params.thoughtProcess}
       res.status(500).json({ error: err instanceof Error ? err.message : '执行数据库瘦身失败' });
     }
   });
+
+  // Register Stepwise 2.0 Study Center Routes
+  registerStudyRoutes(app);
 
   // JSON error handler for Express payload errors
   app.use(

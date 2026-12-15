@@ -7,6 +7,7 @@ import {
 } from './llm.ts';
 import { resolveSubjectConfig } from '../src/lib/subjects.ts';
 import type { SubjectConfig } from '../src/types.ts';
+import { safeEnqueueReviewSchedule } from './studyRoutes.ts';
 
 interface GradingPayload {
   score: number;
@@ -60,6 +61,13 @@ export async function upsertWeakPoint(params: {
       .select()
       .single();
 
+    if (updated?.id) {
+      await safeEnqueueReviewSchedule({
+        userId: params.userId,
+        sourceType: 'weak_point',
+        sourceId: updated.id,
+      });
+    }
     return updated;
   }
 
@@ -78,6 +86,14 @@ export async function upsertWeakPoint(params: {
     })
     .select()
     .single();
+
+  if (inserted?.id) {
+    await safeEnqueueReviewSchedule({
+      userId: params.userId,
+      sourceType: 'weak_point',
+      sourceId: inserted.id,
+    });
+  }
 
   return inserted;
 }
@@ -222,6 +238,14 @@ ${params.answerText ? params.answerText : '（详见上传的手写答题照片�
       throw new Error(`写入错题本失败：${wrongErr.message}`);
     }
     wrongQuestionRow = wrongData;
+
+    if (wrongData?.id) {
+      await safeEnqueueReviewSchedule({
+        userId: params.userId,
+        sourceType: 'wrong_question',
+        sourceId: wrongData.id,
+      });
+    }
 
     updatedWeakPoint = await upsertWeakPoint({
       userId: params.userId,

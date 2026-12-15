@@ -18,11 +18,19 @@ import {
   GlobalTargetedReviewTask,
 } from '../types';
 
+export interface StudyToastMessage {
+  id: string;
+  type: 'success' | 'error';
+  message: string;
+}
+
 interface GlobalAsyncToastProps {
   examGenTask: GlobalExamGenTask | null;
   pdfExportTask: GlobalPdfExportTask | null;
   advisorTask: GlobalAdvisorTask | null;
   targetedReviewTask: GlobalTargetedReviewTask | null;
+  studyToast?: StudyToastMessage | null;
+  onDismissStudyToast?: () => void;
   onCancelExamGen: () => void;
   onRetryExamGen: () => void;
   onDismissExamGen: () => void;
@@ -44,6 +52,8 @@ export const GlobalAsyncToast: React.FC<GlobalAsyncToastProps> = ({
   pdfExportTask,
   advisorTask,
   targetedReviewTask,
+  studyToast,
+  onDismissStudyToast,
   onCancelExamGen,
   onRetryExamGen,
   onDismissExamGen,
@@ -59,13 +69,45 @@ export const GlobalAsyncToast: React.FC<GlobalAsyncToastProps> = ({
   onDismissTargetedReview,
   onOpenTargetedReview,
 }) => {
-  if (!examGenTask && !pdfExportTask && !advisorTask && !targetedReviewTask) return null;
+  if (!examGenTask && !pdfExportTask && !advisorTask && !targetedReviewTask && !studyToast) {
+    return null;
+  }
 
   return (
     <div
       className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5 no-print"
       aria-live="polite"
     >
+      {studyToast && (
+        <div
+          className={`academic-card rounded-2xl p-3.5 shadow-lg flex items-start justify-between gap-2.5 ${
+            studyToast.type === 'error'
+              ? 'border-red-300 dark:border-red-800/70'
+              : 'border-emerald-300 dark:border-emerald-800/70'
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            {studyToast.type === 'error' ? (
+              <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            )}
+            <span className="text-xs font-medium text-[var(--text-primary)] leading-relaxed">
+              {studyToast.message}
+            </span>
+          </div>
+          {onDismissStudyToast && (
+            <button
+              type="button"
+              onClick={onDismissStudyToast}
+              aria-label="关闭学习中心提示"
+              className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
       {/* 1. Exam Generation Floating Task Card */}
       {examGenTask && (
         <div className="academic-card rounded-2xl p-3.5 shadow-lg border border-[var(--border-strong)] space-y-2">

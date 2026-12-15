@@ -61,3 +61,56 @@ export async function searchKaoyanRefs(
     return { provider: 'none', summary: '', sources: [] };
   }
 }
+
+export async function searchAdmissionReference(params: {
+  school: string;
+  major: string;
+  examYear?: number;
+}): Promise<WebSearchResult> {
+  const school = params.school.trim();
+  const major = params.major.trim();
+  if (!school && !major) {
+    return { provider: 'none', summary: '', sources: [] };
+  }
+  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!geminiKey || geminiKey === 'MY_GEMINI_API_KEY') {
+    return { provider: 'none', summary: '', sources: [] };
+  }
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey: geminiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    const yearHint = params.examYear ? `${params.examYear}考研（参考近年公开复试线）` : '近年考研公开复试线';
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `请检索公开信息：院校“${school || '未指定院校'}”专业“${major || '未指定专业'}”在${yearHint}的历年复试分数线、国家线或公开参考信息。
+要求：
+1. 仅总结能明确查到的公开年份与数字，必须标明来源年份与口径（如一志愿复试线/院线/国家线），未查到明确数字时如实写“暂未检索到明确公开历年分数线”；
+2. 禁止编造分数线、报录比或招生简章细节；
+3. 控制在 220 字以内。`,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    });
+    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    const sources: WebReferenceItem[] = [];
+    for (const ch of chunks) {
+      if (ch.web?.uri) {
+        sources.push({
+          title: ch.web.title || '参考网页',
+          url: ch.web.uri,
+          snippet: '',
+        });
+      }
+    }
+    return {
+      provider: 'gemini_search',
+      summary: (response.text || '').trim(),
+      sources: sources.slice(0, 5),
+    };
+  } catch {
+    return { provider: 'none', summary: '', sources: [] };
+  }
+}

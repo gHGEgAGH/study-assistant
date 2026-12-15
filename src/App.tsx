@@ -2,23 +2,32 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session, SupabaseClient } from '@supabase/supabase-js';
 import {
   AlertCircle,
+  BarChart3,
   BookMarked,
   BookOpenCheck,
   BrainCircuit,
+  CalendarCheck2,
   CheckCircle2,
+  Clock3,
+  Compass,
   FileText,
+  LayoutDashboard,
   Library,
   Loader2,
   PenLine,
+  RefreshCw,
+  RotateCcw,
   ScrollText,
   Sliders,
   Sparkles,
+  Target,
   X,
 } from 'lucide-react';
 import {
   AdvisorAnalyzePayload,
   BackgroundJobRecord,
   ExamGenPayload,
+  ExamGoalConfig,
   ExamRecord,
   GlobalAdvisorTask,
   GlobalExamGenTask,
@@ -83,10 +92,19 @@ import { ReviewAdvisorTab } from './components/ReviewAdvisorTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { GlobalAsyncToast } from './components/GlobalAsyncToast';
+import { GlobalAsyncToast, StudyToastMessage } from './components/GlobalAsyncToast';
+import { StudyDashboardTab } from './components/StudyDashboardTab';
+import { DailyReviewTab } from './components/DailyReviewTab';
+import { ReviewQueueTab } from './components/ReviewQueueTab';
+import { StudyAnalyticsTab } from './components/StudyAnalyticsTab';
+import { StudyGoalConfigPanel } from './components/StudyGoalConfigPanel';
+import { useStudySession } from './hooks/useStudySession';
+import { fetchStudyGoalConfig, fetchStudyStatus } from './lib/studyApi';
 
-type ActiveTab = 'exam' | 'wrong' | 'materials' | 'past_exams' | 'advisor';
+type ActiveTab = 'exam' | 'wrong' | 'materials' | 'past_exams' | 'advisor' | 'study';
+type PrimaryWorkspace = 'study' | 'exam' | 'wrong_group' | 'library_group';
 type ExamSubView = 'preview' | 'grade' | 'essay';
+type StudySubView = 'dashboard' | 'daily_review' | 'today_review' | 'analytics';
 
 const VARIANT_JOBS_STORAGE_KEY = 'day_in_day_out_variant_jobs_v1';
 const TARGETED_REVIEW_STORAGE_KEY = 'day_in_day_out_targeted_review_v1';
@@ -102,16 +120,15 @@ const DEFAULT_PWA_ICON_STATE: PwaIconState = {
   },
 };
 
-const NAV_ITEMS: Array<{
-  id: ActiveTab;
+const PRIMARY_WORKSPACES: Array<{
+  id: PrimaryWorkspace;
   label: string;
   Icon: React.ComponentType<{ className?: string }>;
 }> = [
+  { id: 'study', label: '学习中心', Icon: Compass },
   { id: 'exam', label: '出卷练测', Icon: FileText },
-  { id: 'wrong', label: '错题本', Icon: BookMarked },
-  { id: 'materials', label: '资料库', Icon: Library },
-  { id: 'past_exams', label: '真题库', Icon: ScrollText },
-  { id: 'advisor', label: '查漏补缺', Icon: BrainCircuit },
+  { id: 'wrong_group', label: '错题补漏', Icon: BookMarked },
+  { id: 'library_group', label: '知识资料', Icon: Library },
 ];
 
 interface QueuedTask {
@@ -126,55 +143,64 @@ interface QueuedTask {
   checkpoint?: UploadResumeCheckpoint;
 }
 
-function getInitialNavState(): { tab: ActiveTab; view: ExamSubView } {
+function getInitialNavState(): { tab: ActiveTab; view: ExamSubView; studyView: StudySubView } {
+  const parseStudyView = (val: string | null): StudySubView =>
+    val === 'daily_review' || val === 'today_review' || val === 'analytics' ? val : 'dashboard';
+
   try {
     const params = new URLSearchParams(window.location.search);
     const urlTab = params.get('tab');
     const urlView = params.get('view');
+    const urlSub = params.get('sub');
 
     if (urlTab === 'grade') {
-      return { tab: 'exam', view: 'grade' };
+      return { tab: 'exam', view: 'grade', studyView: 'dashboard' };
     }
     if (urlTab === 'essay') {
-      return { tab: 'exam', view: 'essay' };
+      return { tab: 'exam', view: 'essay', studyView: 'dashboard' };
     }
     if (
       urlTab === 'exam' ||
       urlTab === 'wrong' ||
       urlTab === 'materials' ||
       urlTab === 'past_exams' ||
-      urlTab === 'advisor'
+      urlTab === 'advisor' ||
+      urlTab === 'study'
     ) {
       return {
         tab: urlTab,
         view: urlView === 'grade' ? 'grade' : urlView === 'essay' ? 'essay' : 'preview',
+        studyView: parseStudyView(urlSub),
       };
     }
 
     const storedTab = sessionStorage.getItem('day_in_day_out_active_tab');
     const storedView = sessionStorage.getItem('day_in_day_out_exam_view');
+    const storedStudyView = sessionStorage.getItem('day_in_day_out_study_view');
     if (storedTab === 'grade') {
-      return { tab: 'exam', view: 'grade' };
+      return { tab: 'exam', view: 'grade', studyView: 'dashboard' };
     }
     if (storedTab === 'essay') {
-      return { tab: 'exam', view: 'essay' };
+      return { tab: 'exam', view: 'essay', studyView: 'dashboard' };
     }
     if (
       storedTab === 'exam' ||
       storedTab === 'wrong' ||
       storedTab === 'materials' ||
       storedTab === 'past_exams' ||
-      storedTab === 'advisor'
+      storedTab === 'advisor' ||
+      storedTab === 'study'
     ) {
       return {
         tab: storedTab,
         view: storedView === 'grade' ? 'grade' : storedView === 'essay' ? 'essay' : 'preview',
+        studyView: parseStudyView(storedStudyView),
       };
     }
   } catch {
     // Ignore storage/URL errors
   }
-  return { tab: 'exam', view: 'preview' };
+  return { tab: 'exam', view: 'preview', studyView: 'dashboard' };
 }
 
 function readStoredJobs(): BackgroundJobRecord[] {
@@ -231,8 +257,32 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [booting, setBooting] = useState(true);
   const [activeTab, setActiveTab] = useState<ActiveTab>(initialNav.tab);
+  const [lastWrongTab, setLastWrongTab] = useState<'wrong' | 'advisor'>(() =>
+    initialNav.tab === 'advisor' ? 'advisor' : 'wrong'
+  );
+  const [lastLibraryTab, setLastLibraryTab] = useState<'materials' | 'past_exams'>(() =>
+    initialNav.tab === 'past_exams' ? 'past_exams' : 'materials'
+  );
   const [examView, setExamView] = useState<ExamSubView>(initialNav.view);
+  const [studyView, setStudyView] = useState<StudySubView>(initialNav.studyView);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [studyToast, setStudyToast] = useState<StudyToastMessage | null>(null);
+  const studyToastTimerRef = useRef<number | null>(null);
+  const [checkingStudySchema, setCheckingStudySchema] = useState(false);
+  const [studyGoalOpen, setStudyGoalOpen] = useState(false);
+  const [studyGoalVersion, setStudyGoalVersion] = useState(0);
+  const [studyGoalConfig, setStudyGoalConfig] = useState<ExamGoalConfig>(() => ({
+    exam_year: new Date().getFullYear(),
+    target_school: '',
+    target_major: '',
+    target_score: null,
+    estimated_retest_line: null,
+    subject_target_scores: {},
+    weekly_target_minutes: 1800,
+    daily_target_minutes: 240,
+    subject_notes: '',
+    updated_at: '',
+  }));
 
   // Custom PWA App Icon state
   const [pwaIconState, setPwaIconState] = useState<PwaIconState>(
@@ -312,18 +362,29 @@ export default function App() {
     try {
       sessionStorage.setItem('day_in_day_out_active_tab', activeTab);
       sessionStorage.setItem('day_in_day_out_exam_view', examView);
+      sessionStorage.setItem('day_in_day_out_study_view', studyView);
       const url = new URL(window.location.href);
       url.searchParams.set('tab', activeTab);
       if (activeTab === 'exam') {
         url.searchParams.set('view', examView);
+        url.searchParams.delete('sub');
+      } else if (activeTab === 'study') {
+        url.searchParams.delete('view');
+        url.searchParams.set('sub', studyView);
       } else {
         url.searchParams.delete('view');
+        url.searchParams.delete('sub');
       }
       window.history.replaceState({}, '', url.toString());
     } catch {
       // Ignore storage/history errors
     }
-  }, [activeTab, examView]);
+    if (activeTab === 'wrong' || activeTab === 'advisor') {
+      setLastWrongTab(activeTab);
+    } else if (activeTab === 'materials' || activeTab === 'past_exams') {
+      setLastLibraryTab(activeTab);
+    }
+  }, [activeTab, examView, studyView]);
 
   useEffect(() => {
     writeStoredJobs(variantJobs);
@@ -364,6 +425,51 @@ export default function App() {
   }, [supabase]);
 
   const token = session?.access_token || '';
+
+  const pushStudyToast = useCallback((type: 'success' | 'error', message: string) => {
+    if (studyToastTimerRef.current) {
+      window.clearTimeout(studyToastTimerRef.current);
+    }
+    setStudyToast({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type,
+      message,
+    });
+    studyToastTimerRef.current = window.setTimeout(() => {
+      setStudyToast(null);
+      studyToastTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  const studySession = useStudySession(
+    token,
+    Boolean(token && config?.schemaReady && config?.studyCenterReady !== false),
+    pushStudyToast
+  );
+
+  const handleRecheckStudySchema = useCallback(async () => {
+    if (!token) return;
+    setCheckingStudySchema(true);
+    try {
+      const status = await fetchStudyStatus(token);
+      setConfig((prev) => (prev ? { ...prev, studyCenterReady: status.ready } : prev));
+      if (status.ready) {
+        pushStudyToast('success', '学习中心数据表已就绪！');
+      } else {
+        pushStudyToast(
+          'error',
+          `尚缺少数据表：${status.missingTables.join('、')}，请在 Supabase SQL Editor 执行第 13 节增量 SQL。`
+        );
+      }
+    } catch (err) {
+      pushStudyToast(
+        'error',
+        err instanceof Error ? err.message : '检查学习中心数据表状态失败'
+      );
+    } finally {
+      setCheckingStudySchema(false);
+    }
+  }, [token, pushStudyToast]);
 
   const refreshMaterials = useCallback(async () => {
     if (!token) return;
@@ -589,6 +695,11 @@ export default function App() {
       refreshTargetedReviews(),
       syncCustomPwaIcon(),
       syncBackgroundJobs(),
+      fetchStudyGoalConfig(token)
+        .then((res) => {
+          if (res?.goal) setStudyGoalConfig(res.goal);
+        })
+        .catch(() => {}),
     ]).catch(() => {});
   }, [
     token,
@@ -667,6 +778,9 @@ export default function App() {
     return () => {
       clearTimers(examGenTimersRef);
       clearTimers(advisorTimersRef);
+      if (studyToastTimerRef.current) {
+        window.clearTimeout(studyToastTimerRef.current);
+      }
       examGenAbortRef.current?.abort();
       advisorAbortRef.current?.abort();
       targetedReviewAbortRef.current?.abort();
@@ -1508,6 +1622,7 @@ export default function App() {
     setPdfExportTask(null);
     setAdvisorTask(null);
     setTargetedReviewTask(null);
+    setStudyToast(null);
     try {
       sessionStorage.removeItem(TARGETED_REVIEW_STORAGE_KEY);
     } catch {
@@ -1561,9 +1676,26 @@ export default function App() {
     return '英语作文批改';
   }, [enabledSubjects]);
 
-  const activeSubjectsBadgeText = useMemo(
-    () => enabledSubjects.slice(0, 3).map((s) => s.name).join(' · '),
-    [enabledSubjects]
+  const activeWorkspace: PrimaryWorkspace = useMemo(() => {
+    if (activeTab === 'study') return 'study';
+    if (activeTab === 'exam') return 'exam';
+    if (activeTab === 'wrong' || activeTab === 'advisor') return 'wrong_group';
+    return 'library_group';
+  }, [activeTab]);
+
+  const handleSelectWorkspace = useCallback(
+    (workspace: PrimaryWorkspace) => {
+      if (workspace === 'study') {
+        setActiveTab('study');
+      } else if (workspace === 'exam') {
+        setActiveTab('exam');
+      } else if (workspace === 'wrong_group') {
+        setActiveTab(lastWrongTab);
+      } else {
+        setActiveTab(lastLibraryTab);
+      }
+    },
+    [lastWrongTab, lastLibraryTab]
   );
 
   const wallpaperBg = resolveWallpaperBackground(wallpaper);
@@ -1628,14 +1760,14 @@ export default function App() {
         </div>
       )}
 
-      {/* Clean Three-Zone Top Bar (Consolidated 4 Primary Tabs + Unified Settings Trigger) */}
+      {/* Clean Three-Zone Top Bar (4 Primary Workspaces + Unified Settings Entry) */}
       <header
         className="backdrop-blur-md border-b border-[var(--border-subtle)] sticky top-0 z-30 no-print transition-colors"
         style={{
           backgroundColor: wallpaperBg ? 'var(--bg-surface-glass)' : 'var(--bg-surface)',
         }}
       >
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-15 flex items-center justify-between gap-3 sm:gap-6">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-15 flex items-center justify-between gap-3 sm:gap-6">
           <button
             type="button"
             onClick={() => {
@@ -1652,15 +1784,24 @@ export default function App() {
             <span>Stepwise</span>
           </button>
 
-          <nav className="hidden md:flex items-center gap-2 h-full" aria-label="主导航">
-            {NAV_ITEMS.map(({ id, label, Icon }) => {
-              const isActive = activeTab === id;
+          <nav className="hidden md:flex items-center gap-2 lg:gap-4 h-full" aria-label="主导航">
+            {PRIMARY_WORKSPACES.map(({ id, label, Icon }) => {
+              const isActive = activeWorkspace === id;
+              const isStudyRunning = id === 'study' && studySession.session?.status === 'running';
+              const isBusy =
+                (id === 'exam' &&
+                  (examGenTask?.status === 'running' || pdfExportTask?.status === 'running')) ||
+                (id === 'library_group' && uploadState.uploading) ||
+                (id === 'wrong_group' &&
+                  (runningJobs.length > 0 ||
+                    advisorTask?.status === 'running' ||
+                    targetedReviewTask?.status === 'running'));
               return (
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setActiveTab(id)}
-                  className={`relative h-full px-3.5 inline-flex items-center gap-2 text-sm transition-colors whitespace-nowrap shrink-0 ${
+                  onClick={() => handleSelectWorkspace(id)}
+                  className={`relative h-full px-3 lg:px-4 inline-flex items-center gap-2 text-sm transition-colors whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'text-[var(--accent-text)] font-semibold'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'
@@ -1668,35 +1809,22 @@ export default function App() {
                 >
                   <Icon className="w-4 h-4 shrink-0" />
                   <span>{label}</span>
-                  {id === 'exam' &&
-                    (examGenTask?.status === 'running' || pdfExportTask?.status === 'running') && (
-                      <Loader2
-                        className="w-3.5 h-3.5 animate-spin text-[var(--accent)]"
-                        aria-label="出卷或导出进行中"
-                      />
-                    )}
-                  {id === 'materials' && uploadState.uploading && (
+                  {isBusy && (
                     <Loader2
                       className="w-3.5 h-3.5 animate-spin text-[var(--accent)]"
-                      aria-label="后台导入中"
+                      aria-label={`${label}后台任务运行中`}
                     />
                   )}
-                  {id === 'wrong' && runningJobs.length > 0 && (
-                    <Loader2
-                      className="w-3.5 h-3.5 animate-spin text-amber-500"
-                      aria-label="变式卷后台生成中"
-                    />
-                  )}
-                  {id === 'advisor' && advisorTask?.status === 'running' && (
-                    <Loader2
-                      className="w-3.5 h-3.5 animate-spin text-[var(--accent)]"
-                      aria-label="难题深度剖析中"
+                  {isStudyRunning && (
+                    <Clock3
+                      className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400"
+                      aria-label="学习计时运行中"
                     />
                   )}
                   {isActive && (
                     <span
                       aria-hidden="true"
-                      className="absolute bottom-0 left-3.5 right-3.5 h-0.5 rounded-full bg-[var(--accent)]"
+                      className="absolute bottom-0 left-3 right-3 lg:left-4 lg:right-4 h-0.5 rounded-full bg-[var(--accent)]"
                     />
                   )}
                 </button>
@@ -1705,16 +1833,6 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              title="点击切换考试科目组合或新增自定义专业课"
-              className="hidden sm:inline-flex items-center gap-1.5 min-h-[36px] max-w-[220px] px-2.5 py-1 text-[11px] font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0" />
-              <span className="truncate">{activeSubjectsBadgeText}</span>
-            </button>
-
             <PWAInstallButton />
 
             <button
@@ -1728,45 +1846,6 @@ export default function App() {
             </button>
           </div>
         </div>
-
-        {/* Mobile Compact 5-Tab Strip */}
-        <nav
-          className="md:hidden border-t border-[var(--border-subtle)] px-1.5 py-1.5 grid grid-cols-5 gap-1"
-          aria-label="移动端主导航"
-        >
-          {NAV_ITEMS.map(({ id, label, Icon }) => {
-            const isActive = activeTab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setActiveTab(id)}
-                className={`min-h-[38px] inline-flex items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium rounded-lg whitespace-nowrap transition-colors ${
-                  isActive
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{label}</span>
-                {id === 'exam' &&
-                  (examGenTask?.status === 'running' || pdfExportTask?.status === 'running') && (
-                    <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
-                  )}
-                {id === 'materials' && uploadState.uploading && (
-                  <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
-                )}
-                {id === 'wrong' && runningJobs.length > 0 && (
-                  <Loader2 className="w-3 h-3 animate-spin text-amber-500 shrink-0" />
-                )}
-                {id === 'advisor' &&
-                  (advisorTask?.status === 'running' || targetedReviewTask?.status === 'running') && (
-                    <Loader2 className="w-3 h-3 animate-spin text-[var(--accent)] shrink-0" />
-                  )}
-              </button>
-            );
-          })}
-        </nav>
       </header>
 
       {/* Persistent Global Background Activity Banners (Uploads + Async Variant Exam Jobs) */}
@@ -1912,25 +1991,20 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-6 sm:py-7 space-y-5">
+      {/* Main Content Container (pb-24 on mobile clears fixed bottom nav) */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-24 md:pb-8 space-y-5">
         {showOnboardingBanner && (
-          <section className="no-print academic-card rounded-2xl p-4 sm:p-5 border border-[var(--accent)]/35 bg-[var(--accent-soft)]/35 space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-1">
-                <div className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
-                  <span>欢迎使用 Stepwise · 先选择你的目标专业与备考科目</span>
-                </div>
-                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                  每个账号的科目配置、教辅资料、试卷与错题均独立隔离。选择一套预设即可自动切换数一/数二考纲、英一/英二作文标准与专业课出题规则：
-                </p>
+          <section className="no-print academic-card rounded-2xl p-3.5 sm:p-4 border border-[var(--accent)]/30 bg-[var(--accent-soft)]/30 space-y-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="text-xs sm:text-sm font-semibold text-[var(--text-primary)] flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                <span>快速选择备考科目组合（后续可在右上角「设置」随时修改）</span>
               </div>
               <button
                 type="button"
                 onClick={dismissOnboardingBanner}
                 aria-label="关闭科目引导"
-                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1946,7 +2020,7 @@ export default function App() {
                     onClick={() => {
                       void handleSaveSubjects(preset.id, clonePresetSubjects(preset.id));
                     }}
-                    className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-colors text-left ${
+                    className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors text-left ${
                       isSelected
                         ? 'border-[var(--accent)] bg-[var(--accent)] text-white shadow-xs'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
@@ -1959,16 +2033,16 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setSettingsOpen(true)}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-text)] hover:bg-[var(--bg-hover)] transition-colors"
+                className="min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-medium border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--accent-text)] hover:bg-[var(--bg-hover)] transition-colors"
               >
-                + 自定义专业课 / 细分模块
+                + 自定义专业课
               </button>
               <button
                 type="button"
                 onClick={dismissOnboardingBanner}
-                className="min-h-[38px] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="min-h-[36px] px-2.5 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
-                保持默认（稍后再改）
+                稍后再改
               </button>
             </div>
           </section>
@@ -2070,80 +2144,349 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'wrong' && (
-          <WrongBookTab
-            token={token}
-            config={config}
-            subjects={subjects}
-            wrongQuestions={wrongQuestions}
-            runningRepractice={runningJobs.length > 0}
-            onRefreshWrongBook={refreshWrongBook}
-            onRefreshWeakPoints={refreshWeakPoints}
-            onStartBackgroundRepractice={handleStartBackgroundRepractice}
-            onGoToGradeTab={() => {
-              setActiveTab('exam');
-              setExamView('grade');
-            }}
-          />
+        {(activeTab === 'wrong' || activeTab === 'advisor') && (
+          <div className="space-y-5">
+            <div className="no-print flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('wrong')}
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                    activeTab === 'wrong'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <BookMarked className="w-3.5 h-3.5" />
+                  错题本
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('advisor')}
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                    activeTab === 'advisor'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <BrainCircuit className="w-3.5 h-3.5" />
+                  查漏补缺
+                </button>
+              </div>
+
+              <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                错题 {wrongQuestions.length} 题 · 薄弱知识点 {weakPoints.length} 项
+              </div>
+            </div>
+
+            {activeTab === 'wrong' ? (
+              <WrongBookTab
+                token={token}
+                config={config}
+                subjects={subjects}
+                wrongQuestions={wrongQuestions}
+                runningRepractice={runningJobs.length > 0}
+                onRefreshWrongBook={refreshWrongBook}
+                onRefreshWeakPoints={refreshWeakPoints}
+                onStartBackgroundRepractice={handleStartBackgroundRepractice}
+                onGoToGradeTab={() => {
+                  setActiveTab('exam');
+                  setExamView('grade');
+                }}
+              />
+            ) : (
+              <ReviewAdvisorTab
+                token={token}
+                config={config}
+                subjects={subjects}
+                weakPoints={weakPoints}
+                targetedReviews={targetedReviews}
+                advisorTask={advisorTask}
+                targetedReviewTask={targetedReviewTask}
+                reviewLectureJumpSeq={reviewLectureJumpSeq}
+                onStartAnalyzeProblem={startAdvisorAnalyze}
+                onCancelAnalyzeProblem={cancelAdvisorAnalyze}
+                onRetryAnalyzeProblem={retryAdvisorAnalyze}
+                onDismissAdvisorTask={() => setAdvisorTask(null)}
+                onStartTargetedReview={startTargetedReview}
+                onCancelTargetedReview={cancelTargetedReview}
+                onRetryTargetedReview={retryTargetedReview}
+                onDismissTargetedReview={() => setTargetedReviewTask(null)}
+                onRefreshTargetedReviews={refreshTargetedReviews}
+                onDeleteTargetedReview={handleDeleteTargetedReview}
+                onVerificationSuccess={async () => {
+                  await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
+                }}
+              />
+            )}
+          </div>
         )}
 
-        {activeTab === 'materials' && (
-          <MaterialsLibraryTab
-            token={token}
-            config={config}
-            subjects={subjects}
-            materials={materials}
-            uploadState={uploadState}
-            onStartUpload={startMaterialUpload}
-            onRetryQueueItem={retryUploadQueueItem}
-            onClearUploadFeedback={clearUploadFeedback}
-            onClearUploadQueue={clearUploadQueue}
-            onMaterialsChanged={refreshMaterials}
-            onRefreshConfig={loadConfig}
-            onGoToExamTab={() => {
-              setActiveTab('exam');
-              setExamView('preview');
-            }}
-            onOpenSettings={() => setSettingsOpen(true)}
-          />
+        {(activeTab === 'materials' || activeTab === 'past_exams') && (
+          <div className="space-y-5">
+            <div className="no-print flex flex-wrap items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('materials')}
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                    activeTab === 'materials'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Library className="w-3.5 h-3.5" />
+                  教辅资料库
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('past_exams')}
+                  className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                    activeTab === 'past_exams'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <ScrollText className="w-3.5 h-3.5" />
+                  历年真题库
+                </button>
+              </div>
+
+              <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                已入库教辅 {materials.length} 份
+              </div>
+            </div>
+
+            {activeTab === 'materials' ? (
+              <MaterialsLibraryTab
+                token={token}
+                config={config}
+                subjects={subjects}
+                materials={materials}
+                uploadState={uploadState}
+                onStartUpload={startMaterialUpload}
+                onRetryQueueItem={retryUploadQueueItem}
+                onClearUploadFeedback={clearUploadFeedback}
+                onClearUploadQueue={clearUploadQueue}
+                onMaterialsChanged={refreshMaterials}
+                onRefreshConfig={loadConfig}
+                onGoToExamTab={() => {
+                  setActiveTab('exam');
+                  setExamView('preview');
+                }}
+                onOpenSettings={() => setSettingsOpen(true)}
+              />
+            ) : (
+              <PastExamsTab
+                token={token}
+                config={config}
+                subjects={subjects}
+                onGoToExamTab={() => {
+                  setActiveTab('exam');
+                  setExamView('preview');
+                }}
+              />
+            )}
+          </div>
         )}
 
-        {activeTab === 'past_exams' && (
-          <PastExamsTab
-            token={token}
-            config={config}
-            subjects={subjects}
-            onGoToExamTab={() => {
-              setActiveTab('exam');
-              setExamView('preview');
-            }}
-          />
-        )}
+        {activeTab === 'study' && (
+          <div className="space-y-5">
+            {config.studyCenterReady === false ? (
+              <section className="academic-card rounded-2xl p-6 space-y-4 max-w-2xl mx-auto">
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1.5">
+                    <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                      学习中心数据表（Stepwise 2.0）尚未初始化
+                    </h2>
+                    <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                      原有五大模块（出卷练测、错题本、资料库、真题库、查漏补缺）可继续正常使用。请前往
+                      Supabase Dashboard → SQL Editor 执行最新版{' '}
+                      <code className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] font-mono text-[11px]">
+                        supabase_schema.sql
+                      </code>{' '}
+                      第 13 节增量迁移语句后，点击下方按钮重新检测。
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('exam')}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    返回出卷练测
+                  </button>
+                  <button
+                    type="button"
+                    disabled={checkingStudySchema}
+                    onClick={() => void handleRecheckStudySchema()}
+                    className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {checkingStudySchema ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    重新检测数据表
+                  </button>
+                </div>
+              </section>
+            ) : (
+              <>
+                <div className="no-print flex flex-wrap items-center justify-between gap-3">
+                  <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                    <button
+                      type="button"
+                      onClick={() => setStudyView('dashboard')}
+                      className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                        studyView === 'dashboard'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <LayoutDashboard className="w-3.5 h-3.5" />
+                      督学站
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudyView('daily_review')}
+                      className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                        studyView === 'daily_review'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <CalendarCheck2 className="w-3.5 h-3.5" />
+                      每日复盘
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudyView('today_review')}
+                      className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                        studyView === 'today_review'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      今日复习
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStudyView('analytics')}
+                      className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                        studyView === 'analytics'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <BarChart3 className="w-3.5 h-3.5" />
+                      学习分析
+                    </button>
+                  </div>
 
-        {activeTab === 'advisor' && (
-          <ReviewAdvisorTab
-            token={token}
-            config={config}
-            subjects={subjects}
-            weakPoints={weakPoints}
-            targetedReviews={targetedReviews}
-            advisorTask={advisorTask}
-            targetedReviewTask={targetedReviewTask}
-            reviewLectureJumpSeq={reviewLectureJumpSeq}
-            onStartAnalyzeProblem={startAdvisorAnalyze}
-            onCancelAnalyzeProblem={cancelAdvisorAnalyze}
-            onRetryAnalyzeProblem={retryAdvisorAnalyze}
-            onDismissAdvisorTask={() => setAdvisorTask(null)}
-            onStartTargetedReview={startTargetedReview}
-            onCancelTargetedReview={cancelTargetedReview}
-            onRetryTargetedReview={retryTargetedReview}
-            onDismissTargetedReview={() => setTargetedReviewTask(null)}
-            onRefreshTargetedReviews={refreshTargetedReviews}
-            onDeleteTargetedReview={handleDeleteTargetedReview}
-            onVerificationSuccess={async () => {
-              await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
-            }}
-          />
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {studySession.session && (
+                      <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                        正在计时：{studySession.session.subject} ·{' '}
+                        {studySession.session.status === 'running' ? '计时中' : '已暂停'}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setStudyGoalOpen((v) => !v)}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                        studyGoalOpen
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Target className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      <span>
+                        {studyGoalConfig.exam_year} 考研目标
+                        {studyGoalConfig.target_score ? ` · ${studyGoalConfig.target_score}分` : ''}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {studyGoalOpen && (
+                  <StudyGoalConfigPanel
+                    token={token}
+                    goalConfig={studyGoalConfig}
+                    subjects={subjects}
+                    presetId={subjectPresetId}
+                    onGoalSaved={(nextGoal) => {
+                      setStudyGoalConfig(nextGoal);
+                      setStudyGoalVersion((n) => n + 1);
+                    }}
+                    onSaveSubjects={handleSaveSubjects}
+                    onOpenFullSubjectSettings={() => setSettingsOpen(true)}
+                    onNotify={pushStudyToast}
+                    onClose={() => setStudyGoalOpen(false)}
+                  />
+                )}
+
+                {studyView === 'dashboard' && (
+                  <StudyDashboardTab
+                    token={token}
+                    subjects={subjects}
+                    studySession={studySession}
+                    onOpenTodayReviewPlaceholder={() => setStudyView('today_review')}
+                    onNotify={pushStudyToast}
+                    onSchemaMissing={() => {
+                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                    }}
+                  />
+                )}
+
+                {studyView === 'daily_review' && (
+                  <DailyReviewTab
+                    token={token}
+                    subjects={subjects}
+                    onNotify={pushStudyToast}
+                    onBackToDashboard={() => setStudyView('dashboard')}
+                    onSchemaMissing={() => {
+                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                    }}
+                  />
+                )}
+
+                {studyView === 'today_review' && (
+                  <ReviewQueueTab
+                    token={token}
+                    subjects={subjects}
+                    onStartVariantRepractice={handleStartBackgroundRepractice}
+                    onOpenAdvisor={() => setActiveTab('advisor')}
+                    onBackToDashboard={() => setStudyView('dashboard')}
+                    onNotify={pushStudyToast}
+                    onSchemaMissing={() => {
+                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                    }}
+                  />
+                )}
+
+                {studyView === 'analytics' && (
+                  <StudyAnalyticsTab
+                    token={token}
+                    subjects={subjects}
+                    externalGoalVersion={studyGoalVersion}
+                    onOpenGoalConfig={() => setStudyGoalOpen(true)}
+                    onGoToDashboard={() => setStudyView('dashboard')}
+                    onGoToReviewQueue={() => setStudyView('today_review')}
+                    onGoToWrongBook={() => setActiveTab('wrong')}
+                    onGoToAdvisor={() => setActiveTab('advisor')}
+                    onNotify={pushStudyToast}
+                    onSchemaMissing={() => {
+                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                    }}
+                  />
+                )}
+              </>
+            )}
+          </div>
         )}
       </main>
 
@@ -2170,6 +2513,8 @@ export default function App() {
         pdfExportTask={pdfExportTask}
         advisorTask={advisorTask}
         targetedReviewTask={targetedReviewTask}
+        studyToast={studyToast}
+        onDismissStudyToast={() => setStudyToast(null)}
         onCancelExamGen={cancelExamGeneration}
         onRetryExamGen={retryExamGeneration}
         onDismissExamGen={() => setExamGenTask(null)}
@@ -2201,6 +2546,59 @@ export default function App() {
           setReviewLectureJumpSeq((n) => n + 1);
         }}
       />
+
+      {/* Mobile Single-Hand 4-Workspace Bottom Navigation Bar */}
+      <nav
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 no-print border-t border-[var(--border-subtle)] backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
+        style={{
+          backgroundColor: wallpaperBg ? 'var(--bg-surface-glass)' : 'var(--bg-surface)',
+        }}
+        aria-label="移动端底部主导航"
+      >
+        <div className="grid grid-cols-4 h-14 px-1.5">
+          {PRIMARY_WORKSPACES.map(({ id, label, Icon }) => {
+            const isActive = activeWorkspace === id;
+            const showTimerActive = id === 'study' && studySession.session?.status === 'running';
+            const showBusy =
+              (id === 'exam' &&
+                (examGenTask?.status === 'running' || pdfExportTask?.status === 'running')) ||
+              (id === 'library_group' && uploadState.uploading) ||
+              (id === 'wrong_group' &&
+                (runningJobs.length > 0 ||
+                  advisorTask?.status === 'running' ||
+                  targetedReviewTask?.status === 'running'));
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => handleSelectWorkspace(id)}
+                className={`relative flex flex-col items-center justify-center gap-1 text-[11px] leading-none font-medium whitespace-nowrap transition-colors ${
+                  isActive
+                    ? 'text-[var(--accent-text)] font-semibold'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-0 w-7 h-0.5 rounded-full bg-[var(--accent)]"
+                  />
+                )}
+                <span className="relative inline-flex items-center justify-center">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {showBusy && (
+                    <Loader2 className="w-2.5 h-2.5 animate-spin text-[var(--accent)] absolute -top-1 -right-2.5" />
+                  )}
+                  {showTimerActive && (
+                    <Clock3 className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400 absolute -top-1 -right-2.5" />
+                  )}
+                </span>
+                <span className="whitespace-nowrap">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       <OfflineIndicator />
     </div>
