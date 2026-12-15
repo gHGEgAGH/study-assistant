@@ -4,7 +4,6 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import {
   getAdminSupabase,
   getSupabaseConfig,
@@ -176,56 +175,93 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // Public Config, Schema & Health Endpoints (Zero secrets exposed)
   // ---------------------------------------------------------------------------
-  app.get('/api/public-config', async (_req, res) => {
+  app.get('/healthz', (_req, res) => {
+    res.status(200).json({ ok: true, uptimeSec: Math.round(process.uptime()) });
+  });
+
+  type SchemaProbeFlags = {
+    schemaReady: boolean;
+    materialColsReady: boolean;
+    gradingDraftsReady: boolean;
+    essayGradingsReady: boolean;
+    targetedReviewsReady: boolean;
+    pastExamsReady: boolean;
+    subjectProfilesReady: boolean;
+    studyCenterReady: boolean;
+  };
+  let cachedSchemaProbe: { flags: SchemaProbeFlags; expiresAt: number } | null = null;
+
+  app.get('/api/public-config', async (req, res) => {
     const sb = getSupabaseConfig();
     const llm = getLlmCapabilities();
-    let schemaReady = false;
-    let materialColsReady = false;
-    let gradingDraftsReady = false;
-    let essayGradingsReady = false;
-    let targetedReviewsReady = false;
-    let pastExamsReady = false;
-    let subjectProfilesReady = false;
-    let studyCenterReady = false;
+    const forceFresh = req.query.fresh === '1';
+
+    let flags: SchemaProbeFlags = {
+      schemaReady: false,
+      materialColsReady: false,
+      gradingDraftsReady: false,
+      essayGradingsReady: false,
+      targetedReviewsReady: false,
+      pastExamsReady: false,
+      subjectProfilesReady: false,
+      studyCenterReady: false,
+    };
     let schemaCheckError = '';
 
     if (sb.configured) {
-      try {
-        const admin = getAdminSupabase();
-        const { error } = await admin.from('exams').select('id').limit(1);
-        if (!error) {
-          schemaReady = true;
-          const [
-            matCheck,
-            chunkCheck,
-            draftCheck,
-            essayCheck,
-            reviewCheck,
-            pastCheck,
-            subjCheck,
-            studyStatus,
-          ] = await Promise.all([
-            admin.from('materials').select('id, book_name, char_count').limit(1),
-            admin.from('material_chunks').select('id, chapter').limit(1),
-            admin.from('grading_drafts').select('id').limit(1),
-            admin.from('essay_gradings').select('id').limit(1),
-            admin.from('targeted_reviews').select('id').limit(1),
-            admin.from('past_exam_papers').select('id').limit(1),
-            admin.from('user_subject_profiles').select('user_id').limit(1),
-            probeStudyCenterTables(),
-          ]);
-          materialColsReady = !matCheck.error && !chunkCheck.error;
-          gradingDraftsReady = !draftCheck.error;
-          essayGradingsReady = !essayCheck.error;
-          targetedReviewsReady = !reviewCheck.error;
-          pastExamsReady = !pastCheck.error;
-          subjectProfilesReady = !subjCheck.error;
-          studyCenterReady = studyStatus.ready;
-        } else {
-          schemaCheckError = error.message;
+      const now = Date.now();
+      if (!forceFresh && cachedSchemaProbe && cachedSchemaProbe.expiresAt > now) {
+        flags = cachedSchemaProbe.flags;
+      } else {
+        try {
+          const admin = getAdminSupabase();
+          const { error } = await admin.from('exams').select('id').limit(1);
+          if (!error) {
+            flags.schemaReady = true;
+            const [
+              matCheck,
+              chunkCheck,
+              draftCheck,
+              essayCheck,
+              reviewCheck,
+              pastCheck,
+              subjCheck,
+              studyStatus,
+            ] = await Promise.all([
+              admin.from('materials').select('id, book_name, char_count').limit(1),
+              admin.from('material_chunks').select('id, chapter').limit(1),
+              admin.from('grading_drafts').select('id').limit(1),
+              admin.from('essay_gradings').select('id').limit(1),
+              admin.from('targeted_reviews').select('id').limit(1),
+              admin.from('past_exam_papers').select('id').limit(1),
+              admin.from('user_subject_profiles').select('user_id').limit(1),
+              probeStudyCenterTables(),
+            ]);
+            flags.materialColsReady = !matCheck.error && !chunkCheck.error;
+            flags.gradingDraftsReady = !draftCheck.error;
+            flags.essayGradingsReady = !essayCheck.error;
+            flags.targetedReviewsReady = !reviewCheck.error;
+            flags.pastExamsReady = !pastCheck.error;
+            flags.subjectProfilesReady = !subjCheck.error;
+            flags.studyCenterReady = studyStatus.ready;
+
+            const allReady = Object.values(flags).every(Boolean);
+            if (allReady) {
+              cachedSchemaProbe = {
+                flags,
+                expiresAt: now + 120_000,
+              };
+            } else {
+              cachedSchemaProbe = null;
+            }
+          } else {
+            cachedSchemaProbe = null;
+            schemaCheckError = error.message;
+          }
+        } catch (err) {
+          cachedSchemaProbe = null;
+          schemaCheckError = err instanceof Error ? err.message : '数据库连接检查失败';
         }
-      } catch (err) {
-        schemaCheckError = err instanceof Error ? err.message : '数据库连接检查失败';
       }
     }
 
@@ -234,15 +270,8 @@ async function startServer() {
       supabaseClientConfigured: sb.clientConfigured,
       supabaseUrl: sb.url,
       supabaseAnonKey: sb.anonKey,
-      schemaReady,
-      materialColsReady,
-      gradingDraftsReady,
-      essayGradingsReady,
-      targetedReviewsReady,
-      pastExamsReady,
-      subjectProfilesReady,
-      flexibleSubjectsReady: subjectProfilesReady,
-      studyCenterReady,
+      ...flags,
+      flexibleSubjectsReady: flags.subjectProfilesReady,
       schemaCheckError,
       llm,
     });
@@ -3873,6 +3902,7 @@ ${params.thoughtProcess}
   // Vite Middleware (Dev) or Static Assets (Prod)
   // ---------------------------------------------------------------------------
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
@@ -3885,8 +3915,43 @@ ${params.thoughtProcess}
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    const assetsPath = path.join(distPath, 'assets');
+
+    // Hashed JS/CSS/font/worker chunks in /assets are immutable for 1 year
+    if (fs.existsSync(assetsPath)) {
+      app.use(
+        '/assets',
+        express.static(assetsPath, {
+          maxAge: '365d',
+          immutable: true,
+        })
+      );
+    }
+
+    // Root static files: prevent stale caching of entry HTML, Service Worker & manifest
+    app.use(
+      express.static(distPath, {
+        maxAge: '1h',
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'index.html' ||
+            base === 'sw.js' ||
+            base === 'manifest.webmanifest' ||
+            base.startsWith('workbox-')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
+
+    app.get('/api/*', (_req, res) => {
+      res.status(404).json({ error: 'API endpoint not found' });
+    });
+
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

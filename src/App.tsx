@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Session, SupabaseClient } from '@supabase/supabase-js';
 import {
   AlertCircle,
@@ -56,12 +56,7 @@ import {
   sanitizeSubjectConfigs,
   SUBJECT_PRESETS,
 } from './lib/subjects';
-import {
-  getUploadPreferences,
-  ingestStudyMaterial,
-  UploadResumeCheckpoint,
-} from './lib/materialIngest';
-import { exportExamElementToPdf } from './lib/pdfExport';
+import type { UploadResumeCheckpoint } from './lib/materialIngest';
 import { applyThemeMode, getStoredTheme, ThemeMode } from './lib/theme';
 import {
   applyPwaIconToDocument,
@@ -77,29 +72,65 @@ import {
   WallpaperConfig,
 } from './lib/wallpaper';
 import { AuthGate } from './components/AuthGate';
-import { ExamGeneratorTab } from './components/ExamGeneratorTab';
-import {
+import type {
   GlobalUploadState,
-  MaterialsLibraryTab,
   StagedUploadFileInput,
   UploadQueueItem,
 } from './components/MaterialsLibraryTab';
-import { VisionGraderTab } from './components/VisionGraderTab';
-import { EssayGraderTab } from './components/EssayGraderTab';
-import { PastExamsTab } from './components/PastExamsTab';
-import { WrongBookTab } from './components/WrongBookTab';
-import { ReviewAdvisorTab } from './components/ReviewAdvisorTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { SettingsDrawer } from './components/SettingsDrawer';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { GlobalAsyncToast, StudyToastMessage } from './components/GlobalAsyncToast';
-import { StudyDashboardTab } from './components/StudyDashboardTab';
-import { DailyReviewTab } from './components/DailyReviewTab';
-import { ReviewQueueTab } from './components/ReviewQueueTab';
-import { StudyAnalyticsTab } from './components/StudyAnalyticsTab';
-import { StudyGoalConfigPanel } from './components/StudyGoalConfigPanel';
 import { useStudySession } from './hooks/useStudySession';
 import { fetchStudyGoalConfig, fetchStudyStatus } from './lib/studyApi';
+
+const ExamGeneratorTab = lazy(() =>
+  import('./components/ExamGeneratorTab').then((m) => ({ default: m.ExamGeneratorTab }))
+);
+const MaterialsLibraryTab = lazy(() =>
+  import('./components/MaterialsLibraryTab').then((m) => ({ default: m.MaterialsLibraryTab }))
+);
+const VisionGraderTab = lazy(() =>
+  import('./components/VisionGraderTab').then((m) => ({ default: m.VisionGraderTab }))
+);
+const EssayGraderTab = lazy(() =>
+  import('./components/EssayGraderTab').then((m) => ({ default: m.EssayGraderTab }))
+);
+const PastExamsTab = lazy(() =>
+  import('./components/PastExamsTab').then((m) => ({ default: m.PastExamsTab }))
+);
+const WrongBookTab = lazy(() =>
+  import('./components/WrongBookTab').then((m) => ({ default: m.WrongBookTab }))
+);
+const ReviewAdvisorTab = lazy(() =>
+  import('./components/ReviewAdvisorTab').then((m) => ({ default: m.ReviewAdvisorTab }))
+);
+const SettingsDrawer = lazy(() =>
+  import('./components/SettingsDrawer').then((m) => ({ default: m.SettingsDrawer }))
+);
+const StudyDashboardTab = lazy(() =>
+  import('./components/StudyDashboardTab').then((m) => ({ default: m.StudyDashboardTab }))
+);
+const DailyReviewTab = lazy(() =>
+  import('./components/DailyReviewTab').then((m) => ({ default: m.DailyReviewTab }))
+);
+const ReviewQueueTab = lazy(() =>
+  import('./components/ReviewQueueTab').then((m) => ({ default: m.ReviewQueueTab }))
+);
+const StudyAnalyticsTab = lazy(() =>
+  import('./components/StudyAnalyticsTab').then((m) => ({ default: m.StudyAnalyticsTab }))
+);
+const StudyGoalConfigPanel = lazy(() =>
+  import('./components/StudyGoalConfigPanel').then((m) => ({ default: m.StudyGoalConfigPanel }))
+);
+
+function TabLoadingFallback() {
+  return (
+    <div className="academic-card rounded-2xl p-10 flex items-center justify-center gap-2.5 text-xs text-[var(--text-muted)]">
+      <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
+      <span>正在加载工作区模块...</span>
+    </div>
+  );
+}
 
 type ActiveTab = 'exam' | 'wrong' | 'materials' | 'past_exams' | 'advisor' | 'study';
 type PrimaryWorkspace = 'study' | 'exam' | 'wrong_group' | 'library_group';
@@ -1005,6 +1036,7 @@ export default function App() {
       });
 
       try {
+        const { exportExamElementToPdf } = await import('./lib/pdfExport');
         const result = await exportExamElementToPdf(element, {
           filename: options.filename,
           onProgressDetail: (detail) => {
@@ -1392,6 +1424,7 @@ export default function App() {
     const runSingleTask = async (task: QueuedTask) => {
       const label =
         task.bookName.trim() || task.file.name.replace(/\.[^.]+$/, '') || task.file.name;
+      const { getUploadPreferences, ingestStudyMaterial } = await import('./lib/materialIngest');
       const prefs = getUploadPreferences();
 
       setUploadState((prev) => ({
@@ -1482,6 +1515,7 @@ export default function App() {
     };
 
     try {
+      const { getUploadPreferences } = await import('./lib/materialIngest');
       while (pendingTasksRef.current.length > 0) {
         const prefs = getUploadPreferences();
         const workerCount = Math.max(
@@ -2098,49 +2132,51 @@ export default function App() {
               )}
             </div>
 
-            {examView === 'preview' ? (
-              <ExamGeneratorTab
-                token={token}
-                config={config}
-                subjects={subjects}
-                materials={materials}
-                wrongQuestions={wrongQuestions}
-                exams={exams}
-                activeExam={activeExam}
-                activeQuestions={activeQuestions}
-                examGenTask={examGenTask}
-                pdfExportTask={pdfExportTask}
-                onOpenMaterialsTab={() => setActiveTab('materials')}
-                onSelectExam={loadExamDetail}
-                onStartGenerateExam={startExamGeneration}
-                onCancelGenerateExam={cancelExamGeneration}
-                onRetryGenerateExam={retryExamGeneration}
-                onStartPdfExport={startPdfExport}
-                onDismissPdfExport={dismissPdfExport}
-                onRenameExam={handleRenameExam}
-                onBulkDeleteExams={handleBulkDeleteExams}
-                onDeleteExam={handleDeleteExam}
-                onMarkedWrongQuestions={async () => {
-                  await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
-                }}
-                onGoToGrader={() => setExamView('grade')}
-              />
-            ) : examView === 'grade' ? (
-              <VisionGraderTab
-                token={token}
-                config={config}
-                exams={exams}
-                activeExam={activeExam}
-                activeQuestions={activeQuestions}
-                onSelectExam={loadExamDetail}
-                onGoToExamTab={() => setExamView('preview')}
-                onGradedSuccess={async () => {
-                  await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
-                }}
-              />
-            ) : (
-              <EssayGraderTab token={token} config={config} subjects={subjects} />
-            )}
+            <Suspense fallback={<TabLoadingFallback />}>
+              {examView === 'preview' ? (
+                <ExamGeneratorTab
+                  token={token}
+                  config={config}
+                  subjects={subjects}
+                  materials={materials}
+                  wrongQuestions={wrongQuestions}
+                  exams={exams}
+                  activeExam={activeExam}
+                  activeQuestions={activeQuestions}
+                  examGenTask={examGenTask}
+                  pdfExportTask={pdfExportTask}
+                  onOpenMaterialsTab={() => setActiveTab('materials')}
+                  onSelectExam={loadExamDetail}
+                  onStartGenerateExam={startExamGeneration}
+                  onCancelGenerateExam={cancelExamGeneration}
+                  onRetryGenerateExam={retryExamGeneration}
+                  onStartPdfExport={startPdfExport}
+                  onDismissPdfExport={dismissPdfExport}
+                  onRenameExam={handleRenameExam}
+                  onBulkDeleteExams={handleBulkDeleteExams}
+                  onDeleteExam={handleDeleteExam}
+                  onMarkedWrongQuestions={async () => {
+                    await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
+                  }}
+                  onGoToGrader={() => setExamView('grade')}
+                />
+              ) : examView === 'grade' ? (
+                <VisionGraderTab
+                  token={token}
+                  config={config}
+                  exams={exams}
+                  activeExam={activeExam}
+                  activeQuestions={activeQuestions}
+                  onSelectExam={loadExamDetail}
+                  onGoToExamTab={() => setExamView('preview')}
+                  onGradedSuccess={async () => {
+                    await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
+                  }}
+                />
+              ) : (
+                <EssayGraderTab token={token} config={config} subjects={subjects} />
+              )}
+            </Suspense>
           </div>
         )}
 
@@ -2179,46 +2215,48 @@ export default function App() {
               </div>
             </div>
 
-            {activeTab === 'wrong' ? (
-              <WrongBookTab
-                token={token}
-                config={config}
-                subjects={subjects}
-                wrongQuestions={wrongQuestions}
-                runningRepractice={runningJobs.length > 0}
-                onRefreshWrongBook={refreshWrongBook}
-                onRefreshWeakPoints={refreshWeakPoints}
-                onStartBackgroundRepractice={handleStartBackgroundRepractice}
-                onGoToGradeTab={() => {
-                  setActiveTab('exam');
-                  setExamView('grade');
-                }}
-              />
-            ) : (
-              <ReviewAdvisorTab
-                token={token}
-                config={config}
-                subjects={subjects}
-                weakPoints={weakPoints}
-                targetedReviews={targetedReviews}
-                advisorTask={advisorTask}
-                targetedReviewTask={targetedReviewTask}
-                reviewLectureJumpSeq={reviewLectureJumpSeq}
-                onStartAnalyzeProblem={startAdvisorAnalyze}
-                onCancelAnalyzeProblem={cancelAdvisorAnalyze}
-                onRetryAnalyzeProblem={retryAdvisorAnalyze}
-                onDismissAdvisorTask={() => setAdvisorTask(null)}
-                onStartTargetedReview={startTargetedReview}
-                onCancelTargetedReview={cancelTargetedReview}
-                onRetryTargetedReview={retryTargetedReview}
-                onDismissTargetedReview={() => setTargetedReviewTask(null)}
-                onRefreshTargetedReviews={refreshTargetedReviews}
-                onDeleteTargetedReview={handleDeleteTargetedReview}
-                onVerificationSuccess={async () => {
-                  await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
-                }}
-              />
-            )}
+            <Suspense fallback={<TabLoadingFallback />}>
+              {activeTab === 'wrong' ? (
+                <WrongBookTab
+                  token={token}
+                  config={config}
+                  subjects={subjects}
+                  wrongQuestions={wrongQuestions}
+                  runningRepractice={runningJobs.length > 0}
+                  onRefreshWrongBook={refreshWrongBook}
+                  onRefreshWeakPoints={refreshWeakPoints}
+                  onStartBackgroundRepractice={handleStartBackgroundRepractice}
+                  onGoToGradeTab={() => {
+                    setActiveTab('exam');
+                    setExamView('grade');
+                  }}
+                />
+              ) : (
+                <ReviewAdvisorTab
+                  token={token}
+                  config={config}
+                  subjects={subjects}
+                  weakPoints={weakPoints}
+                  targetedReviews={targetedReviews}
+                  advisorTask={advisorTask}
+                  targetedReviewTask={targetedReviewTask}
+                  reviewLectureJumpSeq={reviewLectureJumpSeq}
+                  onStartAnalyzeProblem={startAdvisorAnalyze}
+                  onCancelAnalyzeProblem={cancelAdvisorAnalyze}
+                  onRetryAnalyzeProblem={retryAdvisorAnalyze}
+                  onDismissAdvisorTask={() => setAdvisorTask(null)}
+                  onStartTargetedReview={startTargetedReview}
+                  onCancelTargetedReview={cancelTargetedReview}
+                  onRetryTargetedReview={retryTargetedReview}
+                  onDismissTargetedReview={() => setTargetedReviewTask(null)}
+                  onRefreshTargetedReviews={refreshTargetedReviews}
+                  onDeleteTargetedReview={handleDeleteTargetedReview}
+                  onVerificationSuccess={async () => {
+                    await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
+                  }}
+                />
+              )}
+            </Suspense>
           </div>
         )}
 
@@ -2257,36 +2295,38 @@ export default function App() {
               </div>
             </div>
 
-            {activeTab === 'materials' ? (
-              <MaterialsLibraryTab
-                token={token}
-                config={config}
-                subjects={subjects}
-                materials={materials}
-                uploadState={uploadState}
-                onStartUpload={startMaterialUpload}
-                onRetryQueueItem={retryUploadQueueItem}
-                onClearUploadFeedback={clearUploadFeedback}
-                onClearUploadQueue={clearUploadQueue}
-                onMaterialsChanged={refreshMaterials}
-                onRefreshConfig={loadConfig}
-                onGoToExamTab={() => {
-                  setActiveTab('exam');
-                  setExamView('preview');
-                }}
-                onOpenSettings={() => setSettingsOpen(true)}
-              />
-            ) : (
-              <PastExamsTab
-                token={token}
-                config={config}
-                subjects={subjects}
-                onGoToExamTab={() => {
-                  setActiveTab('exam');
-                  setExamView('preview');
-                }}
-              />
-            )}
+            <Suspense fallback={<TabLoadingFallback />}>
+              {activeTab === 'materials' ? (
+                <MaterialsLibraryTab
+                  token={token}
+                  config={config}
+                  subjects={subjects}
+                  materials={materials}
+                  uploadState={uploadState}
+                  onStartUpload={startMaterialUpload}
+                  onRetryQueueItem={retryUploadQueueItem}
+                  onClearUploadFeedback={clearUploadFeedback}
+                  onClearUploadQueue={clearUploadQueue}
+                  onMaterialsChanged={refreshMaterials}
+                  onRefreshConfig={loadConfig}
+                  onGoToExamTab={() => {
+                    setActiveTab('exam');
+                    setExamView('preview');
+                  }}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                />
+              ) : (
+                <PastExamsTab
+                  token={token}
+                  config={config}
+                  subjects={subjects}
+                  onGoToExamTab={() => {
+                    setActiveTab('exam');
+                    setExamView('preview');
+                  }}
+                />
+              )}
+            </Suspense>
           </div>
         )}
 
@@ -2413,100 +2453,108 @@ export default function App() {
                 </div>
 
                 {studyGoalOpen && (
-                  <StudyGoalConfigPanel
-                    token={token}
-                    goalConfig={studyGoalConfig}
-                    subjects={subjects}
-                    presetId={subjectPresetId}
-                    onGoalSaved={(nextGoal) => {
-                      setStudyGoalConfig(nextGoal);
-                      setStudyGoalVersion((n) => n + 1);
-                    }}
-                    onSaveSubjects={handleSaveSubjects}
-                    onOpenFullSubjectSettings={() => setSettingsOpen(true)}
-                    onNotify={pushStudyToast}
-                    onClose={() => setStudyGoalOpen(false)}
-                  />
+                  <Suspense fallback={<TabLoadingFallback />}>
+                    <StudyGoalConfigPanel
+                      token={token}
+                      goalConfig={studyGoalConfig}
+                      subjects={subjects}
+                      presetId={subjectPresetId}
+                      onGoalSaved={(nextGoal) => {
+                        setStudyGoalConfig(nextGoal);
+                        setStudyGoalVersion((n) => n + 1);
+                      }}
+                      onSaveSubjects={handleSaveSubjects}
+                      onOpenFullSubjectSettings={() => setSettingsOpen(true)}
+                      onNotify={pushStudyToast}
+                      onClose={() => setStudyGoalOpen(false)}
+                    />
+                  </Suspense>
                 )}
 
-                {studyView === 'dashboard' && (
-                  <StudyDashboardTab
-                    token={token}
-                    subjects={subjects}
-                    studySession={studySession}
-                    onOpenTodayReviewPlaceholder={() => setStudyView('today_review')}
-                    onNotify={pushStudyToast}
-                    onSchemaMissing={() => {
-                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
-                    }}
-                  />
-                )}
+                <Suspense fallback={<TabLoadingFallback />}>
+                  {studyView === 'dashboard' && (
+                    <StudyDashboardTab
+                      token={token}
+                      subjects={subjects}
+                      studySession={studySession}
+                      onOpenTodayReviewPlaceholder={() => setStudyView('today_review')}
+                      onNotify={pushStudyToast}
+                      onSchemaMissing={() => {
+                        setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                      }}
+                    />
+                  )}
 
-                {studyView === 'daily_review' && (
-                  <DailyReviewTab
-                    token={token}
-                    subjects={subjects}
-                    onNotify={pushStudyToast}
-                    onBackToDashboard={() => setStudyView('dashboard')}
-                    onSchemaMissing={() => {
-                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
-                    }}
-                  />
-                )}
+                  {studyView === 'daily_review' && (
+                    <DailyReviewTab
+                      token={token}
+                      subjects={subjects}
+                      onNotify={pushStudyToast}
+                      onBackToDashboard={() => setStudyView('dashboard')}
+                      onSchemaMissing={() => {
+                        setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                      }}
+                    />
+                  )}
 
-                {studyView === 'today_review' && (
-                  <ReviewQueueTab
-                    token={token}
-                    subjects={subjects}
-                    onStartVariantRepractice={handleStartBackgroundRepractice}
-                    onOpenAdvisor={() => setActiveTab('advisor')}
-                    onBackToDashboard={() => setStudyView('dashboard')}
-                    onNotify={pushStudyToast}
-                    onSchemaMissing={() => {
-                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
-                    }}
-                  />
-                )}
+                  {studyView === 'today_review' && (
+                    <ReviewQueueTab
+                      token={token}
+                      subjects={subjects}
+                      onStartVariantRepractice={handleStartBackgroundRepractice}
+                      onOpenAdvisor={() => setActiveTab('advisor')}
+                      onBackToDashboard={() => setStudyView('dashboard')}
+                      onNotify={pushStudyToast}
+                      onSchemaMissing={() => {
+                        setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                      }}
+                    />
+                  )}
 
-                {studyView === 'analytics' && (
-                  <StudyAnalyticsTab
-                    token={token}
-                    subjects={subjects}
-                    externalGoalVersion={studyGoalVersion}
-                    onOpenGoalConfig={() => setStudyGoalOpen(true)}
-                    onGoToDashboard={() => setStudyView('dashboard')}
-                    onGoToReviewQueue={() => setStudyView('today_review')}
-                    onGoToWrongBook={() => setActiveTab('wrong')}
-                    onGoToAdvisor={() => setActiveTab('advisor')}
-                    onNotify={pushStudyToast}
-                    onSchemaMissing={() => {
-                      setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
-                    }}
-                  />
-                )}
+                  {studyView === 'analytics' && (
+                    <StudyAnalyticsTab
+                      token={token}
+                      subjects={subjects}
+                      externalGoalVersion={studyGoalVersion}
+                      onOpenGoalConfig={() => setStudyGoalOpen(true)}
+                      onGoToDashboard={() => setStudyView('dashboard')}
+                      onGoToReviewQueue={() => setStudyView('today_review')}
+                      onGoToWrongBook={() => setActiveTab('wrong')}
+                      onGoToAdvisor={() => setActiveTab('advisor')}
+                      onNotify={pushStudyToast}
+                      onSchemaMissing={() => {
+                        setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
+                      }}
+                    />
+                  )}
+                </Suspense>
               </>
             )}
           </div>
         )}
       </main>
 
-      <SettingsDrawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        token={token}
-        userEmail={session.user.email}
-        theme={theme}
-        onThemeChange={setTheme}
-        wallpaper={wallpaper}
-        onWallpaperChange={handleWallpaperChange}
-        iconState={pwaIconState}
-        onIconStateChange={setPwaIconState}
-        subjects={subjects}
-        presetId={subjectPresetId}
-        subjectTableMissing={subjectTableMissing}
-        onSaveSubjects={handleSaveSubjects}
-        onSignOut={handleSignOut}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDrawer
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            token={token}
+            userEmail={session.user.email}
+            theme={theme}
+            onThemeChange={setTheme}
+            wallpaper={wallpaper}
+            onWallpaperChange={handleWallpaperChange}
+            iconState={pwaIconState}
+            onIconStateChange={setPwaIconState}
+            subjects={subjects}
+            presetId={subjectPresetId}
+            subjectTableMissing={subjectTableMissing}
+            onSaveSubjects={handleSaveSubjects}
+            onSignOut={handleSignOut}
+          />
+        </Suspense>
+      )}
 
       <GlobalAsyncToast
         examGenTask={examGenTask}

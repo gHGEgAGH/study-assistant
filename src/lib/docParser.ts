@@ -1,10 +1,23 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import mammoth from 'mammoth';
+import type * as PdfjsLib from 'pdfjs-dist';
 import { apiFetch } from './api';
 import { ProviderChoice } from '../types';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+type PdfjsModule = typeof PdfjsLib;
+
+let pdfjsPromise: Promise<PdfjsModule> | null = null;
+
+async function loadPdfjs(): Promise<PdfjsModule> {
+  if (!pdfjsPromise) {
+    pdfjsPromise = Promise.all([
+      import('pdfjs-dist'),
+      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ]).then(([lib, workerMod]) => {
+      lib.GlobalWorkerOptions.workerSrc = workerMod.default;
+      return lib;
+    });
+  }
+  return pdfjsPromise;
+}
 
 export interface ParsedChapterSegment {
   chapter: string;
@@ -62,38 +75,46 @@ async function readTextFileSafely(
   return cleanTextStr(pieces.join(''));
 }
 
-class FileSliceRangeTransport extends pdfjsLib.PDFDataRangeTransport {
-  private file: File;
-  private aborted = false;
+function createFileSliceRangeTransport(
+  pdfjsLib: PdfjsModule,
+  file: File,
+  initialData: Uint8Array
+) {
+  class FileSliceRangeTransport extends pdfjsLib.PDFDataRangeTransport {
+    private file: File;
+    private aborted = false;
 
-  constructor(file: File, initialData: Uint8Array) {
-    super(file.size, initialData, false, file.name);
-    this.file = file;
+    constructor(targetFile: File, headData: Uint8Array) {
+      super(targetFile.size, headData, false, targetFile.name);
+      this.file = targetFile;
+    }
+
+    override requestDataRange(begin: number, end: number): void {
+      if (this.aborted) return;
+      const safeBegin = Math.max(0, begin);
+      const safeEnd = Math.min(this.file.size, end);
+      this.file
+        .slice(safeBegin, safeEnd)
+        .arrayBuffer()
+        .then((buf) => {
+          if (!this.aborted) {
+            this.onDataRange(safeBegin, new Uint8Array(buf));
+          }
+        })
+        .catch(() => {
+          if (!this.aborted) {
+            this.onDataRange(safeBegin, null);
+          }
+        });
+    }
+
+    override abort(): void {
+      this.aborted = true;
+      super.abort();
+    }
   }
 
-  override requestDataRange(begin: number, end: number): void {
-    if (this.aborted) return;
-    const safeBegin = Math.max(0, begin);
-    const safeEnd = Math.min(this.file.size, end);
-    this.file
-      .slice(safeBegin, safeEnd)
-      .arrayBuffer()
-      .then((buf) => {
-        if (!this.aborted) {
-          this.onDataRange(safeBegin, new Uint8Array(buf));
-        }
-      })
-      .catch(() => {
-        if (!this.aborted) {
-          this.onDataRange(safeBegin, null);
-        }
-      });
-  }
-
-  override abort(): void {
-    this.aborted = true;
-    super.abort();
-  }
+  return new FileSliceRangeTransport(file, initialData);
 }
 
 export function parsePageRange(rangeInput: string | undefined, totalPages: number): number[] {
@@ -195,7 +216,7 @@ function splitPlainTextByChapters(rawText: string, defaultChapter: string): Pars
 }
 
 async function extractOutlineChapterMap(
-  doc: pdfjsLib.PDFDocumentProxy
+  doc: PdfjsLib.PDFDocumentProxy
 ): Promise<Map<number, string>> {
   const pageChapterMap = new Map<number, string>();
   try {
@@ -272,7 +293,7 @@ function hasCanvasInk(
 }
 
 async function renderPdfPageAsJpegDataUrl(
-  page: pdfjsLib.PDFPageProxy
+  page: PdfjsLib.PDFPageProxy
 ): Promise<string | null> {
   const baseViewport = page.getViewport({ scale: 1 });
   const targetWidth = 860;
@@ -334,8 +355,12 @@ export async function extractDocumentInBrowser(
     lower.endsWith('.docx') ||
     file.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
   ) {
-    options.onProgress?.('正在本地解析 Word 文档并识别章节...');
-    const arrayBuffer = await file.arrayBuffer();
+    options.onProgress?.('正在按需加载 Word 解析器并识别章节...');
+    const [arrayBuffer, mammothMod] = await Promise.all([
+      file.arrayBuffer(),
+      import('mammoth'),
+    ]);
+    const mammoth = mammothMod.default || mammothMod;
     const res = await mammoth.extractRawText({ arrayBuffer });
     const raw = cleanTextStr(res.value || '');
     const chapters = splitPlainTextByChapters(raw, fallbackChapter);
@@ -353,15 +378,16 @@ export async function extractDocumentInBrowser(
     const useStreamingRange = file.size > 48 * 1024 * 1024;
     options.onProgress?.(
       useStreamingRange
-        ? `正在分片流式加载大体积 PDF（${(file.size / (1024 * 1024)).toFixed(1)}MB · 节省内存不上传云端）...`
-        : '正在本地加载 PDF（使用本地字库 · 原文件不上传云端）...'
+        ? `正在按需加载 PDF 引擎并流式读取大体积文件（${(file.size / (1024 * 1024)).toFixed(1)}MB）...`
+        : '正在按需加载本地 PDF 引擎（使用本地字库 · 原文件不上传云端）...'
     );
+    const pdfjsLib = await loadPdfjs();
 
-    let loadingTask: pdfjsLib.PDFDocumentLoadingTask;
+    let loadingTask: PdfjsLib.PDFDocumentLoadingTask;
     if (useStreamingRange) {
       const headLen = Math.min(file.size, 131072);
       const headBuf = await file.slice(0, headLen).arrayBuffer();
-      const transport = new FileSliceRangeTransport(file, new Uint8Array(headBuf));
+      const transport = createFileSliceRangeTransport(pdfjsLib, file, new Uint8Array(headBuf));
       loadingTask = pdfjsLib.getDocument({
         length: file.size,
         range: transport,

@@ -49,9 +49,31 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
+          globIgnores: [
+            '**/pdf.worker*.mjs',
+            '**/vendor-pdfjs*.js',
+            '**/vendor-mammoth*.js',
+            '**/vendor-jspdf*.js',
+            '**/vendor-html2canvas*.js',
+            '**/html2canvas*.js',
+          ],
+          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/api\//, /^\/pdfjs-cmaps\//, /^\/pdfjs-fonts\//],
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/(?:pdf\.worker.*|vendor-(?:pdfjs|mammoth|jspdf|html2canvas).*|html2canvas.*)\.(?:m?js)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'ondemand-heavy-libs-cache',
+                expiration: {
+                  maxEntries: 12,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/katex.*/i,
               handler: 'CacheFirst',
@@ -97,8 +119,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -106,9 +128,60 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      chunkSizeWarningLimit: 500,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor-supabase',
+                test: /[\\/]node_modules[\\/]@supabase[\\/]/,
+                priority: 25,
+              },
+              {
+                name: 'vendor-katex',
+                test: /[\\/]node_modules[\\/]katex[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'vendor-icons',
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+                priority: 15,
+              },
+              {
+                name: 'vendor-pdfjs',
+                test: /[\\/]node_modules[\\/]pdfjs-dist[\\/]/,
+                priority: 10,
+              },
+              {
+                name: 'vendor-jspdf',
+                test: /[\\/]node_modules[\\/](jspdf|fflate|pako)[\\/]/,
+                priority: 10,
+              },
+              {
+                name: 'vendor-html2canvas',
+                test: /[\\/]node_modules[\\/](html2canvas-pro|dompurify|canvg)[\\/]/,
+                priority: 10,
+              },
+              {
+                name: 'vendor-mammoth',
+                test: /[\\/]node_modules[\\/]mammoth[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

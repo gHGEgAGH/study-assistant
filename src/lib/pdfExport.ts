@@ -1,6 +1,3 @@
-import html2canvas from 'html2canvas-pro';
-import { jsPDF } from 'jspdf';
-
 const A4_WIDTH_PX = 794;
 const A4_HEIGHT_PX = Math.floor((A4_WIDTH_PX * 297) / 210); // 1123px at 96dpi
 const PAGE_TOP_SAFE = 34;
@@ -38,7 +35,12 @@ export async function exportExamElementToPdf(
     options.onProgressDetail?.({ stage, pct, message });
   };
 
-  report('preparing', 8, '正在准备排版与公式字体...');
+  report('preparing', 8, '正在按需加载 PDF 排版引擎与字体...');
+
+  const [{ default: html2canvas }, { jsPDF }] = await Promise.all([
+    import('html2canvas-pro'),
+    import('jspdf'),
+  ]);
 
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     await document.fonts.ready.catch(() => {});
