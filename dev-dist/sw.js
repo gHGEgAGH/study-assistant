@@ -78,13 +78,22 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "index.html",
-    "revision": "0.n5lhoq7a2l8"
+    "revision": "0.f1eidu3p3k"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("index.html"), {
     allowlist: [/^\/$/],
     denylist: [/^\/api\//, /^\/pdfjs-cmaps\//, /^\/pdfjs-fonts\//]
   }));
+  workbox.registerRoute(/\/assets\/(?:pdf\.worker.*|vendor-(?:pdfjs|mammoth|jspdf|html2canvas).*|html2canvas.*)\.(?:m?js)$/i, new workbox.CacheFirst({
+    "cacheName": "ondemand-heavy-libs-cache",
+    plugins: [new workbox.ExpirationPlugin({
+      maxEntries: 12,
+      maxAgeSeconds: 7776000
+    }), new workbox.CacheableResponsePlugin({
+      statuses: [0, 200]
+    })]
+  }), 'GET');
   workbox.registerRoute(/^https:\/\/cdn\.jsdelivr\.net\/npm\/katex.*/i, new workbox.CacheFirst({
     "cacheName": "katex-assets-cache",
     plugins: [new workbox.ExpirationPlugin({

@@ -81,7 +81,12 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { GlobalAsyncToast, StudyToastMessage } from './components/GlobalAsyncToast';
 import { useStudySession } from './hooks/useStudySession';
-import { fetchStudyGoalConfig, fetchStudyStatus } from './lib/studyApi';
+import { fetchStudyGoalConfig, fetchStudyStatus, saveStudyGoalConfig } from './lib/studyApi';
+import {
+  EXAM_COUNTDOWN_CHANGE_EVENT,
+  getCountdownExamYear,
+  setCountdownExamYear,
+} from './lib/examCountdown';
 
 const ExamGeneratorTab = lazy(() =>
   import('./components/ExamGeneratorTab').then((m) => ({ default: m.ExamGeneratorTab }))
@@ -315,6 +320,23 @@ export default function App() {
     updated_at: '',
   }));
 
+  // 考研倒计时（localStorage）对应的届别：与「考研目标」的 exam_year 双向同步
+  const [countdownExamYear, setCountdownExamYearState] = useState<number | null>(() =>
+    getCountdownExamYear()
+  );
+  const lastSyncedExamYearRef = useRef<number | null>(countdownExamYear);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromCountdown = () => setCountdownExamYearState(getCountdownExamYear());
+    window.addEventListener(EXAM_COUNTDOWN_CHANGE_EVENT, syncFromCountdown);
+    window.addEventListener('storage', syncFromCountdown);
+    return () => {
+      window.removeEventListener(EXAM_COUNTDOWN_CHANGE_EVENT, syncFromCountdown);
+      window.removeEventListener('storage', syncFromCountdown);
+    };
+  }, []);
+
   // Custom PWA App Icon state
   const [pwaIconState, setPwaIconState] = useState<PwaIconState>(
     () => loadCachedPwaIconState() || DEFAULT_PWA_ICON_STATE
@@ -456,6 +478,18 @@ export default function App() {
   }, [supabase]);
 
   const token = session?.access_token || '';
+
+  // 倒计时届别变化时，把 exam_year 同步回云端考研目标配置（目标面板里保存过的值不再重复写）
+  useEffect(() => {
+    if (countdownExamYear == null || !token) return;
+    if (lastSyncedExamYearRef.current === countdownExamYear) return;
+    lastSyncedExamYearRef.current = countdownExamYear;
+    saveStudyGoalConfig(token, { exam_year: countdownExamYear })
+      .then((res) => {
+        if (res?.goal) setStudyGoalConfig(res.goal);
+      })
+      .catch(() => {});
+  }, [countdownExamYear, token]);
 
   const pushStudyToast = useCallback((type: 'success' | 'error', message: string) => {
     if (studyToastTimerRef.current) {
@@ -2445,7 +2479,7 @@ export default function App() {
                     >
                       <Target className="w-3.5 h-3.5 text-[var(--accent-text)]" />
                       <span>
-                        {studyGoalConfig.exam_year} 考研目标
+                        {countdownExamYear ?? studyGoalConfig.exam_year} 考研目标
                         {studyGoalConfig.target_score ? ` · ${studyGoalConfig.target_score}分` : ''}
                       </span>
                     </button>
@@ -2456,12 +2490,22 @@ export default function App() {
                   <Suspense fallback={<TabLoadingFallback />}>
                     <StudyGoalConfigPanel
                       token={token}
-                      goalConfig={studyGoalConfig}
+                      goalConfig={{
+                        ...studyGoalConfig,
+                        exam_year: countdownExamYear ?? studyGoalConfig.exam_year,
+                      }}
                       subjects={subjects}
                       presetId={subjectPresetId}
                       onGoalSaved={(nextGoal) => {
                         setStudyGoalConfig(nextGoal);
                         setStudyGoalVersion((n) => n + 1);
+                        if (
+                          typeof nextGoal.exam_year === 'number' &&
+                          nextGoal.exam_year !== getCountdownExamYear()
+                        ) {
+                          lastSyncedExamYearRef.current = nextGoal.exam_year;
+                          setCountdownExamYear(nextGoal.exam_year);
+                        }
                       }}
                       onSaveSubjects={handleSaveSubjects}
                       onOpenFullSubjectSettings={() => setSettingsOpen(true)}

@@ -13,7 +13,6 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Square,
   Target,
   Trash2,
   TrendingUp,
@@ -31,7 +30,9 @@ import {
   updateStudyPlan,
   updateStudyTask,
 } from '../lib/studyApi';
-import { formatDurationClock, useStudySession } from '../hooks/useStudySession';
+import { useStudySession } from '../hooks/useStudySession';
+import { ExamCountdown } from './ExamCountdown';
+import { PomodoroTimer } from './PomodoroTimer';
 import {
   ReviewScheduleRecord,
   STUDY_UI_LABELS,
@@ -180,11 +181,6 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   const [manualNote, setManualNote] = useState<string>('');
   const [manualSubmitting, setManualSubmitting] = useState(false);
 
-  // Active session completion inputs
-  const [sessionNote, setSessionNote] = useState<string>('');
-  const [sessionFocusScore, setSessionFocusScore] = useState<number | null>(null);
-  const [confirmAbortOpen, setConfirmAbortOpen] = useState(false);
-
   // Plan & task forms
   const [editingPlan, setEditingPlan] = useState(false);
   const [planTitleInput, setPlanTitleInput] = useState(`${todayDate} 学习计划`);
@@ -212,21 +208,6 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
       setNewTaskSubject(subjectChoices[0] || '综合备考');
     }
   }, [subjectChoices, timerSubject, newTaskSubject]);
-
-  // Sync active session note/focus inputs cleanly if user refreshes while active
-  useEffect(() => {
-    if (studySession.session) {
-      setSessionNote((prev) => (prev ? prev : studySession.session?.note || ''));
-      setSessionFocusScore((prev) =>
-        prev !== null ? prev : studySession.session?.focus_score ?? null
-      );
-      setConfirmAbortOpen(false);
-    } else {
-      setSessionNote('');
-      setSessionFocusScore(null);
-      setConfirmAbortOpen(false);
-    }
-  }, [studySession.session?.id]);
 
   const loadDashboardData = useCallback(async () => {
     if (!token) return;
@@ -743,6 +724,8 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
         <div className="lg:col-span-5 space-y-5">
           {/* Focus Study Timer & Manual Duration Log Card */}
           <section className="academic-card rounded-2xl p-5 space-y-4">
+            <ExamCountdown />
+
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div>
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">
@@ -1069,242 +1052,24 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                   保存补录学习时长
                 </button>
               </form>
-            ) : studySession.loading && !activeSession ? (
-              <div className="py-8 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
-                <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
-                <span>正在同步计时状态...</span>
-              </div>
-            ) : activeSession ? (
-              <div className="space-y-4">
-                <div className="academic-subtle rounded-2xl p-5 text-center space-y-2">
-                  <div className="font-mono tabular-nums text-4xl sm:text-5xl font-bold tracking-tight text-[var(--text-primary)]">
-                    {formatDurationClock(studySession.elapsedSeconds)}
-                  </div>
-                  <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center justify-center gap-1.5">
-                    <span className="font-medium text-[var(--text-primary)]">
-                      {activeSession.subject}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>{getActivityLabel(activeSession.activity_type)}</span>
-                    {activeSession.title && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="truncate max-w-[220px]">{activeSession.title}</span>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {/* Optional note & focus score before saving */}
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs text-[var(--text-secondary)]">专注度自评（可选）</span>
-                    <div className="flex items-center gap-1">
-                      {[1, 2, 3, 4, 5].map((score) => (
-                        <button
-                          key={score}
-                          type="button"
-                          onClick={() =>
-                            setSessionFocusScore((prev) => (prev === score ? null : score))
-                          }
-                          className={`min-h-[32px] min-w-[32px] px-2 rounded-lg text-xs font-mono tabular-nums border transition-colors ${
-                            sessionFocusScore === score
-                              ? 'border-[var(--accent)] bg-[var(--accent)] text-white font-semibold'
-                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                          }`}
-                        >
-                          {score}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <input
-                    type="text"
-                    value={sessionNote}
-                    onChange={(e) => setSessionNote(e.target.value)}
-                    placeholder="备注本段学习收获或卡点（可选，结束时随记录保存）"
-                    maxLength={200}
-                    className="academic-input w-full px-3 py-2 rounded-xl text-xs"
-                  />
-                </div>
-
-                {/* Timer Controls */}
-                <div className="flex flex-wrap items-center gap-2">
-                  {activeSession.status === 'running' ? (
-                    <button
-                      type="button"
-                      disabled={Boolean(studySession.actionBusy)}
-                      onClick={() => void studySession.pauseSession()}
-                      className="flex-1 min-h-[42px] px-4 py-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-                    >
-                      {studySession.actionBusy === 'pause' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Pause className="w-3.5 h-3.5" />
-                      )}
-                      暂停计时
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={Boolean(studySession.actionBusy)}
-                      onClick={() => void studySession.resumeSession()}
-                      className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-                    >
-                      {studySession.actionBusy === 'resume' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5" />
-                      )}
-                      继续计时
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={Boolean(studySession.actionBusy)}
-                    onClick={() =>
-                      void studySession.completeSession({
-                        focus_score: sessionFocusScore,
-                        note: sessionNote.trim() || null,
-                      })
-                    }
-                    className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-                  >
-                    {studySession.actionBusy === 'complete' ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Square className="w-3.5 h-3.5 fill-current" />
-                    )}
-                    结束并保存
-                  </button>
-                </div>
-
-                {!confirmAbortOpen ? (
-                  <div className="flex items-center justify-end">
-                    <button
-                      type="button"
-                      disabled={Boolean(studySession.actionBusy)}
-                      onClick={() => setConfirmAbortOpen(true)}
-                      className="text-[11px] text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 transition-colors"
-                    >
-                      放弃本次计时
-                    </button>
-                  </div>
-                ) : (
-                  <div className="rounded-xl p-2.5 border border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2 text-xs">
-                    <span className="text-[var(--text-secondary)]">确认中止并放弃本次计时？</span>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setConfirmAbortOpen(false)}
-                        className="px-2.5 py-1 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        取消
-                      </button>
-                      <button
-                        type="button"
-                        disabled={Boolean(studySession.actionBusy)}
-                        onClick={() => void studySession.abortSession()}
-                        className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-medium disabled:opacity-50"
-                      >
-                        {studySession.actionBusy === 'abort' ? '处理中...' : '确认放弃'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
             ) : (
-              <form onSubmit={handleStartTimer} className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="space-y-1 block">
-                    <span className="text-xs font-medium text-[var(--text-secondary)]">科目</span>
-                    <select
-                      value={timerSubject}
-                      onChange={(e) => setTimerSubject(e.target.value)}
-                      className="academic-input w-full px-3 py-2 rounded-xl text-xs min-h-[40px]"
-                    >
-                      {subjectChoices.map((subj) => (
-                        <option key={subj} value={subj}>
-                          {subj}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="space-y-1 block">
-                    <span className="text-xs font-medium text-[var(--text-secondary)]">
-                      关联今日任务（可选）
-                    </span>
-                    <select
-                      value={timerTaskId}
-                      onChange={(e) => handleSelectTimerTask(e.target.value)}
-                      className="academic-input w-full px-3 py-2 rounded-xl text-xs min-h-[40px]"
-                    >
-                      <option value="">不关联（自由学习）</option>
-                      {tasks.map((task) => (
-                        <option key={task.id} value={task.id}>
-                          [{task.subject}] {task.title}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="text-xs font-medium text-[var(--text-secondary)] block">
-                    学习类型
-                  </span>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {ACTIVITY_OPTIONS.map((opt) => {
-                      const active = timerActivityType === opt.value;
-                      return (
-                        <button
-                          key={opt.value}
-                          type="button"
-                          onClick={() => setTimerActivityType(opt.value)}
-                          title={opt.hint}
-                          className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-medium border text-left transition-colors whitespace-nowrap ${
-                            active
-                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <label className="space-y-1 block">
-                  <span className="text-xs font-medium text-[var(--text-secondary)]">
-                    学习内容 / 知识点（可选）
-                  </span>
-                  <input
-                    type="text"
-                    value={timerTitle}
-                    onChange={(e) => setTimerTitle(e.target.value)}
-                    placeholder="例如：高数中值定理证明题 / 政治马原第二章"
-                    maxLength={200}
-                    className="academic-input w-full px-3 py-2 rounded-xl text-xs min-h-[40px]"
-                  />
-                </label>
-
-                <button
-                  type="submit"
-                  disabled={Boolean(studySession.actionBusy)}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                >
-                  {studySession.actionBusy === 'start' ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Play className="w-4 h-4 fill-current" />
-                  )}
-                  开始专注计时
-                </button>
-              </form>
+              <PomodoroTimer
+                studySession={studySession}
+                subjectChoices={subjectChoices}
+                activityOptions={ACTIVITY_OPTIONS}
+                tasks={tasks}
+                todayDate={todayDate}
+                timerSubject={timerSubject}
+                timerActivityType={timerActivityType}
+                timerTaskId={timerTaskId}
+                timerTitle={timerTitle}
+                onChangeSubject={setTimerSubject}
+                onChangeActivityType={setTimerActivityType}
+                onSelectTask={handleSelectTimerTask}
+                onChangeTitle={setTimerTitle}
+                onStartTimer={handleStartTimer}
+                getActivityLabel={getActivityLabel}
+              />
             )}
           </section>
 

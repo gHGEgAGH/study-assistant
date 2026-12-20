@@ -324,7 +324,9 @@ export const StudyGoalConfigPanel: React.FC<StudyGoalConfigPanelProps> = ({
               onChange={(e) => setExamYear(Number(e.target.value))}
               className="academic-input w-full min-h-[40px] rounded-xl px-3 text-xs tabular-nums"
             >
-              {YEAR_CHOICES.map((y) => (
+              {[...new Set([...YEAR_CHOICES, examYear])]
+                .sort((a, b) => a - b)
+                .map((y) => (
                 <option key={y} value={y}>
                   {y} 考研
                 </option>
