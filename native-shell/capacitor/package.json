@@ -1,15 +1,14 @@
 {
-  "name": "day-in-and-day-out-shell",
+  "name": "stepwise-shell",
   "version": "1.0.0",
   "private": true,
-  "description": "Native Capacitor wrapper shell for day in and day out (loads live Render HTTPS app with cold-start & offline handling)",
+  "description": "Capacitor Android shell for Stepwise (研途智测): local cold-start wait page, then loads the live Render HTTPS app",
   "scripts": {
-    "assets:sync": "node -e \"const fs=require('fs'); fs.mkdirSync('assets',{recursive:true}); fs.copyFileSync('../../public/pwa-512x512.png','assets/icon-only.png'); fs.copyFileSync('../../public/pwa-maskable-512x512.png','assets/icon-foreground.png'); fs.copyFileSync('../../public/pwa-512x512.png','assets/splash.png');\" && npx @capacitor/assets generate --iconBackgroundColor '#4F46E5' --splashBackgroundColor '#FAF9F6' --splashBackgroundColorDark '#0F141E'",
-    "sync": "npx cap sync",
+    "assets:sync": "node -e \"const fs=require('fs'); fs.mkdirSync('assets',{recursive:true}); fs.copyFileSync('../../public/pwa-512x512.png','assets/icon-only.png'); fs.copyFileSync('../../public/pwa-maskable-512x512.png','assets/icon-foreground.png'); fs.copyFileSync('../../public/pwa-512x512.png','assets/splash.png');\" && npx @capacitor/assets generate --iconBackgroundColor \"#4F46E5\" --splashBackgroundColor \"#FAF9F6\" --splashBackgroundColorDark \"#0F141E\"",
+    "sync": "npx cap sync android",
     "open:android": "npx cap open android",
-    "open:ios": "npx cap open ios",
-    "android:debug": "npx cap sync android && cd android && ./gradlew assembleDebug",
-    "android:release": "npx cap sync android && cd android && ./gradlew bundleRelease"
+    "android:debug": "npx cap sync android && cd android && gradlew.bat assembleDebug",
+    "android:release": "npx cap sync android && cd android && gradlew.bat assembleRelease"
   },
   "dependencies": {
     "@capacitor/app": "^7.0.0",

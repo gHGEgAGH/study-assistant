@@ -176,6 +176,9 @@ async function startServer() {
   // Public Config, Schema & Health Endpoints (Zero secrets exposed)
   // ---------------------------------------------------------------------------
   app.get('/healthz', (_req, res) => {
+    // 供 Capacitor 本地等待页跨域探测服务是否已唤醒（无敏感信息）
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store');
     res.status(200).json({ ok: true, uptimeSec: Math.round(process.uptime()) });
   });
 

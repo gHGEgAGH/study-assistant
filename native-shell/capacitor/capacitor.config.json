@@ -1,16 +1,14 @@
 {
-  "appId": "com.dayinanddayout.study",
+  "appId": "com.stepwise.app",
   "appName": "Stepwise",
   "webDir": "www",
-  "bundledWebRuntime": false,
   "server": {
-    "url": "https://REPLACE_WITH_YOUR_RENDER_APP.onrender.com",
+    "androidScheme": "https",
     "cleartext": false,
     "allowNavigation": [
-      "*.onrender.com",
+      "study-assistant-31g4.onrender.com",
       "*.supabase.co"
-    ],
-    "errorPath": "offline.html"
+    ]
   },
   "plugins": {
     "SplashScreen": {

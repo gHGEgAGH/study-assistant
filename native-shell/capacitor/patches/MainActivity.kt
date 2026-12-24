@@ -1,4 +1,4 @@
-package com.dayinanddayout.study
+package com.stepwise.app
 
 import android.Manifest
 import android.app.Activity
@@ -294,7 +294,7 @@ class MainActivity : BridgeActivity() {
                     val values = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, safeName)
                         put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/dayinanddayout")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Stepwise")
                         put(MediaStore.Downloads.IS_PENDING, 1)
                     }
                     val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
@@ -309,7 +309,7 @@ class MainActivity : BridgeActivity() {
                     @Suppress("DEPRECATION")
                     val dir = File(
                         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                        "dayinanddayout"
+                        "Stepwise"
                     ).apply { mkdirs() }
                     val outFile = File(dir, safeName)
                     FileOutputStream(outFile).use { it.write(bytes) }
