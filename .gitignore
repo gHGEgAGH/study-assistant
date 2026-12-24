@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Android release 签名（勿提交）
+native-shell/capacitor/android/keystore.properties
+native-shell/capacitor/android/app/*.jks
+native-shell/capacitor/android/app/*.keystore
