@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   CalendarClock,
+  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -18,6 +19,7 @@ import {
   ShieldCheck,
   Sparkles,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   fetchReviewAttempts,
@@ -28,6 +30,7 @@ import {
   updateReviewSchedule,
   verifyReviewAnswer,
 } from '../lib/studyApi';
+import { compressImageToBase64 } from '../lib/imageUtils';
 import { getSubjectColorStyle } from '../lib/subjects';
 import { MathText } from './MathText';
 import {
@@ -69,6 +72,10 @@ type ObjectiveMode = 'pass' | 'partial' | 'fail' | 'unverified';
 interface CardDraftState {
   practiceMode: ReviewPracticeMode;
   answerText: string;
+  // 拍照核验手写过程图片状态（按卡片隔离）
+  verifyImageBase64: string;
+  verifyImageMime: string;
+  verifyImagePreview: string;
   rating: SelfRatingChoice;
   objectiveMode: ObjectiveMode;
   objectiveScore: number;
@@ -140,6 +147,9 @@ function createInitialDraft(item: ReviewScheduleRecord): CardDraftState {
   return {
     practiceMode: item.source_type === 'weak_point' ? 'recall' : 'original',
     answerText: '',
+    verifyImageBase64: '',
+    verifyImageMime: '',
+    verifyImagePreview: '',
     rating: 'good',
     objectiveMode: 'unverified',
     objectiveScore: maxScore,
@@ -187,10 +197,15 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
     Record<string, ReviewAttemptRecord[]>
   >({});
   const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
+  const [compressingImageId, setCompressingImageId] = useState<string | null>(null);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [startingVariantId, setStartingVariantId] = useState<string | null>(null);
   const [correctingAttemptId, setCorrectingAttemptId] = useState<string | null>(null);
+
+  // 记录每张复习卡的开始作答时间戳（毫秒）以及当前聚焦卡片 ID，用于统计单题耗时
+  const cardStartTimesRef = useRef<Record<string, number>>({});
+  const activeCardIdRef = useRef<string | null>(null);
 
   const checkSchemaError = useCallback(
     (err: unknown): boolean => {
@@ -289,6 +304,57 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
     });
   }, [schedules, filter, subjectFilter, todayDate]);
 
+  // 切换队列筛选或科目时清空各卡未提交图片并重置单题计时，避免跨视图串卡
+  useEffect(() => {
+    activeCardIdRef.current = null;
+    cardStartTimesRef.current = {};
+    setDrafts((prev) => {
+      let changed = false;
+      const next: Record<string, CardDraftState> = {};
+      for (const [id, d] of Object.entries(prev)) {
+        if (d.verifyImageBase64 || d.verifyImagePreview || d.verifyImageMime) {
+          changed = true;
+          next[id] = {
+            ...d,
+            verifyImageBase64: '',
+            verifyImageMime: '',
+            verifyImagePreview: '',
+          };
+        } else {
+          next[id] = d;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [filter, subjectFilter]);
+
+  // 为当前展示的复习卡初始化开始作答时间戳，并清理已移出列表的计时缓存
+  useEffect(() => {
+    const now = Date.now();
+    const visibleIds = new Set(filteredSchedules.map((s) => s.id));
+    for (const id of Object.keys(cardStartTimesRef.current)) {
+      if (!visibleIds.has(id)) {
+        delete cardStartTimesRef.current[id];
+      }
+    }
+    for (const item of filteredSchedules) {
+      if (!cardStartTimesRef.current[item.id]) {
+        cardStartTimesRef.current[item.id] = now;
+      }
+    }
+  }, [filteredSchedules]);
+
+  // 卡片展开、切换或聚焦时重置单题计时（同一张卡片内连续交互不重复清零）
+  const markCardActive = useCallback((scheduleId: string) => {
+    const now = Date.now();
+    if (!cardStartTimesRef.current[scheduleId]) {
+      cardStartTimesRef.current[scheduleId] = now;
+    } else if (activeCardIdRef.current && activeCardIdRef.current !== scheduleId) {
+      cardStartTimesRef.current[scheduleId] = now;
+    }
+    activeCardIdRef.current = scheduleId;
+  }, []);
+
   const getDraft = (item: ReviewScheduleRecord): CardDraftState => {
     return drafts[item.id] || createInitialDraft(item);
   };
@@ -329,11 +395,47 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
   );
 
   const toggleHistoryDrawer = (scheduleId: string) => {
+    markCardActive(scheduleId);
     const nextOpen = !expandedHistoryIds[scheduleId];
     setExpandedHistoryIds((prev) => ({ ...prev, [scheduleId]: nextOpen }));
     if (nextOpen && !attemptsBySchedule[scheduleId]) {
       void loadScheduleHistory(scheduleId);
     }
+  };
+
+  // 处理手写过程拍照/相册选图并压缩为 base64
+  const handleVerifyImagePick = async (
+    item: ReviewScheduleRecord,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    markCardActive(item.id);
+    setCompressingImageId(item.id);
+    try {
+      const compressed = await compressImageToBase64(file);
+      patchDraft(item, {
+        verifyImageBase64: compressed.base64,
+        verifyImageMime: compressed.mimeType,
+        verifyImagePreview: compressed.dataUrl,
+        clientAttemptId: makeClientAttemptId('attempt'),
+      });
+    } catch (err) {
+      onNotify?.('error', err instanceof Error ? err.message : '图片压缩失败，请换一张照片重试');
+    } finally {
+      setCompressingImageId((prev) => (prev === item.id ? null : prev));
+    }
+  };
+
+  // 移除当前卡片已选的手写核验图片
+  const handleClearVerifyImage = (item: ReviewScheduleRecord) => {
+    patchDraft(item, {
+      verifyImageBase64: '',
+      verifyImageMime: '',
+      verifyImagePreview: '',
+      clientAttemptId: makeClientAttemptId('attempt'),
+    });
   };
 
   const handleSyncPending = async () => {
@@ -357,15 +459,24 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
   };
 
   const handleVerifyAnswer = async (item: ReviewScheduleRecord) => {
+    markCardActive(item.id);
     const draft = getDraft(item);
-    if (!draft.answerText.trim()) {
+    const trimmedAnswer = draft.answerText.trim();
+    const hasImage = Boolean(draft.verifyImageBase64);
+    if (!trimmedAnswer && !hasImage) {
       onNotify?.('error', '请先输入你的作答或闭卷复述内容，再点击客观核验。');
       return;
     }
     setVerifyingId(item.id);
     try {
       const res = await verifyReviewAnswer(token, item.id, {
-        answer_text: draft.answerText.trim(),
+        answer_text: trimmedAnswer,
+        ...(hasImage
+          ? {
+              imageBase64: draft.verifyImageBase64,
+              mimeType: draft.verifyImageMime || 'image/jpeg',
+            }
+          : {}),
         provider: 'auto',
       });
       const ratio = res.objective_max_score > 0 ? res.objective_score / res.objective_max_score : 0;
@@ -401,10 +512,21 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
     outcome: 'completed' | 'skipped'
   ) => {
     const draft = getDraft(item);
-    if (outcome === 'completed' && !draft.answerText.trim() && draft.objectiveMode === 'unverified') {
+    if (
+      outcome === 'completed' &&
+      !draft.answerText.trim() &&
+      !draft.verifyImageBase64 &&
+      draft.objectiveMode === 'unverified'
+    ) {
       onNotify?.('error', '请填写客观作答/复述内容或选择客观核对结果后再提交复习记录。');
       return;
     }
+
+    // 计算当前卡片单题耗时（取整秒，至少为 0）
+    const startedAt = cardStartTimesRef.current[item.id];
+    const durationSeconds = startedAt
+      ? Math.max(0, Math.round((Date.now() - startedAt) / 1000))
+      : 0;
 
     setSubmittingId(item.id);
     try {
@@ -425,7 +547,11 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
         : draft.rating === 'good';
 
       const composedNote = [
-        draft.answerText.trim() ? `【客观作答】${draft.answerText.trim()}` : '',
+        draft.answerText.trim()
+          ? `【客观作答】${draft.answerText.trim()}`
+          : draft.verifyImageBase64
+          ? '【客观作答】已上传手写过程照片核验'
+          : '',
         draft.verifyFeedback.trim() ? `【核验反馈】${draft.verifyFeedback.trim()}` : '',
         draft.note.trim() ? `【复盘备注】${draft.note.trim()}` : '',
       ]
@@ -442,6 +568,7 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
         objective_verified: objectiveVerified,
         objective_score: objectiveVerified ? score : null,
         objective_max_score: objectiveVerified ? maxScore : null,
+        duration_seconds: durationSeconds,
         client_attempt_id: draft.clientAttemptId,
         note: composedNote,
         study_date: todayDate,
@@ -475,7 +602,8 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
         void loadScheduleHistory(item.id);
       }
 
-      // Reset draft with a fresh clientAttemptId for next review
+      // 提交后重置该卡片草稿（含已选图片）与开始作答时间戳
+      cardStartTimesRef.current[item.id] = Date.now();
       setDrafts((prev) => ({
         ...prev,
         [item.id]: createInitialDraft(updatedSched || item),
@@ -814,6 +942,7 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
             return (
               <article
                 key={item.id}
+                onFocusCapture={() => markCardActive(item.id)}
                 className={`academic-card rounded-2xl p-4 sm:p-5 space-y-4 ${
                   isRepeatedError && !isArchived ? 'border-rose-500/35' : ''
                 }`}
@@ -1069,7 +1198,7 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
                       </div>
                     </div>
 
-                    {/* Objective Answer Input + Verification */}
+                    {/* Objective Answer Input + Photo Upload + Verification */}
                     <div className="space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <label
@@ -1078,19 +1207,45 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
                         >
                           客观作答 / 闭卷推导内容
                         </label>
-                        <button
-                          type="button"
-                          onClick={() => void handleVerifyAnswer(item)}
-                          disabled={verifyingId === item.id}
-                          className="min-h-[32px] px-3 py-1 rounded-lg bg-[var(--accent-soft)] hover:opacity-90 text-[var(--accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                        >
-                          {verifyingId === item.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                          )}
-                          客观核验作答
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label
+                            className={`min-h-[32px] px-3 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                              compressingImageId === item.id || verifyingId === item.id
+                                ? 'opacity-50 pointer-events-none'
+                                : ''
+                            }`}
+                          >
+                            {compressingImageId === item.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-text)]" />
+                            ) : (
+                              <Camera className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                            )}
+                            <span>
+                              {draft.verifyImagePreview ? '重拍 / 换图' : '拍照上传手写过程'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              disabled={compressingImageId === item.id || verifyingId === item.id}
+                              onChange={(e) => void handleVerifyImagePick(item, e)}
+                              className="hidden"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => void handleVerifyAnswer(item)}
+                            disabled={verifyingId === item.id || compressingImageId === item.id}
+                            className="min-h-[32px] px-3 py-1 rounded-lg bg-[var(--accent-soft)] hover:opacity-90 text-[var(--accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                          >
+                            {verifyingId === item.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                            )}
+                            客观核验作答
+                          </button>
+                        </div>
                       </div>
 
                       <textarea
@@ -1102,11 +1257,38 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
                         }
                         placeholder={
                           item.source_type === 'wrong_question'
-                            ? '写下你的重做选项（如 B）或核心求解步骤与最终结论...'
-                            : '写下闭卷复述的定理条件、关键结论或典型易错点...'
+                            ? '写下你的重做选项（如 B）或核心求解步骤与最终结论，也可直接拍照上传手写过程...'
+                            : '写下闭卷复述的定理条件、关键结论或典型易错点，也可直接拍照上传手写笔记...'
                         }
                         className="academic-input w-full rounded-xl p-2.5 text-xs leading-relaxed resize-y"
                       />
+
+                      {draft.verifyImagePreview && (
+                        <div className="flex flex-wrap items-center gap-3 p-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]">
+                          <img
+                            src={draft.verifyImagePreview}
+                            alt="手写过程预览"
+                            className="w-20 h-20 object-cover rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] shrink-0"
+                          />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <div className="text-xs font-medium text-[var(--text-primary)]">
+                              已附加手写过程照片
+                            </div>
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              可直接点击「客观核验作答」识图核验，文字作答区可留空。
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleClearVerifyImage(item)}
+                            disabled={verifyingId === item.id}
+                            className="min-h-[30px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-rose-600 dark:text-rose-400 inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            移除图片
+                          </button>
+                        </div>
+                      )}
 
                       {draft.verifyFeedback && (
                         <div className="rounded-xl p-2.5 academic-subtle text-xs text-[var(--text-secondary)]">

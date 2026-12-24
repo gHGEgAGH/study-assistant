@@ -242,7 +242,8 @@ function getInitialNavState(): { tab: ActiveTab; view: ExamSubView; studyView: S
   } catch {
     // Ignore storage/URL errors
   }
-  return { tab: 'exam', view: 'preview', studyView: 'dashboard' };
+  // 首次访问无路由参数时默认进入学习中心督学站
+  return { tab: 'study', view: 'preview', studyView: 'dashboard' };
 }
 
 function readStoredJobs(): BackgroundJobRecord[] {

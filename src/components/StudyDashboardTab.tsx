@@ -2,9 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   BookOpen,
+  CalendarClock,
   CalendarDays,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Layers,
   Loader2,
@@ -23,6 +26,7 @@ import {
   deleteStudyTask,
   fetchReviewSchedules,
   fetchStudyAnalytics,
+  fetchStudyGoalConfig,
   fetchStudyPlans,
   fetchStudySessions,
   logManualStudySession,
@@ -114,6 +118,26 @@ function getChinaTodayDate(): string {
   return formatter.format(new Date());
 }
 
+/** 基于 YYYY-MM-DD 字符串偏移指定天数 */
+function addDaysToDateStr(dateStr: string, offsetDays: number): string {
+  const d = new Date(`${dateStr}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+/** 钳制每日默认学习目标时长（15~960 分钟），异常时回退 240 */
+function resolveDefaultTargetMinutes(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 240;
+  return Math.min(960, Math.max(15, Math.round(n)));
+}
+
+interface OverdueTaskEntry {
+  task: StudyTaskRecord;
+  planDate: string;
+  planTitle: string;
+}
+
 function buildPast7Dates(todayDate: string): string[] {
   const base = new Date(`${todayDate}T12:00:00Z`);
   const list: string[] = [];
@@ -151,6 +175,21 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   onSchemaMissing,
 }) => {
   const todayDate = useMemo(() => getChinaTodayDate(), []);
+  const yesterdayDate = useMemo(() => addDaysToDateStr(todayDate, -1), [todayDate]);
+  const tomorrowDate = useMemo(() => addDaysToDateStr(todayDate, 1), [todayDate]);
+  const overdueFromDate = useMemo(() => addDaysToDateStr(todayDate, -30), [todayDate]);
+
+  // 当前选中的日程日期（默认今天，支持昨天 / 今天 / 明天切换）
+  const [selectedDate, setSelectedDate] = useState<string>(todayDate);
+  const isTodaySelected = selectedDate === todayDate;
+  const selectedDateLabel =
+    selectedDate === todayDate
+      ? '今日'
+      : selectedDate === yesterdayDate
+      ? '昨日'
+      : selectedDate === tomorrowDate
+      ? '明日'
+      : selectedDate;
 
   const subjectChoices = useMemo(() => {
     const enabled = subjects.filter((s) => s.enabled).map((s) => s.name);
@@ -160,13 +199,17 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     return unique;
   }, [subjects]);
 
-  // Dashboard data state
+  // 督学站核心数据状态
   const [loadingData, setLoadingData] = useState(true);
   const [dataError, setDataError] = useState('');
-  const [todayPlan, setTodayPlan] = useState<StudyPlanRecord | null>(null);
-  const [todaySessions, setTodaySessions] = useState<StudySessionRecord[]>([]);
+  const [selectedPlan, setSelectedPlan] = useState<StudyPlanRecord | null>(null);
+  const [selectedSessions, setSelectedSessions] = useState<StudySessionRecord[]>([]);
   const [dueSchedules, setDueSchedules] = useState<ReviewScheduleRecord[]>([]);
   const [analytics, setAnalytics] = useState<StudyAnalyticsResponse | null>(null);
+  const [defaultTargetMinutes, setDefaultTargetMinutes] = useState<number>(240);
+  const [overdueTasks, setOverdueTasks] = useState<OverdueTaskEntry[]>([]);
+  const [overdueExpanded, setOverdueExpanded] = useState<boolean>(true);
+  const [overdueBusyIds, setOverdueBusyIds] = useState<Record<string, boolean>>({});
 
   // Timer / Manual log mode
   const [timerPanelMode, setTimerPanelMode] = useState<'timer' | 'manual'>('timer');
@@ -201,11 +244,14 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
   const [sessionDeleteBusyId, setSessionDeleteBusyId] = useState<string | null>(null);
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
-  const [showAllTodaySessions, setShowAllTodaySessions] = useState(false);
+  const [showAllSelectedSessions, setShowAllSelectedSessions] = useState(false);
 
   const planSubmitLockRef = useRef(false);
   const taskSubmitLockRef = useRef(false);
   const manualSubmitLockRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const defaultTargetMinutesRef = useRef(240);
+  const lastTransitionSeqRef = useRef(studySession.lastTransitionSeq);
 
   useEffect(() => {
     if (!subjectChoices.includes(timerSubject)) {
@@ -216,57 +262,128 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     }
   }, [subjectChoices, timerSubject, newTaskSubject]);
 
+  const handleSelectDate = (nextDate: string) => {
+    if (nextDate === selectedDate) return;
+    setSelectedDate(nextDate);
+    setEditingPlan(false);
+    setConfirmDeleteTaskId(null);
+    setConfirmDeleteSessionId(null);
+    setShowAllSelectedSessions(false);
+    setTimerTaskId('');
+  };
+
   const loadDashboardData = useCallback(async () => {
     if (!token) return;
+    const reqSeq = ++loadSeqRef.current;
     setLoadingData(true);
     setDataError('');
     try {
-      const [plansRes, sessionsRes, schedRes, analyticsRes] = await Promise.all([
-        fetchStudyPlans(token, { date: todayDate }),
-        fetchStudySessions(token, { date: todayDate, limit: 100 }),
-        fetchReviewSchedules(token, { status: 'active', dueBefore: todayDate }),
-        fetchStudyAnalytics(token, 7),
-      ]);
+      const [plansRes, sessionsRes, schedRes, analyticsRes, goalRes, overduePlansRes] =
+        await Promise.all([
+          fetchStudyPlans(token, { date: selectedDate }),
+          fetchStudySessions(token, { date: selectedDate, limit: 100 }),
+          fetchReviewSchedules(token, { status: 'active', dueBefore: todayDate }),
+          fetchStudyAnalytics(token, 7),
+          fetchStudyGoalConfig(token).catch(() => null),
+          isTodaySelected
+            ? fetchStudyPlans(token, { from: overdueFromDate, to: yesterdayDate }).catch(() => ({
+                plans: [] as StudyPlanRecord[],
+              }))
+            : Promise.resolve({ plans: [] as StudyPlanRecord[] }),
+        ]);
+
+      // 防止快速切换日期时旧请求回写覆盖新日期状态
+      if (reqSeq !== loadSeqRef.current) return;
+
+      const resolvedTargetMin = goalRes?.goal
+        ? resolveDefaultTargetMinutes(goalRes.goal.daily_target_minutes)
+        : defaultTargetMinutesRef.current;
+      defaultTargetMinutesRef.current = resolvedTargetMin;
+      setDefaultTargetMinutes(resolvedTargetMin);
 
       const plan = plansRes.plans?.[0] || null;
-      setTodayPlan(plan);
+      setSelectedPlan(plan);
       if (plan) {
-        setPlanTitleInput(plan.title || `${todayDate} 学习计划`);
+        setPlanTitleInput(plan.title || `${selectedDate} 学习计划`);
         setPlanGoalInput(plan.goal_summary || '');
-        setPlanTargetMinutesInput(String(plan.target_minutes || 240));
+        setPlanTargetMinutesInput(String(plan.target_minutes || resolvedTargetMin));
+      } else {
+        setPlanTitleInput(`${selectedDate} 学习计划`);
+        setPlanGoalInput('');
+        setPlanTargetMinutesInput(String(resolvedTargetMin));
       }
-      setTodaySessions(sessionsRes.sessions || []);
+      setSelectedSessions(sessionsRes.sessions || []);
       setDueSchedules(schedRes.schedules || []);
       setAnalytics(analyticsRes);
+
+      // 仅在「今天」视图汇总往日未完成（pending / in_progress）的逾期任务
+      if (isTodaySelected) {
+        const collected: OverdueTaskEntry[] = [];
+        for (const pastPlan of overduePlansRes.plans || []) {
+          if (!pastPlan.plan_date || pastPlan.plan_date >= todayDate) continue;
+          for (const t of pastPlan.tasks || []) {
+            if (t.status === 'pending' || t.status === 'in_progress') {
+              collected.push({
+                task: t,
+                planDate: pastPlan.plan_date,
+                planTitle: pastPlan.title || `${pastPlan.plan_date} 学习计划`,
+              });
+            }
+          }
+        }
+        collected.sort((a, b) => {
+          const dateCmp = a.planDate.localeCompare(b.planDate);
+          if (dateCmp !== 0) return dateCmp;
+          return (a.task.sort_order ?? 0) - (b.task.sort_order ?? 0);
+        });
+        setOverdueTasks(collected);
+      } else {
+        setOverdueTasks([]);
+      }
     } catch (err) {
+      if (reqSeq !== loadSeqRef.current) return;
       const msg = err instanceof Error ? err.message : '加载督学站数据失败';
       if (msg.includes('尚未初始化')) {
         onSchemaMissing?.();
       }
       setDataError(msg);
     } finally {
-      setLoadingData(false);
+      if (reqSeq === loadSeqRef.current) {
+        setLoadingData(false);
+      }
     }
-  }, [token, todayDate, onSchemaMissing]);
+  }, [
+    token,
+    selectedDate,
+    todayDate,
+    yesterdayDate,
+    overdueFromDate,
+    isTodaySelected,
+    onSchemaMissing,
+  ]);
 
   useEffect(() => {
     void loadDashboardData();
   }, [loadDashboardData]);
 
-  // Re-fetch today's sessions/tasks/analytics whenever the active timer transitions
+  // 仅当活跃计时器发生状态切换时刷新数据，避免切换日期触发重复请求
   useEffect(() => {
-    if (studySession.lastTransitionSeq > 0) {
+    if (
+      studySession.lastTransitionSeq > 0 &&
+      studySession.lastTransitionSeq !== lastTransitionSeqRef.current
+    ) {
+      lastTransitionSeqRef.current = studySession.lastTransitionSeq;
       void loadDashboardData();
     }
   }, [studySession.lastTransitionSeq, loadDashboardData]);
 
-  const tasks = useMemo(() => todayPlan?.tasks || [], [todayPlan]);
+  const tasks = useMemo(() => selectedPlan?.tasks || [], [selectedPlan]);
 
-  const liveNowMs = useNowMs(studySession.session?.status === 'running');
+  const liveNowMs = useNowMs(isTodaySelected && studySession.session?.status === 'running');
   const liveElapsedSeconds = computeElapsedSeconds(studySession.session, liveNowMs);
 
-  // Live-accurate breakdown of today's study seconds across activity types
-  const todayBreakdown = useMemo(() => {
+  // 选中日期的学习类型时长统计：仅选中「今天」时才叠加当前进行中计时器的实时秒数
+  const selectedBreakdown = useMemo(() => {
     const byType: Record<StudySessionActivityType, number> = {
       deep_study: 0,
       practice: 0,
@@ -274,10 +391,10 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
       mock_exam: 0,
     };
 
-    const active = studySession.session;
+    const active = isTodaySelected ? studySession.session : null;
     let seenActive = false;
 
-    for (const s of todaySessions) {
+    for (const s of selectedSessions) {
       const isCurrentActive = Boolean(active && s.id === active.id);
       const sec = isCurrentActive
         ? liveElapsedSeconds
@@ -288,7 +405,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
       }
     }
 
-    if (active && !seenActive && active.study_date === todayDate) {
+    if (active && !seenActive && active.study_date === selectedDate) {
       if (active.activity_type in byType) {
         byType[active.activity_type] += liveElapsedSeconds;
       }
@@ -296,16 +413,16 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
 
     const totalSeconds = Object.values(byType).reduce((sum, val) => sum + val, 0);
     return { byType, totalSeconds };
-  }, [todaySessions, studySession.session, liveElapsedSeconds, todayDate]);
+  }, [selectedSessions, studySession.session, liveElapsedSeconds, isTodaySelected, selectedDate]);
 
-  // 7-day trend including live running delta for today
+  // 近 7 天趋势：仅在「今天」视图下合并实时计时增量，避免切换昨天/明天污染今日柱状图
   const sevenDaySeries = useMemo(() => {
     const dates = buildPast7Dates(todayDate);
     const serverMap = new Map<string, number>();
     for (const item of analytics?.dailyMinutes || []) {
       serverMap.set(item.date, Number(item.minutes) || 0);
     }
-    const liveTodayMin = Math.round(todayBreakdown.totalSeconds / 60);
+    const liveTodayMin = isTodaySelected ? Math.round(selectedBreakdown.totalSeconds / 60) : 0;
 
     return dates.map((d) => {
       const baseMin = serverMap.get(d) || 0;
@@ -316,7 +433,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
         minutes,
       };
     });
-  }, [analytics, todayDate, todayBreakdown.totalSeconds]);
+  }, [analytics, todayDate, isTodaySelected, selectedBreakdown.totalSeconds]);
 
   const sevenDayTotalMinutes = useMemo(
     () => sevenDaySeries.reduce((sum, item) => sum + item.minutes, 0),
@@ -457,6 +574,10 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   };
 
   const handleStartTaskTimer = async (task: StudyTaskRecord) => {
+    if (!isTodaySelected) {
+      onNotify?.('error', '仅今天可发起专注计时，请先切换至「今天」。');
+      return;
+    }
     if (studySession.session) {
       onNotify?.('error', '当前已有进行中的专注计时，请先结束或放弃后再开启新任务计时。');
       return;
@@ -485,29 +606,32 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     planSubmitLockRef.current = true;
     setPlanBusy(true);
     try {
-      const targetMin = Math.min(960, Math.max(15, Math.round(Number(planTargetMinutesInput) || 240)));
-      if (todayPlan) {
-        const res = await updateStudyPlan(token, todayPlan.id, {
-          title: planTitleInput.trim() || `${todayDate} 学习计划`,
+      const targetMin = Math.min(
+        960,
+        Math.max(15, Math.round(Number(planTargetMinutesInput) || defaultTargetMinutes))
+      );
+      if (selectedPlan) {
+        const res = await updateStudyPlan(token, selectedPlan.id, {
+          title: planTitleInput.trim() || `${selectedDate} 学习计划`,
           goal_summary: planGoalInput.trim(),
           target_minutes: targetMin,
         });
-        setTodayPlan((prev) => (prev ? { ...res.plan, tasks: prev.tasks } : res.plan));
-        onNotify?.('success', '今日计划已更新。');
+        setSelectedPlan((prev) => (prev ? { ...res.plan, tasks: prev.tasks } : res.plan));
+        onNotify?.('success', `${selectedDateLabel}计划已更新。`);
       } else {
         const res = await saveStudyPlan(token, {
-          plan_date: todayDate,
-          title: planTitleInput.trim() || `${todayDate} 学习计划`,
+          plan_date: selectedDate,
+          title: planTitleInput.trim() || `${selectedDate} 学习计划`,
           goal_summary: planGoalInput.trim(),
           target_minutes: targetMin,
           source: 'manual',
         });
-        setTodayPlan(res.plan);
-        onNotify?.('success', '已创建今日学习计划。');
+        setSelectedPlan(res.plan);
+        onNotify?.('success', `已创建${selectedDateLabel}学习计划。`);
       }
       setEditingPlan(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '保存今日学习计划失败';
+      const msg = err instanceof Error ? err.message : `保存${selectedDateLabel}学习计划失败`;
       onNotify?.('error', msg);
     } finally {
       planSubmitLockRef.current = false;
@@ -529,22 +653,22 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     const plannedMin = Math.min(600, Math.max(5, Math.round(Number(newTaskMinutes) || 45)));
 
     try {
-      if (todayPlan) {
-        const res = await createStudyTask(token, todayPlan.id, {
+      if (selectedPlan) {
+        const res = await createStudyTask(token, selectedPlan.id, {
           subject: newTaskSubject,
           title: cleanTitle,
           task_type: newTaskType,
           planned_minutes: plannedMin,
           sort_order: tasks.length,
         });
-        setTodayPlan((prev) =>
+        setSelectedPlan((prev) =>
           prev ? { ...prev, tasks: [...(prev.tasks || []), res.task] } : prev
         );
       } else {
         const res = await saveStudyPlan(token, {
-          plan_date: todayDate,
-          title: `${todayDate} 学习计划`,
-          target_minutes: 240,
+          plan_date: selectedDate,
+          title: `${selectedDate} 学习计划`,
+          target_minutes: defaultTargetMinutes,
           source: 'manual',
           tasks: [
             {
@@ -556,7 +680,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
             },
           ],
         });
-        setTodayPlan(res.plan);
+        setSelectedPlan(res.plan);
       }
 
       setNewTaskTitle('');
@@ -575,7 +699,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     setTaskBusyIds((prev) => ({ ...prev, [task.id]: true }));
     try {
       const res = await updateStudyTask(token, task.id, { status: nextStatus });
-      setTodayPlan((prev) =>
+      setSelectedPlan((prev) =>
         prev
           ? {
               ...prev,
@@ -597,7 +721,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     setTaskBusyIds((prev) => ({ ...prev, [task.id]: true }));
     try {
       await deleteStudyTask(token, task.id);
-      setTodayPlan((prev) =>
+      setSelectedPlan((prev) =>
         prev
           ? {
               ...prev,
@@ -616,12 +740,66 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     }
   };
 
+  /** 将往日逾期任务顺延至今日计划（若无今日计划则先自动创建） */
+  const handleCarryOverOverdueTask = async (entry: OverdueTaskEntry) => {
+    const taskId = entry.task.id;
+    if (overdueBusyIds[taskId]) return;
+    setOverdueBusyIds((prev) => ({ ...prev, [taskId]: true }));
+    try {
+      let todayPlanId =
+        selectedPlan && selectedPlan.plan_date === todayDate ? selectedPlan.id : '';
+      if (!todayPlanId) {
+        const created = await saveStudyPlan(token, {
+          plan_date: todayDate,
+          title: `${todayDate} 学习计划`,
+          target_minutes: defaultTargetMinutesRef.current,
+          source: 'manual',
+        });
+        todayPlanId = created.plan.id;
+        setSelectedPlan(created.plan);
+      }
+      await updateStudyTask(token, taskId, { plan_id: todayPlanId });
+      onNotify?.('success', `已将「${entry.task.title}」顺延到今天。`);
+      await loadDashboardData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '顺延逾期任务失败';
+      onNotify?.('error', msg);
+    } finally {
+      setOverdueBusyIds((prev) => ({ ...prev, [taskId]: false }));
+    }
+  };
+
+  /** 直接将往日逾期任务标为完成或放弃 */
+  const handleResolveOverdueTask = async (
+    entry: OverdueTaskEntry,
+    nextStatus: 'completed' | 'skipped'
+  ) => {
+    const taskId = entry.task.id;
+    if (overdueBusyIds[taskId]) return;
+    setOverdueBusyIds((prev) => ({ ...prev, [taskId]: true }));
+    try {
+      await updateStudyTask(token, taskId, { status: nextStatus });
+      onNotify?.(
+        'success',
+        nextStatus === 'completed'
+          ? `已将逾期任务「${entry.task.title}」标为完成。`
+          : `已放弃逾期任务「${entry.task.title}」。`
+      );
+      await loadDashboardData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '处理逾期任务失败';
+      onNotify?.('error', msg);
+    } finally {
+      setOverdueBusyIds((prev) => ({ ...prev, [taskId]: false }));
+    }
+  };
+
   const handleDeleteSessionRecord = async (sess: StudySessionRecord) => {
     if (sessionDeleteBusyId) return;
     setSessionDeleteBusyId(sess.id);
     try {
       await deleteStudySession(token, sess.id);
-      setTodaySessions((prev) => prev.filter((item) => item.id !== sess.id));
+      setSelectedSessions((prev) => prev.filter((item) => item.id !== sess.id));
       setConfirmDeleteSessionId((prev) => (prev === sess.id ? null : prev));
       await loadDashboardData();
       onNotify?.('success', '已删除该条计时记录。');
@@ -634,42 +812,42 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   };
 
   const activeSession = studySession.session;
-  const finishedTodaySessions = useMemo(
-    () => todaySessions.filter((s) => s.status === 'completed' || s.status === 'aborted'),
-    [todaySessions]
+  const finishedSelectedSessions = useMemo(
+    () => selectedSessions.filter((s) => s.status === 'completed' || s.status === 'aborted'),
+    [selectedSessions]
   );
 
   return (
     <div className="space-y-5">
       {/* Top 4-KPI Summary Strip (Real DB stats only, tabular numerals) */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4" aria-label="今日学习概览">
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4" aria-label="学习概览">
         <div className="academic-card rounded-2xl p-4 space-y-1">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-            <span>今日有效学习</span>
+            <span>{selectedDateLabel}有效学习</span>
             <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
           </div>
           <div className="text-xl sm:text-2xl font-bold text-[var(--text-primary)] tabular-nums">
-            {formatMinutesHuman(Math.round(todayBreakdown.totalSeconds / 60))}
+            {formatMinutesHuman(Math.round(selectedBreakdown.totalSeconds / 60))}
           </div>
           <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
-            {todaySessions.length > 0
-              ? `今日共 ${todaySessions.length} 段专注记录`
-              : '尚未开始今日计时'}
+            {selectedSessions.length > 0
+              ? `${selectedDateLabel}共 ${selectedSessions.length} 段专注记录`
+              : `尚未记录${selectedDateLabel}计时`}
           </div>
         </div>
 
         <div className="academic-card rounded-2xl p-4 space-y-1">
           <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-            <span>今日任务完成</span>
+            <span>{selectedDateLabel}任务完成</span>
             <Target className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
           </div>
           <div className="text-xl sm:text-2xl font-bold text-[var(--text-primary)] tabular-nums">
             {completedTaskCount} / {tasks.length}
           </div>
           <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
-            {todayPlan
-              ? `计划目标 ${formatMinutesHuman(todayPlan.target_minutes)}`
-              : '尚未制定今日学习计划'}
+            {selectedPlan
+              ? `计划目标 ${formatMinutesHuman(selectedPlan.target_minutes)}`
+              : `尚未制定${selectedDateLabel}学习计划`}
           </div>
         </div>
 
@@ -827,7 +1005,27 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
               </div>
             )}
 
-            {timerPanelMode === 'manual' ? (
+            {!isTodaySelected ? (
+              <div className="academic-subtle rounded-xl p-4 space-y-2.5 text-center">
+                <Clock className="w-5 h-5 mx-auto text-[var(--text-muted)]" />
+                <div className="text-xs font-medium text-[var(--text-primary)]">
+                  仅今天可计时与补录
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                  当前正在查看{selectedDateLabel}（{selectedDate}）的学习日程与记录。
+                  {activeSession
+                    ? `今日计时（${activeSession.subject}）仍在后台进行中，切回今天即可继续操作。`
+                    : '如需开始番茄钟、专注计时或补录时长，请先切回今天。'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleSelectDate(todayDate)}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  切回今天（{todayDate}）
+                </button>
+              </div>
+            ) : timerPanelMode === 'manual' ? (
               <form onSubmit={handleSubmitManualSession} className="space-y-3.5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="space-y-1 block">
@@ -1085,29 +1283,31 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
             )}
           </section>
 
-          {/* Today's Time Allocation by Activity Type */}
+          {/* 选中日期的学习类型占比 */}
           <section className="academic-card rounded-2xl p-5 space-y-3.5">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">今日学习类型占比</h2>
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                {selectedDateLabel}学习类型占比
+              </h2>
               <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                {formatMinutesHuman(Math.round(todayBreakdown.totalSeconds / 60))}
+                {formatMinutesHuman(Math.round(selectedBreakdown.totalSeconds / 60))}
               </span>
             </div>
 
-            {todayBreakdown.totalSeconds === 0 ? (
+            {selectedBreakdown.totalSeconds === 0 ? (
               <div className="py-5 text-center space-y-1.5">
                 <Layers className="w-5 h-5 mx-auto text-[var(--text-muted)]" />
                 <p className="text-xs text-[var(--text-muted)]">
-                  今日尚无已计时的学习记录，开始一次计时后将自动统计听课/阅读、做题、复盘与模考占比。
+                  {selectedDateLabel}尚无已计时的学习记录，开始一次计时后将自动统计听课/阅读、做题、复盘与模考占比。
                 </p>
               </div>
             ) : (
               <div className="space-y-3">
                 <div className="h-2.5 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden flex">
                   {ACTIVITY_OPTIONS.map((opt) => {
-                    const sec = todayBreakdown.byType[opt.value] || 0;
+                    const sec = selectedBreakdown.byType[opt.value] || 0;
                     if (sec <= 0) return null;
-                    const pct = (sec / todayBreakdown.totalSeconds) * 100;
+                    const pct = (sec / selectedBreakdown.totalSeconds) * 100;
                     return (
                       <div
                         key={opt.value}
@@ -1121,11 +1321,11 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
 
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   {ACTIVITY_OPTIONS.map((opt) => {
-                    const sec = todayBreakdown.byType[opt.value] || 0;
+                    const sec = selectedBreakdown.byType[opt.value] || 0;
                     const mins = Math.round(sec / 60);
                     const pct =
-                      todayBreakdown.totalSeconds > 0
-                        ? Math.round((sec / todayBreakdown.totalSeconds) * 100)
+                      selectedBreakdown.totalSeconds > 0
+                        ? Math.round((sec / selectedBreakdown.totalSeconds) * 100)
                         : 0;
                     return (
                       <div
@@ -1150,27 +1350,158 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
 
         {/* Right Column */}
         <div className="lg:col-span-7 space-y-5">
-          {/* Today's Plan & Sub-tasks */}
+          {/* 往日逾期任务区（仅在今天视图且存在往日未完成任务时显示） */}
+          {isTodaySelected && overdueTasks.length > 0 && (
+            <section className="academic-card rounded-2xl p-4 sm:p-5 border-amber-300/80 dark:border-amber-700/60 space-y-3">
+              <button
+                type="button"
+                onClick={() => setOverdueExpanded((prev) => !prev)}
+                className="w-full flex items-center justify-between gap-3 text-left"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <CalendarClock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">
+                      往日逾期未完成任务（{overdueTasks.length} 项）
+                    </div>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      可将往日遗留任务顺延到今天继续执行，或直接标记完成 / 放弃
+                    </p>
+                  </div>
+                </div>
+                <span className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0">
+                  {overdueExpanded ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </span>
+              </button>
+
+              {overdueExpanded && (
+                <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
+                  {overdueTasks.map((entry) => {
+                    const busy = Boolean(overdueBusyIds[entry.task.id]);
+                    return (
+                      <div
+                        key={entry.task.id}
+                        className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-xs sm:text-sm font-medium text-[var(--text-primary)] break-words">
+                            {entry.task.title}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                            <span className="text-amber-700 dark:text-amber-300 font-medium">
+                              原日期 {entry.planDate}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{entry.task.subject}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{STUDY_UI_LABELS.taskStatus[entry.task.status]}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>预计 {entry.task.planned_minutes} 分钟</span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleCarryOverOverdueTask(entry)}
+                            className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--accent)]/50 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center gap-1 transition-colors disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {busy && <Loader2 className="w-3 h-3 animate-spin" />}
+                            顺延到今天
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleResolveOverdueTask(entry, 'completed')}
+                            className="min-h-[32px] px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-600 hover:text-white text-[11px] font-medium text-emerald-700 dark:text-emerald-300 transition-colors disabled:opacity-50 whitespace-nowrap"
+                          >
+                            完成
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleResolveOverdueTask(entry, 'skipped')}
+                            className="min-h-[32px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors disabled:opacity-50 whitespace-nowrap"
+                          >
+                            放弃
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 选中日期的学习计划与任务清单 */}
           <section className="academic-card rounded-2xl p-5 space-y-4">
+            {/* 昨天 / 今天 / 明天 日期切换条 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border-subtle)]">
+              <div
+                className="inline-flex items-center p-0.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]"
+                role="tablist"
+                aria-label="学习日程日期切换"
+              >
+                {[
+                  { key: yesterdayDate, label: '昨天' },
+                  { key: todayDate, label: '今天' },
+                  { key: tomorrowDate, label: '明天' },
+                ].map((opt) => {
+                  const active = selectedDate === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => handleSelectDate(opt.key)}
+                      className={`min-h-[32px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                        active
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)] tabular-nums">
+                <CalendarDays className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                <span>{selectedDate}</span>
+                {!isTodaySelected && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)]">
+                    {selectedDate < todayDate ? '昨日日程' : '明日规划'}
+                  </span>
+                )}
+              </div>
+            </div>
+
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="space-y-0.5 min-w-0">
                 <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
-                  <CalendarDays className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-                  <span className="tabular-nums">{todayDate}</span>
-                  {todayPlan && (
+                  <span className="tabular-nums">{selectedDate}</span>
+                  {selectedPlan && (
                     <>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">
-                        目标 {formatMinutesHuman(todayPlan.target_minutes)}
+                        目标 {formatMinutesHuman(selectedPlan.target_minutes)}
                       </span>
                     </>
                   )}
                 </div>
                 <h2 className="text-base font-semibold text-[var(--text-primary)] truncate">
-                  {todayPlan ? todayPlan.title : '今日学习计划与任务清单'}
+                  {selectedPlan ? selectedPlan.title : `${selectedDateLabel}学习计划与任务清单`}
                 </h2>
-                {todayPlan?.goal_summary && (
-                  <p className="text-xs text-[var(--text-secondary)]">{todayPlan.goal_summary}</p>
+                {selectedPlan?.goal_summary && (
+                  <p className="text-xs text-[var(--text-secondary)]">{selectedPlan.goal_summary}</p>
                 )}
               </div>
 
@@ -1179,7 +1510,11 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                 onClick={() => setEditingPlan((prev) => !prev)}
                 className="min-h-[36px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] transition-colors whitespace-nowrap shrink-0"
               >
-                {editingPlan ? '收起计划设置' : todayPlan ? '编辑今日目标' : '设置今日计划'}
+                {editingPlan
+                  ? '收起计划设置'
+                  : selectedPlan
+                  ? `编辑${selectedDateLabel}目标`
+                  : `设置${selectedDateLabel}计划`}
               </button>
             </div>
 
@@ -1213,7 +1548,9 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                 </div>
 
                 <label className="space-y-1 block">
-                  <span className="text-[11px] text-[var(--text-secondary)]">今日核心目标（可选）</span>
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    {selectedDateLabel}核心目标（可选）
+                  </span>
                   <input
                     type="text"
                     value={planGoalInput}
@@ -1238,7 +1575,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                     className="min-h-[36px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
                   >
                     {planBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    {todayPlan ? '保存计划修改' : '创建今日计划'}
+                    {selectedPlan ? '保存计划修改' : `创建${selectedDateLabel}计划`}
                   </button>
                 </div>
               </form>
@@ -1311,16 +1648,18 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
             {loadingData ? (
               <div className="py-6 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
                 <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
-                <span>正在加载今日任务清单...</span>
+                <span>正在加载{selectedDateLabel}任务清单...</span>
               </div>
             ) : tasks.length === 0 ? (
               <div className="py-7 text-center border-t border-[var(--border-subtle)] space-y-2">
                 <BookOpen className="w-5 h-5 mx-auto text-[var(--text-muted)]" />
                 <div className="text-xs font-medium text-[var(--text-secondary)]">
-                  {todayPlan ? '今日计划还没有拆分子任务' : '今天还没有创建学习计划与任务'}
+                  {selectedPlan
+                    ? `${selectedDateLabel}计划还没有拆分子任务`
+                    : `${selectedDateLabel}还没有创建学习计划与任务`}
                 </div>
                 <p className="text-[11px] text-[var(--text-muted)] max-w-md mx-auto">
-                  直接在上方输入任务并点击「添加」，系统会自动为你创建今日学习计划并记录每项任务的预计与实际专注时长。
+                  直接在上方输入任务并点击「添加」，系统会自动为你创建{selectedDateLabel}学习计划并记录每项任务的预计与实际专注时长。
                 </p>
               </div>
             ) : (
@@ -1328,7 +1667,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                 {tasks.map((task) => {
                   const busy = Boolean(taskBusyIds[task.id]);
                   const isDone = task.status === 'completed';
-                  const isRunningThisTask = activeSession?.task_id === task.id;
+                  const isRunningThisTask = isTodaySelected && activeSession?.task_id === task.id;
                   return (
                     <div
                       key={task.id}
@@ -1410,10 +1749,16 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                         {!isDone && !isRunningThisTask && (
                           <button
                             type="button"
-                            disabled={Boolean(activeSession) || Boolean(studySession.actionBusy)}
+                            disabled={
+                              !isTodaySelected ||
+                              Boolean(activeSession) ||
+                              Boolean(studySession.actionBusy)
+                            }
                             onClick={() => void handleStartTaskTimer(task)}
                             title={
-                              activeSession
+                              !isTodaySelected
+                                ? '仅今天可计时'
+                                : activeSession
                                 ? '请先结束当前进行中的计时'
                                 : '围绕该任务开始专注计时'
                             }
@@ -1524,16 +1869,16 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
               </div>
             )}
 
-            {/* Today's Completed / Manual / Aborted Session History */}
-            {finishedTodaySessions.length > 0 && (
+            {/* 选中日期的已完成 / 补录 / 中止学习时段列表 */}
+            {finishedSelectedSessions.length > 0 && (
               <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
                 <div className="text-xs font-medium text-[var(--text-secondary)]">
-                  今日已记录学习时段（{finishedTodaySessions.length} 条）
+                  {selectedDateLabel}已记录学习时段（{finishedSelectedSessions.length} 条）
                 </div>
                 <div className="divide-y divide-[var(--border-subtle)]">
-                  {(showAllTodaySessions
-                    ? finishedTodaySessions
-                    : finishedTodaySessions.slice(0, 6)
+                  {(showAllSelectedSessions
+                    ? finishedSelectedSessions
+                    : finishedSelectedSessions.slice(0, 6)
                   ).map((sess) => {
                     const mins = Math.round((Number(sess.accumulated_seconds) || 0) / 60);
                     const isManual =
@@ -1609,15 +1954,15 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                     );
                   })}
                 </div>
-                {finishedTodaySessions.length > 6 && (
+                {finishedSelectedSessions.length > 6 && (
                   <button
                     type="button"
-                    onClick={() => setShowAllTodaySessions((v) => !v)}
+                    onClick={() => setShowAllSelectedSessions((v) => !v)}
                     className="w-full min-h-[36px] py-1.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent-text)] transition-colors"
                   >
-                    {showAllTodaySessions
+                    {showAllSelectedSessions
                       ? '收起部分记录'
-                      : `展开全部（共 ${finishedTodaySessions.length} 条）`}
+                      : `展开全部（共 ${finishedSelectedSessions.length} 条）`}
                   </button>
                 )}
               </div>

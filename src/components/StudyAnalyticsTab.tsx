@@ -11,8 +11,10 @@ import {
   ShieldAlert,
   Sparkles,
   Target,
+  TrendingUp,
 } from 'lucide-react';
 import {
+  fetchExamSubmissions,
   fetchStudyAnalytics,
   fetchStudyGoalConfig,
   generateStudyQualityAiReport,
@@ -21,6 +23,7 @@ import {
 import {
   DailyTrendPoint,
   ExamGoalConfig,
+  ExamSubmissionRecord,
   MasteryDimensionMetric,
   MasteryLabel,
   ProviderChoice,
@@ -67,6 +70,46 @@ function formatHoursMinutes(totalMin: number): string {
   return rem === 0 ? `${h} 小时` : `${h}h ${rem}m`;
 }
 
+// 格式化交卷时间为短日期 MM-DD
+function formatSubmissionShortDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso.length >= 10 ? iso.slice(5, 10) : iso;
+  }
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd}`;
+}
+
+// 计算单次交卷得分率（0~100，保留 1 位小数）
+function calcSubmissionScoreRate(sub: ExamSubmissionRecord): number {
+  if (sub.max_score > 0) {
+    const pct = (sub.total_score / sub.max_score) * 100;
+    return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+  }
+  if (typeof sub.accuracy_pct === 'number' && Number.isFinite(sub.accuracy_pct)) {
+    return Math.max(0, Math.min(100, Math.round(sub.accuracy_pct * 10) / 10));
+  }
+  return 0;
+}
+
+// 计算单次交卷展示用正确率（0~100，保留 1 位小数）
+function calcSubmissionAccuracyPct(sub: ExamSubmissionRecord): number {
+  if (typeof sub.accuracy_pct === 'number' && Number.isFinite(sub.accuracy_pct)) {
+    return Math.max(0, Math.min(100, Math.round(sub.accuracy_pct * 10) / 10));
+  }
+  if (sub.total_questions > 0) {
+    const pct = (sub.correct_count / sub.total_questions) * 100;
+    return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+  }
+  return calcSubmissionScoreRate(sub);
+}
+
+// 规范化分数显示，避免浮点尾数
+function formatSubmissionScore(val: number): string {
+  return String(Math.round(val * 100) / 100);
+}
+
 export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
   token,
   subjects,
@@ -95,6 +138,13 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
   const [adoptingDraft, setAdoptingDraft] = useState(false);
   const [adoptedPlanDate, setAdoptedPlanDate] = useState<string | null>(null);
   const [hoveredDay, setHoveredDay] = useState<DailyTrendPoint | null>(null);
+
+  // 模考交卷成绩单记录与分科曲线筛选状态
+  const [submissions, setSubmissions] = useState<ExamSubmissionRecord[]>([]);
+  const [submissionsLoading, setSubmissionsLoading] = useState(true);
+  const [submissionsError, setSubmissionsError] = useState('');
+  const [selectedSubmissionSubject, setSelectedSubmissionSubject] = useState<string>('all');
+  const [activeSubmissionId, setActiveSubmissionId] = useState<string | null>(null);
 
   const checkSchemaError = useCallback(
     (err: unknown): boolean => {
@@ -131,6 +181,25 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
   useEffect(() => {
     void loadData();
   }, [loadData, externalGoalVersion]);
+
+  // 拉取模考交卷成绩单列表（用于分科成绩曲线）
+  const loadSubmissions = useCallback(async () => {
+    if (!token) return;
+    setSubmissionsLoading(true);
+    setSubmissionsError('');
+    try {
+      const res = await fetchExamSubmissions(token, { limit: 50 });
+      setSubmissions(Array.isArray(res?.submissions) ? res.submissions : []);
+    } catch (err) {
+      setSubmissionsError(err instanceof Error ? err.message : '加载模考成绩单失败');
+    } finally {
+      setSubmissionsLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void loadSubmissions();
+  }, [loadSubmissions]);
 
   const handleGenerateAiReport = async () => {
     setGeneratingReport(true);
@@ -217,6 +286,354 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
     return [dims.understanding, dims.application, dims.stability];
   }, [dims]);
 
+  // 汇总模考成绩曲线的可选科目列表（合并启用的科目配置与历史成绩单中的科目）
+  const submissionSubjectOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const s of subjects) {
+      if (s.enabled && s.name && !seen.has(s.name)) {
+        seen.add(s.name);
+        list.push(s.name);
+      }
+    }
+    for (const item of submissions) {
+      if (item.subject && !seen.has(item.subject)) {
+        seen.add(item.subject);
+        list.push(item.subject);
+      }
+    }
+    return list;
+  }, [subjects, submissions]);
+
+  // 按科目筛选并计算折线图数据点（时间升序）与最近交卷列表（时间降序）
+  const { chartPoints, recentSubmissions } = useMemo(() => {
+    const filtered =
+      selectedSubmissionSubject === 'all'
+        ? submissions
+        : submissions.filter((item) => item.subject === selectedSubmissionSubject);
+
+    const asc = [...filtered].sort(
+      (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+    );
+    const desc = [...asc].reverse();
+
+    const svgWidth = 640;
+    const svgHeight = 220;
+    const padLeft = 44;
+    const padRight = 44;
+    const padTop = 28;
+    const padBottom = 34;
+    const plotWidth = svgWidth - padLeft - padRight;
+    const plotHeight = svgHeight - padTop - padBottom;
+
+    const points = asc.map((sub, idx) => {
+      const rate = calcSubmissionScoreRate(sub);
+      const accuracy = calcSubmissionAccuracyPct(sub);
+      const x =
+        asc.length === 1
+          ? padLeft + plotWidth / 2
+          : padLeft + (idx / (asc.length - 1)) * plotWidth;
+      const y = padTop + ((100 - rate) / 100) * plotHeight;
+      return {
+        sub,
+        x,
+        y,
+        rate,
+        accuracy,
+        dateLabel: formatSubmissionShortDate(sub.created_at),
+      };
+    });
+
+    return {
+      chartPoints: points,
+      recentSubmissions: desc.slice(0, 8),
+    };
+  }, [submissions, selectedSubmissionSubject]);
+
+  const latestChartPoint =
+    chartPoints.length > 0 ? chartPoints[chartPoints.length - 1] : null;
+  const focusedChartPoint =
+    chartPoints.find((p) => p.sub.id === activeSubmissionId) || latestChartPoint;
+
+  // 模考成绩曲线卡片（独立于督学计时数据，避免无计时记录时无法查看成绩单曲线）
+  const examScoreCurveSection = (
+    <section className="academic-card rounded-2xl p-5 space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="w-4 h-4 text-[var(--accent-text)]" />
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              模考成绩曲线
+            </h3>
+          </div>
+          <p className="text-xs text-[var(--text-secondary)]">
+            按交卷时间追踪各科得分率变化（0% ~ 100%），点击或悬停节点可查看当次明细。
+          </p>
+        </div>
+
+        {/* 顶部科目筛选 */}
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSubmissionSubject('all');
+              setActiveSubmissionId(null);
+            }}
+            className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-lg whitespace-nowrap transition-colors ${
+              selectedSubmissionSubject === 'all'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            全部
+          </button>
+          {submissionSubjectOptions.map((subjectName) => (
+            <button
+              key={subjectName}
+              type="button"
+              onClick={() => {
+                setSelectedSubmissionSubject(subjectName);
+                setActiveSubmissionId(null);
+              }}
+              className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-lg whitespace-nowrap transition-colors ${
+                selectedSubmissionSubject === subjectName
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {subjectName}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {submissionsError && (
+        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-between gap-3 text-xs text-rose-600 dark:text-rose-300">
+          <span>{submissionsError}</span>
+          <button
+            type="button"
+            onClick={() => void loadSubmissions()}
+            className="px-2.5 py-1 rounded-lg border border-rose-500/30 hover:bg-rose-500/10 whitespace-nowrap"
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {submissionsLoading && submissions.length === 0 ? (
+        <div className="h-44 rounded-xl bg-[var(--bg-subtle)] animate-pulse" />
+      ) : submissions.length === 0 ? (
+        <div className="py-8 px-4 text-center rounded-xl academic-subtle">
+          <p className="text-xs text-[var(--text-secondary)]">
+            还没有交卷成绩单，去批改页交卷归档后这里会出现成绩曲线
+          </p>
+        </div>
+      ) : chartPoints.length === 0 ? (
+        <div className="py-8 px-4 text-center rounded-xl academic-subtle">
+          <p className="text-xs text-[var(--text-secondary)]">
+            当前科目暂无交卷成绩单，可切换「全部」查看或在批改页归档该科成绩单。
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {/* 当前选中/最新一次交卷摘要栏 */}
+          {focusedChartPoint && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--text-secondary)] tabular-nums">
+                共 {chartPoints.length} 次归档成绩单
+                {selectedSubmissionSubject !== 'all' ? `（${selectedSubmissionSubject}）` : ''}
+              </span>
+              <span className="text-[var(--text-primary)] font-medium tabular-nums">
+                {focusedChartPoint.sub.id === latestChartPoint?.sub.id ? '最新一次：' : '选中记录：'}
+                {focusedChartPoint.dateLabel} · {focusedChartPoint.sub.subject} ·{' '}
+                {formatSubmissionScore(focusedChartPoint.sub.total_score)} /{' '}
+                {formatSubmissionScore(focusedChartPoint.sub.max_score)} 分（得分率{' '}
+                <span className="text-[var(--accent-text)] font-semibold">
+                  {focusedChartPoint.rate}%
+                </span>
+                ）
+              </span>
+            </div>
+          )}
+
+          {/* 纯内联 SVG 得分率折线图 */}
+          <div className="rounded-xl academic-subtle p-3 overflow-x-auto">
+            <svg
+              viewBox="0 0 640 220"
+              role="img"
+              aria-label="模考得分率折线图"
+              className="w-full min-w-[360px] h-auto block select-none"
+            >
+              {/* Y 轴水平参考线与刻度（0 / 25 / 50 / 75 / 100） */}
+              {[0, 25, 50, 75, 100].map((tick) => {
+                const y = 28 + ((100 - tick) / 100) * 158;
+                return (
+                  <g key={tick}>
+                    <line
+                      x1={44}
+                      y1={y}
+                      x2={596}
+                      y2={y}
+                      stroke="var(--border-subtle)"
+                      strokeWidth={1}
+                      strokeDasharray={tick === 0 ? undefined : '3 4'}
+                    />
+                    <text
+                      x={36}
+                      y={y + 4}
+                      textAnchor="end"
+                      fontSize={10}
+                      fill="var(--text-muted)"
+                    >
+                      {tick}%
+                    </text>
+                  </g>
+                );
+              })}
+
+              {/* 折线下方柔和面积填充（多点时绘制） */}
+              {chartPoints.length > 1 && (
+                <path
+                  d={`M ${chartPoints[0].x.toFixed(1)},186 ${chartPoints
+                    .map((p) => `L ${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+                    .join(' ')} L ${chartPoints[chartPoints.length - 1].x.toFixed(1)},186 Z`}
+                  fill="var(--accent)"
+                  fillOpacity={0.1}
+                />
+              )}
+
+              {/* 得分率折线（多点时绘制） */}
+              {chartPoints.length > 1 && (
+                <polyline
+                  fill="none"
+                  stroke="var(--accent)"
+                  strokeWidth={2.5}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  points={chartPoints
+                    .map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+                    .join(' ')}
+                />
+              )}
+
+              {/* 数据节点与 X 轴日期刻度 */}
+              {chartPoints.map((pt, idx) => {
+                const isLatest = idx === chartPoints.length - 1;
+                const isFocused = focusedChartPoint?.sub.id === pt.sub.id;
+                const labelStep =
+                  chartPoints.length <= 8 ? 1 : Math.ceil(chartPoints.length / 6);
+                const showDateTick =
+                  idx === 0 || isLatest || idx % labelStep === 0;
+                const latestLabelY = pt.y < 52 ? pt.y + 18 : pt.y - 12;
+
+                return (
+                  <g
+                    key={pt.sub.id}
+                    className="cursor-pointer"
+                    onMouseEnter={() => setActiveSubmissionId(pt.sub.id)}
+                    onClick={() => setActiveSubmissionId(pt.sub.id)}
+                  >
+                    <title>
+                      {`${pt.dateLabel} · ${pt.sub.subject} · ${formatSubmissionScore(
+                        pt.sub.total_score
+                      )}/${formatSubmissionScore(pt.sub.max_score)} 分 · 得分率 ${pt.rate}%`}
+                    </title>
+                    {/* 透明大热区便于点击与悬停 */}
+                    <circle cx={pt.x} cy={pt.y} r={12} fill="transparent" />
+                    <circle
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={isLatest || isFocused ? 5.5 : 4}
+                      fill={isLatest || isFocused ? 'var(--accent)' : 'var(--bg-surface)'}
+                      stroke={isLatest || isFocused ? 'var(--bg-surface)' : 'var(--accent)'}
+                      strokeWidth={2.2}
+                    />
+                    {/* 标注最新一次分数 */}
+                    {isLatest && (
+                      <text
+                        x={pt.x}
+                        y={latestLabelY}
+                        textAnchor={
+                          chartPoints.length > 1 ? 'end' : 'middle'
+                        }
+                        dx={chartPoints.length > 1 ? 4 : 0}
+                        fontSize={11}
+                        fontWeight={700}
+                        fill="var(--accent-text)"
+                      >
+                        {pt.rate}%
+                      </text>
+                    )}
+                    {showDateTick && (
+                      <text
+                        x={pt.x}
+                        y={206}
+                        textAnchor="middle"
+                        fontSize={10}
+                        fill="var(--text-muted)"
+                      >
+                        {pt.dateLabel}
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          {/* 最近交卷记录明细列表 */}
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[var(--text-secondary)]">
+              最近交卷记录（共展示 {recentSubmissions.length} 条）
+            </div>
+            <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
+              {recentSubmissions.map((sub) => {
+                const accuracy = calcSubmissionAccuracyPct(sub);
+                const isSelected = focusedChartPoint?.sub.id === sub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setActiveSubmissionId(sub.id)}
+                    className={`w-full py-2.5 px-2 text-left flex flex-wrap items-center justify-between gap-2 text-xs rounded-lg transition-colors ${
+                      isSelected
+                        ? 'bg-[var(--accent-soft)]/60'
+                        : 'hover:bg-[var(--bg-hover)]/60'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                        {formatSubmissionShortDate(sub.created_at)}
+                      </span>
+                      <span aria-hidden="true" className="text-[var(--text-muted)]">
+                        ·
+                      </span>
+                      <span className="font-medium text-[var(--text-primary)] truncate">
+                        {sub.subject}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono tabular-nums shrink-0">
+                      <span className="text-[var(--text-primary)] font-semibold">
+                        {formatSubmissionScore(sub.total_score)} /{' '}
+                        {formatSubmissionScore(sub.max_score)} 分
+                      </span>
+                      <span aria-hidden="true" className="text-[var(--text-muted)]">
+                        ·
+                      </span>
+                      <span className="text-[var(--accent-text)]">
+                        正确率 {accuracy}%
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+
   return (
     <div className="space-y-6">
       {/* Top Control & Breadcrumb Bar */}
@@ -280,11 +697,14 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
 
           <button
             type="button"
-            onClick={() => void loadData()}
-            disabled={loading}
+            onClick={() => {
+              void loadData();
+              void loadSubmissions();
+            }}
+            disabled={loading || submissionsLoading}
             className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-secondary)] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading || submissionsLoading ? 'animate-spin' : ''}`} />
             刷新
           </button>
 
@@ -339,37 +759,40 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
           <div className="h-44 rounded-xl bg-[var(--bg-subtle)] animate-pulse" />
         </div>
       ) : !analytics || !hasAnyData ? (
-        <section className="academic-card rounded-2xl p-8 sm:p-10 text-center space-y-4">
-          <BarChart3 className="w-8 h-8 mx-auto text-[var(--accent-text)]" />
-          <div className="space-y-1.5 max-w-lg mx-auto">
-            <h3 className="text-base font-semibold text-[var(--text-primary)]">
-              当前统计周期内暂无学习行为数据
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              为保证诊断客观准确，系统不会在无数据情况下虚构学习时长、趋势或三维掌握度。请先在「督学站」记录或补录专注学习时长、在「今日复习」完成一道题的客观核验，或写下今日闭卷复盘。
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
-            {onGoToDashboard && (
-              <button
-                type="button"
-                onClick={onGoToDashboard}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold whitespace-nowrap"
-              >
-                前往督学站计时 / 补录
-              </button>
-            )}
-            {onGoToReviewQueue && (
-              <button
-                type="button"
-                onClick={onGoToReviewQueue}
-                className="min-h-[40px] px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] whitespace-nowrap"
-              >
-                前往今日复习队列
-              </button>
-            )}
-          </div>
-        </section>
+        <>
+          <section className="academic-card rounded-2xl p-8 sm:p-10 text-center space-y-4">
+            <BarChart3 className="w-8 h-8 mx-auto text-[var(--accent-text)]" />
+            <div className="space-y-1.5 max-w-lg mx-auto">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                当前统计周期内暂无学习行为数据
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                为保证诊断客观准确，系统不会在无数据情况下虚构学习时长、趋势或三维掌握度。请先在「督学站」记录或补录专注学习时长、在「今日复习」完成一道题的客观核验，或写下今日闭卷复盘。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+              {onGoToDashboard && (
+                <button
+                  type="button"
+                  onClick={onGoToDashboard}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  前往督学站计时 / 补录
+                </button>
+              )}
+              {onGoToReviewQueue && (
+                <button
+                  type="button"
+                  onClick={onGoToReviewQueue}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] whitespace-nowrap"
+                >
+                  前往今日复习队列
+                </button>
+              )}
+            </div>
+          </section>
+          {examScoreCurveSection}
+        </>
       ) : (
         <>
           {/* 4-Column KPI Strip */}
@@ -679,6 +1102,9 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
               )}
             </div>
           </section>
+
+          {/* 模考分科成绩曲线 */}
+          {examScoreCurveSection}
 
           {/* Three-Dimensional Mastery Breakdown */}
           <section className="academic-card rounded-2xl p-5 space-y-4">

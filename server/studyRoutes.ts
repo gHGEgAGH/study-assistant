@@ -1,7 +1,12 @@
 import type { Express, RequestHandler, Response } from 'express';
 import { getAdminSupabase, requireAuth, AuthenticatedRequest } from './supabase.ts';
 import { normalizeSubjectName } from '../src/lib/subjects.ts';
-import { generateJson, getLlmCapabilities, ProviderChoice } from './llm.ts';
+import {
+  generateJson,
+  generateJsonWithVision,
+  getLlmCapabilities,
+  ProviderChoice,
+} from './llm.ts';
 import {
   recomputeScheduleState,
   toChinaMidnightIso8601,
@@ -17,6 +22,129 @@ import {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const ALLOWED_VERIFY_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
+const MAX_VERIFY_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+interface VerifyAnswerLlmOutput {
+  objective_score?: number;
+  is_correct?: boolean;
+  feedback?: string;
+}
+
+/**
+ * 校验并标准化客观核验上传的手写作答图片（兼容纯 base64 与 Data URL）。
+ */
+function parseVerifyImagePayload(
+  rawBase64: unknown,
+  rawMimeType: unknown
+):
+  | { ok: true; image: { base64Data: string; mimeType: string } | null }
+  | { ok: false; status: number; error: string } {
+  if (rawBase64 === undefined || rawBase64 === null || rawBase64 === '') {
+    return { ok: true, image: null };
+  }
+  if (typeof rawBase64 !== 'string') {
+    return { ok: false, status: 400, error: '手写作答图片格式无效。' };
+  }
+
+  let trimmed = rawBase64.trim();
+  if (!trimmed) {
+    return { ok: true, image: null };
+  }
+
+  let dataUrlMime = '';
+  if (trimmed.startsWith('data:')) {
+    const match = trimmed.match(/^data:([^;,]+);base64,([\s\S]*)$/i);
+    if (!match) {
+      return {
+        ok: false,
+        status: 400,
+        error: '作答图片 Data URL 格式无效，仅支持 base64 编码图片。',
+      };
+    }
+    dataUrlMime = match[1].trim().toLowerCase();
+    trimmed = match[2].trim();
+  }
+
+  const paramMime =
+    typeof rawMimeType === 'string'
+      ? rawMimeType.split(';')[0].trim().toLowerCase()
+      : '';
+  const resolvedMime = dataUrlMime || paramMime || 'image/jpeg';
+
+  if (!ALLOWED_VERIFY_IMAGE_MIMES.has(resolvedMime)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `不支持的作答图片格式（${resolvedMime}），仅允许 png / jpeg / webp / gif。`,
+    };
+  }
+
+  const cleanBase64 = trimmed.replace(/\s+/g, '');
+  if (!cleanBase64) {
+    return { ok: false, status: 400, error: '作答图片内容为空。' };
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleanBase64) || cleanBase64.length % 4 === 1) {
+    return { ok: false, status: 400, error: '作答图片 base64 编码格式无效。' };
+  }
+
+  let padding = 0;
+  if (cleanBase64.endsWith('==')) padding = 2;
+  else if (cleanBase64.endsWith('=')) padding = 1;
+  const decodedBytes = Math.max(0, Math.floor((cleanBase64.length * 3) / 4) - padding);
+  if (decodedBytes > MAX_VERIFY_IMAGE_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: '作答图片体积超过上限（最大 10MB），请压缩或裁切后再提交。',
+    };
+  }
+
+  return {
+    ok: true,
+    image: {
+      base64Data: cleanBase64,
+      mimeType: resolvedMime === 'image/jpg' ? 'image/jpeg' : resolvedMime,
+    },
+  };
+}
+
+/**
+ * 复用客观核验评分结果规整与区间钳制逻辑（文本核验与拍照手写核验共用）。
+ */
+function normalizeVerifyAnswerResult(
+  data: VerifyAnswerLlmOutput | undefined,
+  maxScore: number,
+  usedProvider: string
+) {
+  const rawScore = Number(data?.objective_score);
+  const clampedScore = Number.isFinite(rawScore)
+    ? Math.round(Math.max(0, Math.min(maxScore, rawScore)) * 10) / 10
+    : data?.is_correct
+    ? maxScore
+    : 0;
+  const isCorrect =
+    typeof data?.is_correct === 'boolean'
+      ? data.is_correct && clampedScore / maxScore >= 0.6
+      : clampedScore / maxScore >= 0.8;
+
+  return {
+    objective_score: clampedScore,
+    objective_max_score: maxScore,
+    is_correct: isCorrect,
+    feedback:
+      String(data?.feedback || '').trim() ||
+      (isCorrect ? '客观作答核验通过。' : '核心步骤或结论存在偏差，建议重新巩固。'),
+    usedProvider,
+  };
+}
 
 const STUDY_TABLES = [
   'study_plans',
@@ -155,6 +283,110 @@ export async function safeEnqueueReviewSchedule(params: {
       '[safeEnqueueReviewSchedule] ignored error:',
       err instanceof Error ? err.message : String(err)
     );
+  }
+}
+
+const REVIEW_SCHEDULE_SELECT =
+  '*, wrong_questions(id, subject, unit_tag, error_reason, mastery_status, questions(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)';
+
+/**
+ * 确定性重算一条复习调度记录并持久化到 review_schedule 表（供复习提交与串讲验收共用）
+ */
+export async function recomputeAndPersistSchedule(
+  admin: ReturnType<typeof getAdminSupabase>,
+  userId: string,
+  scheduleId: string
+): Promise<Record<string, unknown> | null> {
+  const [{ data: schedRow, error: sErr }, { data: attemptRows, error: aErr }] =
+    await Promise.all([
+      admin
+        .from('review_schedule')
+        .select('*')
+        .eq('id', scheduleId)
+        .eq('user_id', userId)
+        .maybeSingle(),
+      admin
+        .from('review_attempts')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('schedule_id', scheduleId)
+        .order('answered_at', { ascending: true })
+        .order('created_at', { ascending: true }),
+    ]);
+
+  if (sErr) throw sErr;
+  if (aErr) throw aErr;
+  if (!schedRow) return null;
+
+  const computed = recomputeScheduleState(
+    {
+      status: schedRow.status,
+      schedule_epoch_at: schedRow.schedule_epoch_at,
+    },
+    (attemptRows || []) as SchedulerAttemptInput[],
+    new Date()
+  );
+
+  const { data: updated, error: upErr } = await admin
+    .from('review_schedule')
+    .update({
+      step_index: computed.step_index,
+      interval_days: computed.interval_days,
+      due_date: computed.due_date,
+      consecutive_correct: computed.consecutive_correct,
+      repeat_error_count: computed.repeat_error_count,
+      last_reviewed_at: computed.last_reviewed_at,
+      status: computed.status,
+      understanding_score: computed.understanding_score,
+      application_score: computed.application_score,
+      stability_score: computed.stability_score,
+      overall_mastery: computed.overall_mastery,
+      mastery_label: computed.mastery_label,
+    })
+    .eq('id', scheduleId)
+    .eq('user_id', userId)
+    .select(REVIEW_SCHEDULE_SELECT)
+    .single();
+
+  if (upErr) throw upErr;
+  return {
+    ...updated,
+    next_review_at_iso: computed.next_review_at_iso,
+  };
+}
+
+/**
+ * 复习调度结业（status = 'completed'）时，反向将关联错题本记录置为「已掌握」（失败仅警告不抛错）
+ */
+export async function syncCompletedScheduleToWrongQuestion(
+  admin: ReturnType<typeof getAdminSupabase>,
+  userId: string,
+  schedule: Record<string, unknown> | null | undefined,
+  logPrefix = '[study/review-schedule]'
+): Promise<boolean> {
+  if (!schedule || schedule.status !== 'completed') return false;
+  const wrongQuestionId =
+    typeof schedule.wrong_question_id === 'string' ? schedule.wrong_question_id.trim() : '';
+  if (!wrongQuestionId || !UUID_REGEX.test(wrongQuestionId)) return false;
+
+  try {
+    const { error } = await admin
+      .from('wrong_questions')
+      .update({ mastery_status: '已掌握' })
+      .eq('id', wrongQuestionId)
+      .eq('user_id', userId)
+      .neq('mastery_status', '已掌握');
+    if (error) {
+      console.warn(`${logPrefix} 结业同步错题掌握状态失败:`, error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(
+      `${logPrefix} 结业同步错题掌握状态异常:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
   }
 }
 
@@ -576,6 +808,7 @@ export function registerStudyRoutes(
       }
 
       const {
+        plan_id,
         subject,
         title,
         task_type,
@@ -587,7 +820,29 @@ export function registerStudyRoutes(
         notes,
       } = (req.body || {}) as Record<string, unknown>;
 
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
       const updates: Record<string, unknown> = {};
+      if (plan_id !== undefined) {
+        const cleanPlanId = typeof plan_id === 'string' ? plan_id.trim() : '';
+        if (!UUID_REGEX.test(cleanPlanId)) {
+          res.status(400).json({ error: '无效的目标计划 ID。' });
+          return;
+        }
+        // 校验目标学习计划存在且属于当前用户
+        const { data: targetPlan, error: planErr } = await admin
+          .from('study_plans')
+          .select('id')
+          .eq('id', cleanPlanId)
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (planErr) throw planErr;
+        if (!targetPlan) {
+          res.status(404).json({ error: '目标学习计划不存在或无权关联。' });
+          return;
+        }
+        updates.plan_id = cleanPlanId;
+      }
       if (subject !== undefined) {
         const cleanSubj = normalizeSubjectName(subject);
         if (!cleanSubj) {
@@ -651,12 +906,11 @@ export function registerStudyRoutes(
         return;
       }
 
-      const admin = getAdminSupabase();
       const { data: task, error } = await admin
         .from('study_tasks')
         .update(updates)
         .eq('id', id)
-        .eq('user_id', req.authUser!.id)
+        .eq('user_id', userId)
         .select('*')
         .maybeSingle();
 
@@ -1830,72 +2084,6 @@ ${JSON.stringify(factSummary, null, 2)}
   // ---------------------------------------------------------------------------
   // Review Schedule & Immutable Attempts (with Deterministic Scheduler)
   // ---------------------------------------------------------------------------
-  const REVIEW_SCHEDULE_SELECT =
-    '*, wrong_questions(id, subject, unit_tag, error_reason, mastery_status, questions(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)';
-
-  async function recomputeAndPersistSchedule(
-    admin: ReturnType<typeof getAdminSupabase>,
-    userId: string,
-    scheduleId: string
-  ): Promise<Record<string, unknown> | null> {
-    const [{ data: schedRow, error: sErr }, { data: attemptRows, error: aErr }] =
-      await Promise.all([
-        admin
-          .from('review_schedule')
-          .select('*')
-          .eq('id', scheduleId)
-          .eq('user_id', userId)
-          .maybeSingle(),
-        admin
-          .from('review_attempts')
-          .select('*')
-          .eq('user_id', userId)
-          .eq('schedule_id', scheduleId)
-          .order('answered_at', { ascending: true })
-          .order('created_at', { ascending: true }),
-      ]);
-
-    if (sErr) throw sErr;
-    if (aErr) throw aErr;
-    if (!schedRow) return null;
-
-    const computed = recomputeScheduleState(
-      {
-        status: schedRow.status,
-        schedule_epoch_at: schedRow.schedule_epoch_at,
-      },
-      (attemptRows || []) as SchedulerAttemptInput[],
-      new Date()
-    );
-
-    const { data: updated, error: upErr } = await admin
-      .from('review_schedule')
-      .update({
-        step_index: computed.step_index,
-        interval_days: computed.interval_days,
-        due_date: computed.due_date,
-        consecutive_correct: computed.consecutive_correct,
-        repeat_error_count: computed.repeat_error_count,
-        last_reviewed_at: computed.last_reviewed_at,
-        status: computed.status,
-        understanding_score: computed.understanding_score,
-        application_score: computed.application_score,
-        stability_score: computed.stability_score,
-        overall_mastery: computed.overall_mastery,
-        mastery_label: computed.mastery_label,
-      })
-      .eq('id', scheduleId)
-      .eq('user_id', userId)
-      .select(REVIEW_SCHEDULE_SELECT)
-      .single();
-
-    if (upErr) throw upErr;
-    return {
-      ...updated,
-      next_review_at_iso: computed.next_review_at_iso,
-    };
-  }
-
   app.get('/api/study/review-schedule', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const userId = req.authUser!.id;
@@ -2122,13 +2310,24 @@ ${JSON.stringify(factSummary, null, 2)}
           return;
         }
 
-        const { answer_text, provider } = (req.body || {}) as {
+        const { answer_text, provider, imageBase64, mimeType } = (req.body || {}) as {
           answer_text?: string;
           provider?: ProviderChoice;
+          imageBase64?: string;
+          mimeType?: string;
         };
         const cleanAnswerText = String(answer_text || '').trim();
-        if (!cleanAnswerText) {
-          res.status(400).json({ error: '请先输入你的客观作答或复述内容再核验。' });
+
+        const imageCheck = parseVerifyImagePayload(imageBase64, mimeType);
+        if (!imageCheck.ok) {
+          res.status(imageCheck.status).json({ error: imageCheck.error });
+          return;
+        }
+        const uploadedImage = imageCheck.image;
+
+        // 有附图时允许 answer_text 为空；无图时仍要求输入作答文本
+        if (!uploadedImage && !cleanAnswerText) {
+          res.status(400).json({ error: '请先输入你的客观作答或复述内容，或上传手写作答照片再核验。' });
           return;
         }
 
@@ -2161,8 +2360,9 @@ ${JSON.stringify(factSummary, null, 2)}
         const maxScore = Math.max(1, Math.min(100, Number(qRaw?.score_points) || 10));
         const stdAnswer = String(qRaw?.answer || '').trim();
 
-        // Single-letter MCQ deterministic verification without unnecessary LLM latency
+        // 确定性单选题快速核验：仅在无附图且作答为单字母选项时触发
         if (
+          !uploadedImage &&
           qRaw &&
           Array.isArray(qRaw.options_json) &&
           qRaw.options_json.length > 0 &&
@@ -2203,48 +2403,39 @@ ${JSON.stringify(factSummary, null, 2)}
   "feedback": "1~3句具体核验依据"
 }`;
 
+        // 根据是否附带手写作答照片构造学生作答部分，保留原有题目/薄弱点上下文模板
+        const studentAnswerSection = uploadedImage
+          ? cleanAnswerText
+            ? `学生作答见附图（手写过程），请仔细识别图片中的手写内容并对照标准答案严格评分。\n【学生文字补充】\n${cleanAnswerText}`
+            : '学生作答见附图（手写过程），请仔细识别图片中的手写内容并对照标准答案严格评分。'
+          : cleanAnswerText;
+
         const prompt = qRaw
           ? `【科目与考点】${sched.subject} · ${qRaw.knowledge_point || sched.knowledge_point}
 【题干】${qRaw.stem}
 【标准答案】${stdAnswer || '（暂无标准答案）'}
 【参考解析】${qRaw.analysis || '（暂无解析）'}
 【学生作答】
-${cleanAnswerText}`
+${studentAnswerSection}`
           : `【科目与薄弱知识点】${sched.subject} · ${wpRaw?.knowledge_point || sched.knowledge_point}
 【历史避坑要点】${wpRaw?.ai_summary || sched.source_title}
 【学生闭卷作答/复述】
-${cleanAnswerText}`;
+${studentAnswerSection}`;
 
-        const llmRes = await generateJson<{
-          objective_score?: number;
-          is_correct?: boolean;
-          feedback?: string;
-        }>({
-          systemInstruction,
-          prompt,
-          provider: provider || 'auto',
-        });
+        const llmRes = uploadedImage
+          ? await generateJsonWithVision<VerifyAnswerLlmOutput>({
+              systemInstruction,
+              prompt,
+              images: [uploadedImage],
+              provider: provider || 'auto',
+            })
+          : await generateJson<VerifyAnswerLlmOutput>({
+              systemInstruction,
+              prompt,
+              provider: provider || 'auto',
+            });
 
-        const rawScore = Number(llmRes.data?.objective_score);
-        const clampedScore = Number.isFinite(rawScore)
-          ? Math.round(Math.max(0, Math.min(maxScore, rawScore)) * 10) / 10
-          : llmRes.data?.is_correct
-          ? maxScore
-          : 0;
-        const isCorrect =
-          typeof llmRes.data?.is_correct === 'boolean'
-            ? llmRes.data.is_correct && clampedScore / maxScore >= 0.6
-            : clampedScore / maxScore >= 0.8;
-
-        res.json({
-          objective_score: clampedScore,
-          objective_max_score: maxScore,
-          is_correct: isCorrect,
-          feedback:
-            String(llmRes.data?.feedback || '').trim() ||
-            (isCorrect ? '客观作答核验通过。' : '核心步骤或结论存在偏差，建议重新巩固。'),
-          usedProvider: llmRes.usedProvider,
-        });
+        res.json(normalizeVerifyAnswerResult(llmRes.data, maxScore, llmRes.usedProvider));
       } catch (err) {
         handleStudyError(res, err, '客观核验作答失败');
       }
@@ -2450,7 +2641,8 @@ ${cleanAnswerText}`;
       if (error) throw error;
 
       const isIdempotent = Boolean(data?.idempotent);
-      let nextSchedule = data?.schedule || null;
+      let nextSchedule: Record<string, unknown> | null =
+        (data?.schedule as Record<string, unknown> | null) || null;
       if (!isIdempotent) {
         const deterministicSchedule = await recomputeAndPersistSchedule(
           admin,
@@ -2464,6 +2656,29 @@ ${cleanAnswerText}`;
         nextSchedule = {
           ...nextSchedule,
           next_review_at_iso: toChinaMidnightIso8601(String(nextSchedule.due_date)),
+        };
+      }
+
+      // 复习调度达到结业（completed）时，反向同步关联错题本状态为「已掌握」
+      const syncedWrong = await syncCompletedScheduleToWrongQuestion(
+        admin,
+        req.authUser!.id,
+        nextSchedule,
+        '[study/review-attempts]'
+      );
+      if (
+        syncedWrong &&
+        nextSchedule &&
+        nextSchedule.wrong_questions &&
+        typeof nextSchedule.wrong_questions === 'object' &&
+        !Array.isArray(nextSchedule.wrong_questions)
+      ) {
+        nextSchedule = {
+          ...nextSchedule,
+          wrong_questions: {
+            ...(nextSchedule.wrong_questions as Record<string, unknown>),
+            mastery_status: '已掌握',
+          },
         };
       }
 
@@ -2532,7 +2747,8 @@ ${cleanAnswerText}`;
       if (error) throw error;
 
       const isIdempotent = Boolean(data?.idempotent);
-      let nextSchedule = data?.schedule || null;
+      let nextSchedule: Record<string, unknown> | null =
+        (data?.schedule as Record<string, unknown> | null) || null;
       const schedId = data?.attempt?.schedule_id || nextSchedule?.id;
       if (!isIdempotent && typeof schedId === 'string' && UUID_REGEX.test(schedId)) {
         const deterministicSchedule = await recomputeAndPersistSchedule(
@@ -2547,6 +2763,29 @@ ${cleanAnswerText}`;
         nextSchedule = {
           ...nextSchedule,
           next_review_at_iso: toChinaMidnightIso8601(String(nextSchedule.due_date)),
+        };
+      }
+
+      // 纠错重算后若调度变为结业（completed），同步反向更新错题状态
+      const syncedWrong = await syncCompletedScheduleToWrongQuestion(
+        admin,
+        req.authUser!.id,
+        nextSchedule,
+        '[study/review-attempts/correction]'
+      );
+      if (
+        syncedWrong &&
+        nextSchedule &&
+        nextSchedule.wrong_questions &&
+        typeof nextSchedule.wrong_questions === 'object' &&
+        !Array.isArray(nextSchedule.wrong_questions)
+      ) {
+        nextSchedule = {
+          ...nextSchedule,
+          wrong_questions: {
+            ...(nextSchedule.wrong_questions as Record<string, unknown>),
+            mastery_status: '已掌握',
+          },
         };
       }
 

@@ -5,6 +5,8 @@ import type {
   DailyReviewLiveStats,
   DailyReviewRecord,
   ExamGoalConfig,
+  ExamSubmissionPerQuestionItem,
+  ExamSubmissionRecord,
   GoalGapEvaluationResponse,
   OverdueStudyTaskItem,
   ProviderChoice,
@@ -141,6 +143,7 @@ export async function updateStudyTask(
   token: string,
   id: string,
   payload: {
+    plan_id?: string;
     subject?: string;
     title?: string;
     task_type?: StudyTaskType;
@@ -368,11 +371,14 @@ export async function syncPendingReviewSchedules(
   );
 }
 
+// 客观核验复习作答（支持纯文字、纯手写图片或图文结合）
 export async function verifyReviewAnswer(
   token: string,
   scheduleId: string,
   payload: {
-    answer_text: string;
+    answer_text?: string;
+    imageBase64?: string;
+    mimeType?: string;
     provider?: ProviderChoice;
   }
 ): Promise<VerifyReviewAnswerResponse> {
@@ -562,6 +568,46 @@ export async function evaluateStudyGoalGap(
   }
 ): Promise<GoalGapEvaluationResponse> {
   return apiFetch<GoalGapEvaluationResponse>('/api/study/goal-gap-eval', token, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// 查询模考交卷成绩单记录
+export async function fetchExamSubmissions(
+  token: string,
+  params?: {
+    subject?: string;
+    limit?: number;
+  }
+): Promise<{ submissions: ExamSubmissionRecord[] }> {
+  const qs = new URLSearchParams();
+  if (params?.subject) qs.set('subject', params.subject);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return apiFetch<{ submissions: ExamSubmissionRecord[] }>(
+    `/api/exam-submissions${query ? `?${query}` : ''}`,
+    token
+  );
+}
+
+// 保存并归档模考交卷成绩单
+export async function saveExamSubmission(
+  token: string,
+  payload: {
+    examId?: string;
+    subject: string;
+    source?: string;
+    totalQuestions: number;
+    correctCount: number;
+    totalScore: number;
+    maxScore: number;
+    accuracyPct?: number;
+    durationSeconds?: number;
+    perQuestion?: ExamSubmissionPerQuestionItem[];
+  }
+): Promise<{ submission: ExamSubmissionRecord }> {
+  return apiFetch<{ submission: ExamSubmissionRecord }>('/api/exam-submissions', token, {
     method: 'POST',
     body: JSON.stringify(payload),
   });

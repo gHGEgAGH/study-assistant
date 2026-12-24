@@ -8,14 +8,17 @@ import {
   FileWarning,
   Layers,
   Loader2,
+  MessageSquare,
   RotateCcw,
   Sparkles,
   Upload,
 } from 'lucide-react';
 import { ExamRecord, ProviderChoice, PublicConfig, QuestionRecord } from '../types';
 import { apiFetch } from '../lib/api';
+import { saveExamSubmission } from '../lib/studyApi';
 import { mergeImagesToBase64 } from '../lib/imageUtils';
 import { MathText } from './MathText';
+import { QuestionTutorDrawer } from './QuestionTutorDrawer';
 
 interface VisionGraderTabProps {
   token: string;
@@ -138,6 +141,17 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
   const [batchProgress, setBatchProgress] = useState('');
   const [batchErrors, setBatchErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
+  // 交卷成绩单归档状态（按试卷 ID 记录已归档分数）
+  const [archivingSubmission, setArchivingSubmission] = useState(false);
+  const [archivedByExamId, setArchivedByExamId] = useState<
+    Record<string, { totalScore: number; maxScore: number }>
+  >({});
+  const [archiveError, setArchiveError] = useState('');
+
+  // 随题追问 AI 助教抽屉状态
+  const [tutorOpen, setTutorOpen] = useState(false);
+  const [tutorTitle, setTutorTitle] = useState('');
+  const [tutorContextText, setTutorContextText] = useState('');
 
   const hydratedExamRef = useRef<string>('');
   const cloudSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -178,6 +192,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     hydratedExamRef.current = examId;
     setBatchErrors({});
     setError('');
+    setArchiveError('');
 
     // Keep URL search synced silently
     try {
@@ -296,6 +311,27 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     : { selectedOptionIdx: null, answerText: '' };
 
   const currentResult = currentQuestion ? resultsByQ[currentQuestion.id] || null : null;
+
+  // 打开当前聚焦题的 AI 助教追问抽屉
+  const handleOpenQuestionTutor = () => {
+    if (!currentQuestion || !focusedQuestionId) return;
+    const topic = currentQuestion.knowledge_point ? ` · ${currentQuestion.knowledge_point}` : '';
+    setTutorTitle(`第 ${currentQuestion.q_num} 题${topic}`);
+    if (currentResult) {
+      const extraParts = [
+        `【本次批改得分】${currentResult.score} / ${currentResult.maxScore} 分（${
+          currentResult.isFullScore ? '满分' : `归因：${currentResult.errorReason}`
+        }）`,
+        currentResult.recognizedWork ? `【学生作答摘要】\n${currentResult.recognizedWork}` : '',
+        currentResult.stepFeedback ? `【逐步骤批改反馈】\n${currentResult.stepFeedback}` : '',
+        currentResult.pitfallNote ? `【避坑笔记】\n${currentResult.pitfallNote}` : '',
+      ].filter(Boolean);
+      setTutorContextText(extraParts.join('\n\n'));
+    } else {
+      setTutorContextText('');
+    }
+    setTutorOpen(true);
+  };
 
   const updateCurrentEntry = (updater: (prev: QuestionDraftEntry) => QuestionDraftEntry) => {
     if (!currentQuestion) return;
@@ -507,6 +543,13 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     setBatchErrors({});
     setMarkFeedback(null);
     setError('');
+    setArchiveError('');
+    setArchivedByExamId((prev) => {
+      if (!(activeExam.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[activeExam.id];
+      return next;
+    });
   };
 
   const handleQuickMarkWrong = async (questionIds: string[]) => {
@@ -565,6 +608,69 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     };
   }, [activeQuestions, resultsByQ]);
 
+  const currentExamArchiveKey = activeExam?.id || '__default__';
+  const currentArchivedSubmission = archivedByExamId[currentExamArchiveKey] || null;
+
+  // 确认交卷并将本卷已批改成绩单归档到后端
+  const handleArchiveSubmission = async () => {
+    if (batchSummary.count === 0) return;
+
+    const subjectName =
+      activeExam?.subject?.trim() ||
+      batchSummary.items[0]?.res.knowledgePoint?.trim() ||
+      batchSummary.items[0]?.q.knowledge_point?.trim() ||
+      '综合';
+    const correctCount = batchSummary.items.filter((item) => item.res.isFullScore).length;
+    const accuracyPct =
+      batchSummary.possible > 0
+        ? Math.round((batchSummary.earned / batchSummary.possible) * 10000) / 100
+        : 0;
+
+    setArchivingSubmission(true);
+    setArchiveError('');
+    try {
+      const res = await saveExamSubmission(token, {
+        examId: activeExam?.id,
+        subject: subjectName,
+        source: 'vision_grader',
+        totalQuestions: batchSummary.count,
+        correctCount,
+        totalScore: batchSummary.earned,
+        maxScore: batchSummary.possible,
+        accuracyPct,
+        perQuestion: batchSummary.items.map(({ q, res: gradeRes }, idx) => ({
+          index: q.q_num ?? idx + 1,
+          questionId: q.id,
+          score: gradeRes.score,
+          maxScore: gradeRes.maxScore,
+          isCorrect: gradeRes.isFullScore,
+          knowledgePoint: gradeRes.knowledgePoint || q.knowledge_point,
+        })),
+      });
+
+      const savedScore =
+        typeof res?.submission?.total_score === 'number'
+          ? Math.round(res.submission.total_score * 100) / 100
+          : batchSummary.earned;
+      const savedMaxScore =
+        typeof res?.submission?.max_score === 'number'
+          ? Math.round(res.submission.max_score * 100) / 100
+          : batchSummary.possible;
+
+      setArchivedByExamId((prev) => ({
+        ...prev,
+        [currentExamArchiveKey]: {
+          totalScore: savedScore,
+          maxScore: savedMaxScore,
+        },
+      }));
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : '归档成绩单失败，请稍后重试');
+    } finally {
+      setArchivingSubmission(false);
+    }
+  };
+
   if (exams.length === 0) {
     return (
       <div className="academic-card rounded-2xl p-10 sm:p-14 text-center space-y-5 max-w-2xl mx-auto">
@@ -594,6 +700,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
   }
 
   return (
+    <>
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
       {/* Left: Exam Selector + Batch Question Navigator + Answer Composer */}
       <div className="lg:col-span-6 academic-card rounded-2xl p-5 sm:p-7 space-y-5">
@@ -994,21 +1101,53 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
       <div className="lg:col-span-6 space-y-5">
         {batchSummary.count > 0 && (
           <div className="academic-card rounded-2xl p-5 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
               <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                 本卷累计批改概览（已持久化保存）
               </h3>
-              <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
-                <span className="text-[var(--accent-text)] font-semibold">
-                  {batchSummary.earned} / {batchSummary.possible} 分
-                </span>
-                {batchSummary.wrongCount > 0 && (
-                  <span className="text-amber-700 dark:text-amber-300">
-                    · 已归档 {batchSummary.wrongCount} 道错题
+              <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                  <span className="text-[var(--accent-text)] font-semibold">
+                    {batchSummary.earned} / {batchSummary.possible} 分
                   </span>
-                )}
+                  {batchSummary.wrongCount > 0 && (
+                    <span className="text-amber-700 dark:text-amber-300">
+                      · 已归档 {batchSummary.wrongCount} 道错题
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={archivingSubmission || grading}
+                  onClick={() => void handleArchiveSubmission()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white text-xs font-medium transition-colors whitespace-nowrap shadow-xs"
+                >
+                  {archivingSubmission ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  {archivingSubmission
+                    ? '归档中...'
+                    : currentArchivedSubmission
+                    ? '重新归档成绩单'
+                    : '确认交卷并归档成绩单'}
+                </button>
               </div>
             </div>
+            {currentArchivedSubmission && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="tabular-nums">
+                  已归档成绩单（{currentArchivedSubmission.totalScore} 分）
+                </span>
+              </div>
+            )}
+            {archiveError && (
+              <div className="px-3 py-2 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400">
+                {archiveError}
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               {batchSummary.items.map(({ q, res }) => {
                 const active = q.id === focusedQuestionId;
@@ -1034,7 +1173,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
         )}
 
         <div className="academic-card rounded-2xl p-5 sm:p-7 space-y-5">
-          <div className="border-b border-[var(--border-subtle)] pb-4 flex items-center justify-between gap-2">
+          <div className="border-b border-[var(--border-subtle)] pb-4 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-semibold text-[var(--text-primary)]">
                 第 {currentQuestion?.q_num || '-'} 题 · 逐步骤采分点批改报告
@@ -1044,9 +1183,21 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
               </p>
             </div>
             {currentResult && (
-              <span className="text-xs text-[var(--text-muted)] px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] shrink-0">
-                {currentResult.usedProvider}
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {focusedQuestionId && (
+                  <button
+                    type="button"
+                    onClick={handleOpenQuestionTutor}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-xs font-medium transition-colors"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    不懂？追问 AI
+                  </button>
+                )}
+                <span className="text-xs text-[var(--text-muted)] px-2.5 py-1 rounded-lg bg-[var(--bg-subtle)] shrink-0">
+                  {currentResult.usedProvider}
+                </span>
+              </div>
             )}
           </div>
 
@@ -1152,5 +1303,16 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
         </div>
       </div>
     </div>
+
+    <QuestionTutorDrawer
+      token={token}
+      open={tutorOpen}
+      onClose={() => setTutorOpen(false)}
+      contextType="question"
+      contextId={focusedQuestionId || undefined}
+      contextTitle={tutorTitle}
+      contextText={tutorContextText || undefined}
+    />
+    </>
   );
 };

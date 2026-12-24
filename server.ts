@@ -13,6 +13,7 @@ import {
 import {
   getLlmCapabilities,
   generateJson,
+  generateText,
   generateWithVision,
   parseJsonSafely,
   transcribeAudio,
@@ -39,9 +40,12 @@ import {
 import type { SubjectConfig } from './src/types.ts';
 import {
   probeStudyCenterTables,
+  recomputeAndPersistSchedule,
   registerStudyRoutes,
   safeEnqueueReviewSchedule,
+  syncCompletedScheduleToWrongQuestion,
 } from './server/studyRoutes.ts';
+import { getChinaTodayDate } from './server/reviewScheduler.ts';
 
 function resolveServerPort(): number {
   for (let i = 0; i < process.argv.length; i++) {
@@ -1964,6 +1968,238 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '保存批改草稿失败' });
+    }
+  });
+
+  // Exam Submissions (Scorecards for all graded exams, including full-score questions)
+  app.post('/api/exam-submissions', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const {
+        examId,
+        subject,
+        source,
+        totalQuestions,
+        correctCount,
+        totalScore,
+        maxScore,
+        accuracyPct,
+        durationSeconds,
+        perQuestion,
+      } = (req.body || {}) as {
+        examId?: unknown;
+        subject?: unknown;
+        source?: unknown;
+        totalQuestions?: unknown;
+        correctCount?: unknown;
+        totalScore?: unknown;
+        maxScore?: unknown;
+        accuracyPct?: unknown;
+        durationSeconds?: unknown;
+        perQuestion?: unknown;
+      };
+
+      const subj = parseSubjectParam(subject);
+      if (!subj) {
+        res.status(400).json({ error: '请选择有效科目。' });
+        return;
+      }
+
+      let cleanExamId: string | null = null;
+      if (examId !== undefined && examId !== null && examId !== '') {
+        const trimmedExamId = String(examId).trim();
+        if (!UUID_REGEX.test(trimmedExamId)) {
+          res.status(400).json({ error: '无效的试卷 ID。' });
+          return;
+        }
+        cleanExamId = trimmedExamId;
+      }
+
+      const parseNumericField = (
+        raw: unknown,
+        label: string,
+        min: number,
+        max: number,
+        options?: { integer?: boolean; roundDecimals?: number }
+      ): { ok: true; value: number } | { ok: false; error: string } => {
+        if (raw === undefined || raw === null || raw === '') {
+          return { ok: false, error: `缺少有效的${label}。` };
+        }
+        const num = Number(raw);
+        if (!Number.isFinite(num) || num < min || num > max) {
+          return { ok: false, error: `${label}必须为 ${min} 至 ${max} 之间的有效数字。` };
+        }
+        if (options?.integer) {
+          return { ok: true, value: Math.round(num) };
+        }
+        if (options?.roundDecimals !== undefined) {
+          const factor = 10 ** options.roundDecimals;
+          return { ok: true, value: Math.round(num * factor) / factor };
+        }
+        return { ok: true, value: num };
+      };
+
+      const totalQuestionsCheck = parseNumericField(totalQuestions, '总题数', 0, 1000, {
+        integer: true,
+      });
+      if (!totalQuestionsCheck.ok) {
+        res.status(400).json({ error: totalQuestionsCheck.error });
+        return;
+      }
+
+      const correctCountCheck = parseNumericField(correctCount, '答对题数', 0, 1000, {
+        integer: true,
+      });
+      if (!correctCountCheck.ok) {
+        res.status(400).json({ error: correctCountCheck.error });
+        return;
+      }
+
+      const totalScoreCheck = parseNumericField(totalScore, '实际得分', 0, 10000, {
+        roundDecimals: 2,
+      });
+      if (!totalScoreCheck.ok) {
+        res.status(400).json({ error: totalScoreCheck.error });
+        return;
+      }
+
+      const maxScoreCheck = parseNumericField(maxScore, '试卷满分', 0, 10000, {
+        roundDecimals: 2,
+      });
+      if (!maxScoreCheck.ok) {
+        res.status(400).json({ error: maxScoreCheck.error });
+        return;
+      }
+
+      let cleanAccuracyPct: number | null = null;
+      if (accuracyPct !== undefined && accuracyPct !== null && accuracyPct !== '') {
+        const accCheck = parseNumericField(accuracyPct, '正确率', 0, 100, {
+          roundDecimals: 2,
+        });
+        if (!accCheck.ok) {
+          res.status(400).json({ error: accCheck.error });
+          return;
+        }
+        cleanAccuracyPct = accCheck.value;
+      } else if (accuracyPct === undefined || accuracyPct === '') {
+        if (totalQuestionsCheck.value > 0) {
+          cleanAccuracyPct = Math.min(
+            100,
+            Math.max(
+              0,
+              Math.round((correctCountCheck.value / totalQuestionsCheck.value) * 10000) / 100
+            )
+          );
+        } else if (maxScoreCheck.value > 0) {
+          cleanAccuracyPct = Math.min(
+            100,
+            Math.max(0, Math.round((totalScoreCheck.value / maxScoreCheck.value) * 10000) / 100)
+          );
+        }
+      }
+
+      let cleanDurationSeconds = 0;
+      if (durationSeconds !== undefined && durationSeconds !== null && durationSeconds !== '') {
+        const durCheck = parseNumericField(durationSeconds, '作答时长', 0, 86400, {
+          integer: true,
+        });
+        if (!durCheck.ok) {
+          res.status(400).json({ error: durCheck.error });
+          return;
+        }
+        cleanDurationSeconds = durCheck.value;
+      }
+
+      const cleanPerQuestion = Array.isArray(perQuestion) ? perQuestion.slice(0, 500) : [];
+      const validSource: 'vision_grader' | 'exam_generator' | 'manual' =
+        source === 'vision_grader' || source === 'exam_generator' || source === 'manual'
+          ? source
+          : 'manual';
+
+      const admin = getAdminSupabase();
+      if (cleanExamId) {
+        const { data: examRow, error: examCheckErr } = await admin
+          .from('exams')
+          .select('id')
+          .eq('id', cleanExamId)
+          .eq('user_id', req.authUser!.id)
+          .maybeSingle();
+
+        if (examCheckErr) throw new Error(examCheckErr.message);
+        if (!examRow) {
+          res.status(404).json({ error: '未找到对应的试卷或无权关联。' });
+          return;
+        }
+      }
+
+      const { data: submission, error } = await admin
+        .from('exam_submissions')
+        .insert({
+          user_id: req.authUser!.id,
+          exam_id: cleanExamId,
+          subject: subj,
+          source: validSource,
+          total_questions: totalQuestionsCheck.value,
+          correct_count: correctCountCheck.value,
+          total_score: totalScoreCheck.value,
+          max_score: maxScoreCheck.value,
+          accuracy_pct: cleanAccuracyPct,
+          duration_seconds: cleanDurationSeconds,
+          per_question_json: cleanPerQuestion,
+        })
+        .select('*')
+        .single();
+
+      if (error) {
+        if (isMissingTableErr(error, 'exam_submissions')) {
+          res.status(503).json({
+            error:
+              '数据库尚未创建「exam_submissions」表，请先在 Supabase SQL Editor 执行最新迁移脚本。',
+          });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ submission });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存交卷成绩单失败' });
+    }
+  });
+
+  app.get('/api/exam-submissions', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = getAdminSupabase();
+      const subject = parseSubjectParam(req.query.subject);
+      const rawLimit = req.query.limit;
+      const parsedLimit =
+        typeof rawLimit === 'string' && rawLimit.trim() !== '' ? Number(rawLimit) : NaN;
+      const limit = Number.isFinite(parsedLimit)
+        ? Math.max(1, Math.min(200, Math.round(parsedLimit)))
+        : 50;
+
+      let query = admin
+        .from('exam_submissions')
+        .select('*')
+        .eq('user_id', req.authUser!.id)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (subject) {
+        query = query.eq('subject', subject);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        if (isMissingTableErr(error, 'exam_submissions')) {
+          res.json({ submissions: [], tableMissing: true });
+          return;
+        }
+        throw new Error(error.message);
+      }
+
+      res.json({ submissions: data || [] });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '读取交卷成绩单失败' });
     }
   });
 
@@ -4097,6 +4333,7 @@ ${params.thoughtProcess}
           },
           updatedWeakPointsCount: 0,
           updatedWrongCount: 0,
+          syncedReviewAttempts: 0,
           message: `本次验收正确率 ${passScore}%（${correctCount}/${totalObjective}），未达到 60% 过关门槛，关联薄弱点与错题掌握度暂不上调。请复习串讲笔记后重新提交验收！`,
         });
         return;
@@ -4123,6 +4360,7 @@ ${params.thoughtProcess}
 
       let updatedWeakPointsCount = 0;
       let updatedWrongCount = 0;
+      let syncedReviewAttempts = 0;
 
       // Only increment mastery once when transitioning pending -> passed
       if (!wasAlreadyPassed) {
@@ -4203,6 +4441,108 @@ ${params.thoughtProcess}
             }
           }
         }
+
+        // 串讲验收通过后回写关联薄弱点的活跃复习调度（失败不影响验收接口正常返回）
+        const validWeakIds = weakIds
+          .map((wid) => String(wid || '').trim())
+          .filter((wid) => UUID_REGEX.test(wid));
+        if (validWeakIds.length > 0) {
+          try {
+            const { data: matchedSchedules, error: schedQueryErr } = await admin
+              .from('review_schedule')
+              .select('id, weak_point_id, wrong_question_id, status')
+              .eq('user_id', userId)
+              .in('weak_point_id', validWeakIds)
+              .in('status', ['active', 'paused']);
+
+            if (schedQueryErr) {
+              console.warn(
+                '[targeted-reviews/verify] 查询关联复习调度失败（已忽略）:',
+                schedQueryErr.message
+              );
+            } else if (Array.isArray(matchedSchedules) && matchedSchedules.length > 0) {
+              const todayDate = getChinaTodayDate();
+              const clampedPassScore = Math.min(100, Math.max(0, Math.round(passScore)));
+
+              for (const sched of matchedSchedules) {
+                try {
+                  const clientAttemptId = `targeted_review_${archive.id}_${sched.id}`.slice(0, 128);
+                  // 表约束 chk_review_attempts_objective_integrity 要求 objective_verified=true 时须传合法得分与满分
+                  const { data: attemptData, error: attemptErr } = await admin.rpc(
+                    'stepwise_v2_submit_review_attempt',
+                    {
+                      p_user_id: userId,
+                      p_schedule_id: sched.id,
+                      p_session_id: null,
+                      p_practice_mode: 'variant',
+                      p_outcome: 'completed',
+                      p_rating: 'good',
+                      p_is_correct: true,
+                      p_objective_verified: true,
+                      p_objective_score: clampedPassScore,
+                      p_objective_max_score: 100,
+                      p_duration_seconds: 0,
+                      p_client_attempt_id: clientAttemptId,
+                      p_note: '查漏补缺串讲验收通过自动回写',
+                      p_study_date: todayDate,
+                    }
+                  );
+
+                  if (attemptErr) {
+                    console.warn(
+                      `[targeted-reviews/verify] 回写复习作答失败 (schedule=${sched.id}):`,
+                      attemptErr.message
+                    );
+                    continue;
+                  }
+
+                  syncedReviewAttempts += 1;
+
+                  // 使用确定性调度器重算并落库（SQL 侧 stepwise_v2_recompute_schedule_state 已禁止直接 RPC 调用，由 submit RPC 内部与 TS 调度器共同保持一致）
+                  let updatedSched: Record<string, unknown> | null =
+                    (attemptData?.schedule as Record<string, unknown> | null) || null;
+                  if (!attemptData?.idempotent) {
+                    try {
+                      const recomputed = await recomputeAndPersistSchedule(
+                        admin,
+                        userId,
+                        sched.id
+                      );
+                      if (recomputed) {
+                        updatedSched = recomputed;
+                      }
+                    } catch (recomputeErr) {
+                      console.warn(
+                        `[targeted-reviews/verify] 重算复习调度状态失败 (schedule=${sched.id}):`,
+                        recomputeErr instanceof Error ? recomputeErr.message : String(recomputeErr)
+                      );
+                    }
+                  }
+
+                  // 若调度因此结业（completed）且关联了错题，反向更新错题本掌握状态为「已掌握」
+                  await syncCompletedScheduleToWrongQuestion(
+                    admin,
+                    userId,
+                    updatedSched,
+                    '[targeted-reviews/verify]'
+                  );
+                } catch (singleSchedErr) {
+                  console.warn(
+                    `[targeted-reviews/verify] 单条复习调度回写异常 (schedule=${sched.id}):`,
+                    singleSchedErr instanceof Error
+                      ? singleSchedErr.message
+                      : String(singleSchedErr)
+                  );
+                }
+              }
+            }
+          } catch (syncErr) {
+            console.warn(
+              '[targeted-reviews/verify] 回写复习调度异常（已忽略）:',
+              syncErr instanceof Error ? syncErr.message : String(syncErr)
+            );
+          }
+        }
       }
 
       res.json({
@@ -4215,6 +4555,7 @@ ${params.thoughtProcess}
         archiveRecord: updatedPassed,
         updatedWeakPointsCount,
         updatedWrongCount,
+        syncedReviewAttempts,
         message: wasAlreadyPassed
           ? `该专题此前已验收通过（本次核对正确率 ${passScore}%），掌握度不重复累加。`
           : `验收通过（正确率 ${passScore}%）！已解锁并上调 ${updatedWeakPointsCount} 个薄弱点掌握度（+25 分）${
@@ -4979,6 +5320,454 @@ ${params.thoughtProcess}
       res.status(500).json({ error: err instanceof Error ? err.message : '执行数据库瘦身失败' });
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // 随题多轮追问助教接口（GAP-04：支持试卷题目/错题/复习调度/作文/难题剖析上下文）
+  // ---------------------------------------------------------------------------
+  type TutorContextType = 'question' | 'wrong' | 'review' | 'essay' | 'advisor';
+
+  function isTutorContextType(val: unknown): val is TutorContextType {
+    return (
+      val === 'question' ||
+      val === 'wrong' ||
+      val === 'review' ||
+      val === 'essay' ||
+      val === 'advisor'
+    );
+  }
+
+  function unwrapJoinedRow<T>(val: T | T[] | null | undefined): T | null {
+    if (!val) return null;
+    return Array.isArray(val) ? (val[0] ?? null) : val;
+  }
+
+  function formatTutorOptions(optionsJson: unknown): string {
+    if (!Array.isArray(optionsJson) || optionsJson.length === 0) return '';
+    return optionsJson
+      .map((opt) => String(opt ?? '').trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  function formatTutorEssayContext(eRow: Record<string, unknown>): string {
+    const variant = String(eRow.english_variant || '英语一').trim();
+    const typeLabel = eRow.essay_type === 'small' ? '小作文（应用文）' : '大作文';
+    const parts: string[] = [
+      `【场景】考研${variant}${typeLabel}批改追问`,
+      `【得分与档位】${eRow.score ?? 0} / ${eRow.max_score ?? 20} 分${
+        eRow.tier_label ? `（${String(eRow.tier_label)}）` : ''
+      }`,
+    ];
+
+    const promptTitle = String(eRow.prompt_title || '').trim();
+    if (promptTitle) parts.push(`【题目要求】\n${promptTitle}`);
+
+    const essayText = String(eRow.essay_text || '').trim();
+    if (essayText) parts.push(`【学生作文原文】\n${essayText}`);
+
+    const overallFeedback = String(eRow.overall_feedback || '').trim();
+    if (overallFeedback) parts.push(`【阅卷总评】\n${overallFeedback}`);
+
+    if (Array.isArray(eRow.sentence_deductions_json) && eRow.sentence_deductions_json.length > 0) {
+      const lines = eRow.sentence_deductions_json
+        .slice(0, 12)
+        .map((item, idx) => {
+          const d = (item || {}) as Record<string, unknown>;
+          const sent = String(d.sentence || '').trim();
+          const issue = String(d.issue_type || '').trim();
+          const ded = String(d.deduction || '').trim();
+          const corr = String(d.correction || '').trim();
+          const exp = String(d.explanation || '').trim();
+          return `${idx + 1}. 原句：${sent}${issue ? ` | 问题：${issue}` : ''}${
+            ded ? `（${ded}）` : ''
+          }${corr ? `\n   修改：${corr}` : ''}${exp ? `\n   说明：${exp}` : ''}`;
+        })
+        .filter(Boolean);
+      if (lines.length > 0) {
+        parts.push(`【逐句扣分点】\n${lines.join('\n')}`);
+      }
+    }
+
+    if (Array.isArray(eRow.grammar_fixes_json) && eRow.grammar_fixes_json.length > 0) {
+      const lines = eRow.grammar_fixes_json
+        .slice(0, 12)
+        .map((item, idx) => {
+          const g = (item || {}) as Record<string, unknown>;
+          const orig = String(g.original || '').trim();
+          const corr = String(g.corrected || '').trim();
+          const cat = String(g.category || '').trim();
+          const note = String(g.note || '').trim();
+          return `${idx + 1}. ${orig} -> ${corr}${cat ? `（${cat}）` : ''}${note ? `：${note}` : ''}`;
+        })
+        .filter(Boolean);
+      if (lines.length > 0) {
+        parts.push(`【语法与词汇纠错】\n${lines.join('\n')}`);
+      }
+    }
+
+    if (Array.isArray(eRow.cliche_warnings_json) && eRow.cliche_warnings_json.length > 0) {
+      const lines = eRow.cliche_warnings_json
+        .slice(0, 8)
+        .map((item, idx) => {
+          const c = (item || {}) as Record<string, unknown>;
+          const phrase = String(c.phrase || '').trim();
+          const reason = String(c.reason || '').trim();
+          const upgrade = String(c.upgrade_suggestion || '').trim();
+          return `${idx + 1}. 套话「${phrase}」：${reason}${upgrade ? `；建议替换：${upgrade}` : ''}`;
+        })
+        .filter(Boolean);
+      if (lines.length > 0) {
+        parts.push(`【模板套话警示】\n${lines.join('\n')}`);
+      }
+    }
+
+    const polishedRewrite = String(eRow.polished_rewrite || '').trim();
+    if (polishedRewrite) parts.push(`【升格参考范文】\n${polishedRewrite}`);
+
+    return parts.join('\n\n');
+  }
+
+  app.post(
+    '/api/tutor/ask',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const body = (req.body || {}) as {
+          contextType?: unknown;
+          contextId?: unknown;
+          contextText?: unknown;
+          messages?: unknown;
+          providerChoice?: unknown;
+          provider?: unknown;
+        };
+
+        if (!isTutorContextType(body.contextType)) {
+          res.status(400).json({
+            error: '无效的 contextType，须为 question、wrong、review、essay 或 advisor 之一。',
+          });
+          return;
+        }
+        const contextType = body.contextType;
+
+        // 校验可选的 contextId（若给出则必须通过 UUID 格式校验）
+        let cleanContextId = '';
+        if (body.contextId !== undefined && body.contextId !== null && body.contextId !== '') {
+          if (typeof body.contextId !== 'string' || !UUID_REGEX.test(body.contextId.trim())) {
+            res.status(400).json({ error: '无效的 contextId（须为合法 UUID）。' });
+            return;
+          }
+          cleanContextId = body.contextId.trim();
+        }
+
+        // 校验并规整多轮对话消息：仅保留最近 10 条非空消息，每条 ≤ 4000 字符
+        if (!Array.isArray(body.messages)) {
+          res.status(400).json({ error: '缺少有效的对话消息列表（messages）。' });
+          return;
+        }
+
+        const normalizedMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+        for (const item of body.messages) {
+          if (!item || typeof item !== 'object') continue;
+          const rawRole = (item as { role?: unknown }).role;
+          const rawContent = (item as { content?: unknown }).content;
+          if (rawRole !== 'user' && rawRole !== 'assistant') continue;
+          if (typeof rawContent !== 'string') continue;
+          const trimmed = rawContent.trim().slice(0, 4000);
+          if (!trimmed) continue;
+          normalizedMessages.push({ role: rawRole, content: trimmed });
+        }
+
+        const recentMessages = normalizedMessages.slice(-10);
+        if (recentMessages.length === 0) {
+          res.status(400).json({ error: '追问消息内容不能为空，请输入你的问题后再发送。' });
+          return;
+        }
+
+        const cleanContextText =
+          typeof body.contextText === 'string' ? body.contextText.trim().slice(0, 4000) : '';
+
+        const userId = req.authUser!.id;
+        const admin = getAdminSupabase();
+        let dbContextBlock = '';
+
+        // 按 contextType 与 contextId 查库加载上下文，并严格校验 user_id 归属
+        if (contextType !== 'advisor' && cleanContextId) {
+          if (contextType === 'question') {
+            const { data: qRow, error: qErr } = await admin
+              .from('questions')
+              .select(
+                'id, q_num, q_type, knowledge_point, difficulty, score_points, stem, options_json, answer, analysis, exams(title, subject, units)'
+              )
+              .eq('id', cleanContextId)
+              .eq('user_id', userId)
+              .maybeSingle();
+
+            if (qErr) throw new Error(qErr.message);
+            if (!qRow) {
+              res.status(404).json({ error: '未找到对应题目记录或无权访问。' });
+              return;
+            }
+
+            const examObj = unwrapJoinedRow(
+              qRow.exams as
+                | { title?: string; subject?: string; units?: string }
+                | Array<{ title?: string; subject?: string; units?: string }>
+                | null
+            );
+            const optionsText = formatTutorOptions(qRow.options_json);
+            const parts: string[] = [
+              `【科目与试卷】${examObj?.subject || '考研综合'}${
+                examObj?.title ? ` · 《${examObj.title}》` : ''
+              }${qRow.q_num ? ` 第 ${qRow.q_num} 题` : ''}`,
+              `【题型与考点】${qRow.q_type || '综合题'} | 考点：${
+                qRow.knowledge_point || examObj?.units || '未标注'
+              }${qRow.difficulty ? ` | 难度：${qRow.difficulty}` : ''}`,
+              `【题干】\n${String(qRow.stem || '').trim()}`,
+            ];
+            if (optionsText) parts.push(`【选项】\n${optionsText}`);
+            if (qRow.answer) parts.push(`【标准答案】\n${String(qRow.answer).trim()}`);
+            if (qRow.analysis) parts.push(`【参考解析】\n${String(qRow.analysis).trim()}`);
+            dbContextBlock = parts.join('\n\n');
+          } else if (contextType === 'wrong') {
+            const { data: wRow, error: wErr } = await admin
+              .from('wrong_questions')
+              .select(
+                '*, questions(id, q_num, q_type, knowledge_point, difficulty, score_points, stem, options_json, answer, analysis)'
+              )
+              .eq('id', cleanContextId)
+              .eq('user_id', userId)
+              .maybeSingle();
+
+            if (wErr) throw new Error(wErr.message);
+            if (!wRow) {
+              res.status(404).json({ error: '未找到对应错题记录或无权访问。' });
+              return;
+            }
+
+            const wRecord = wRow as Record<string, unknown>;
+            const qObj = unwrapJoinedRow(
+              wRow.questions as
+                | {
+                    q_type?: string;
+                    knowledge_point?: string;
+                    stem?: string;
+                    options_json?: unknown;
+                    answer?: string;
+                    analysis?: string;
+                  }
+                | Array<{
+                    q_type?: string;
+                    knowledge_point?: string;
+                    stem?: string;
+                    options_json?: unknown;
+                    answer?: string;
+                    analysis?: string;
+                  }>
+                | null
+            );
+            const optionsText = formatTutorOptions(qObj?.options_json);
+            const parts: string[] = [
+              `【科目与错题归类】${String(wRecord.subject || '考研综合')} | 考点：${
+                qObj?.knowledge_point || String(wRecord.unit_tag || '未标注')
+              }${qObj?.q_type ? ` | 题型：${qObj.q_type}` : ''}`,
+              `【错因与得分】错因：${String(wRecord.error_reason || '未标注')} | 得分：${
+                wRecord.score ?? 0
+              }/${wRecord.max_score ?? 10} | 掌握状态：${String(wRecord.mastery_status || '待巩固')}`,
+            ];
+            if (qObj?.stem) parts.push(`【原题干】\n${String(qObj.stem).trim()}`);
+            if (optionsText) parts.push(`【选项】\n${optionsText}`);
+            if (qObj?.answer) parts.push(`【标准答案】\n${String(qObj.answer).trim()}`);
+            if (qObj?.analysis) parts.push(`【参考解析】\n${String(qObj.analysis).trim()}`);
+            const thoughtProcess = String(wRecord.thought_process || '').trim();
+            if (thoughtProcess) parts.push(`【学生错解与解题思路】\n${thoughtProcess}`);
+            const aiFeedback = String(wRecord.ai_feedback || '').trim();
+            if (aiFeedback) parts.push(`【历史批改与诊断笔记】\n${aiFeedback}`);
+            const notes = String(wRecord.notes || '').trim();
+            if (notes) parts.push(`【补充笔记】\n${notes}`);
+            dbContextBlock = parts.join('\n\n');
+          } else if (contextType === 'review') {
+            const { data: rRow, error: rErr } = await admin
+              .from('review_schedule')
+              .select(
+                '*, wrong_questions(*, questions(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)'
+              )
+              .eq('id', cleanContextId)
+              .eq('user_id', userId)
+              .maybeSingle();
+
+            if (rErr) {
+              if (isMissingTableErr(rErr, 'review_schedule')) {
+                res.status(503).json({
+                  error: '学习中心复习调度表尚未初始化，暂无法加载该复习上下文。',
+                });
+                return;
+              }
+              throw new Error(rErr.message);
+            }
+            if (!rRow) {
+              res.status(404).json({ error: '未找到对应复习调度记录或无权访问。' });
+              return;
+            }
+
+            const wqObj = unwrapJoinedRow(
+              rRow.wrong_questions as Record<string, unknown> | Array<Record<string, unknown>> | null
+            );
+            const qObj = wqObj
+              ? unwrapJoinedRow(
+                  wqObj.questions as
+                    | {
+                        q_type?: string;
+                        stem?: string;
+                        options_json?: unknown;
+                        answer?: string;
+                        analysis?: string;
+                        knowledge_point?: string;
+                      }
+                    | Array<{
+                        q_type?: string;
+                        stem?: string;
+                        options_json?: unknown;
+                        answer?: string;
+                        analysis?: string;
+                        knowledge_point?: string;
+                      }>
+                    | null
+                )
+              : null;
+            const wpObj = unwrapJoinedRow(
+              rRow.weak_points as
+                | {
+                    sub_module?: string;
+                    knowledge_point?: string;
+                    hit_count?: number;
+                    mastery_score?: number;
+                    ai_summary?: string;
+                  }
+                | Array<{
+                    sub_module?: string;
+                    knowledge_point?: string;
+                    hit_count?: number;
+                    mastery_score?: number;
+                    ai_summary?: string;
+                  }>
+                | null
+            );
+
+            const parts: string[] = [
+              `【复习条目】${String(rRow.subject || '考研综合')} · ${String(
+                rRow.knowledge_point || wpObj?.knowledge_point || qObj?.knowledge_point || '核心考点'
+              )}`,
+            ];
+            if (rRow.source_title) {
+              parts.push(`【复习标题】${String(rRow.source_title).trim()}`);
+            }
+            if (qObj?.stem) {
+              parts.push(`【关联错题题干】\n${String(qObj.stem).trim()}`);
+              const optionsText = formatTutorOptions(qObj.options_json);
+              if (optionsText) parts.push(`【选项】\n${optionsText}`);
+              if (qObj.answer) parts.push(`【标准答案】\n${String(qObj.answer).trim()}`);
+              if (qObj.analysis) parts.push(`【参考解析】\n${String(qObj.analysis).trim()}`);
+            }
+            if (wqObj) {
+              const errReason = String(wqObj.error_reason || '').trim();
+              if (errReason) parts.push(`【历史错因】${errReason}`);
+              const thoughtProcess = String(wqObj.thought_process || '').trim();
+              if (thoughtProcess) parts.push(`【学生历史错解/思路】\n${thoughtProcess}`);
+              const aiFeedback = String(wqObj.ai_feedback || '').trim();
+              if (aiFeedback) parts.push(`【历史批改与笔记】\n${aiFeedback}`);
+            }
+            if (wpObj) {
+              parts.push(
+                `【薄弱点画像】模块：${wpObj.sub_module || '核心模块'} | 命中次数：${
+                  wpObj.hit_count ?? 1
+                } | 当前掌握度：${wpObj.mastery_score ?? 0}%`
+              );
+              if (wpObj.ai_summary) {
+                parts.push(`【薄弱点避坑总结】\n${String(wpObj.ai_summary).trim()}`);
+              }
+            }
+            dbContextBlock = parts.join('\n\n');
+          } else if (contextType === 'essay') {
+            const { data: eRow, error: eErr } = await admin
+              .from('essay_gradings')
+              .select('*')
+              .eq('id', cleanContextId)
+              .eq('user_id', userId)
+              .maybeSingle();
+
+            if (eErr) {
+              if (isMissingTableErr(eErr, 'essay_gradings')) {
+                res.status(503).json({
+                  error: '作文批改表尚未初始化，暂无法加载该作文上下文。',
+                });
+                return;
+              }
+              throw new Error(eErr.message);
+            }
+            if (!eRow) {
+              res.status(404).json({ error: '未找到对应作文批改记录或无权访问。' });
+              return;
+            }
+
+            dbContextBlock = formatTutorEssayContext(eRow as Record<string, unknown>);
+          }
+        }
+
+        const caps = getLlmCapabilities();
+        if (!caps.geminiReady && !caps.customReady) {
+          res.status(503).json({
+            error: '尚未配置大模型 API Key（Gemini 或兼容模型），暂无法使用 AI 助教追问。',
+          });
+          return;
+        }
+
+        const systemParts: string[] = [
+          `你是一位专业、严谨且耐心的考研学科助教（Stepwise AI 助教），负责围绕学生当前的题目、错题、复习考点或作文批改结果进行多轮随题答疑。
+
+【回答原则】
+1. 全程使用中文作答（涉及英文作文原句、代码或专业术语时可保留英文并附中文解释）。
+2. 严格紧扣下方提供的题目、标准答案、解析、历史错解/笔记与补充上下文来回答，绝不编造题目中没有给出的条件、数值、选项或结论；如果上下文缺失关键信息，请明确说明并提示学生补充。
+3. 涉及数学、概率统计、算法复杂度或工科专业课公式时，务必使用标准 LaTeX 语法（行内公式用 $...$，独立公式用 $$...$$）。
+4. 回答要像真人考研助教一样直击痛点：先正面回应学生的追问，再分步骤拆解思路或给出易错点提醒，避免空泛套话。`,
+        ];
+
+        if (dbContextBlock) {
+          systemParts.push(`【当前关联学习上下文】\n${dbContextBlock}`);
+        }
+        if (cleanContextText) {
+          systemParts.push(`【额外补充上下文】\n${cleanContextText}`);
+        }
+
+        const conversationText = recentMessages
+          .map((m) => `${m.role === 'user' ? '学生' : '助教'}：${m.content}`)
+          .join('\n\n');
+
+        const prompt = `以下是与学生的多轮追问对话记录（请针对最后一条学生提问给出清晰、紧扣上下文的解答，直接输出回复正文，不要加“助教：”前缀）：
+
+${conversationText}`;
+
+        const llmRes = await generateText({
+          systemInstruction: systemParts.join('\n\n'),
+          prompt,
+          provider: sanitizeProvider(body.providerChoice ?? body.provider),
+        });
+
+        res.json({
+          reply: llmRes.text.trim(),
+          usedProvider: llmRes.usedProvider,
+        });
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message.trim() : '';
+        const errMsg = rawMsg
+          ? /[\u4e00-\u9fa5]/.test(rawMsg)
+            ? rawMsg
+            : `AI 助教追问失败：${rawMsg}`
+          : 'AI 助教追问失败，请稍后重试。';
+        res.status(500).json({ error: errMsg });
+      }
+    }
+  );
 
   // Periodic TTL cleanup for all in-memory async job maps & sliding-window rate limiters
   const memoryPruneTimer: unknown = setInterval(() => {

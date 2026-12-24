@@ -43,6 +43,7 @@ import {
   WrongQuestionRecord,
 } from '../types';
 import { apiFetch } from '../lib/api';
+import { logManualStudySession } from '../lib/studyApi';
 import {
   clampQuestionCounts,
   computeSmartQuestionCounts,
@@ -172,22 +173,32 @@ function groupQuestionsIntoSections(questions: QuestionRecord[]): ExamSection[] 
 }
 
 interface MockExamTimerProps {
+  token: string;
+  subject: string;
   durationMin: number;
   resetKey: string;
   pauseSignal: number;
 }
 
 const MockExamTimerInner: React.FC<MockExamTimerProps> = ({
+  token,
+  subject,
   durationMin,
   resetKey,
   pauseSignal,
 }) => {
   const [timerRunning, setTimerRunning] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  // 计入今日模考时长提交状态
+  const [loggingSession, setLoggingSession] = useState(false);
+  const [loggedMinutes, setLoggedMinutes] = useState<number | null>(null);
+  const [logError, setLogError] = useState('');
 
   useEffect(() => {
     setTimerRunning(false);
     setElapsedSeconds(0);
+    setLoggedMinutes(null);
+    setLogError('');
   }, [resetKey]);
 
   useEffect(() => {
@@ -204,34 +215,100 @@ const MockExamTimerInner: React.FC<MockExamTimerProps> = ({
     return () => window.clearInterval(id);
   }, [timerRunning]);
 
+  // 将本次模考计时写入今日学习时长（不足 1 分钟按 1 分钟计入）
+  const handleLogMockExamDuration = async () => {
+    if (loggingSession || loggedMinutes !== null || elapsedSeconds <= 0) return;
+    const minutes = Math.max(1, Math.round(elapsedSeconds / 60));
+    setLoggingSession(true);
+    setLogError('');
+    try {
+      await logManualStudySession(token, {
+        subject: subject || '综合备考',
+        activity_type: 'mock_exam',
+        title: '全真模考计时',
+        duration_minutes: minutes,
+      });
+      setLoggedMinutes(minutes);
+    } catch (err) {
+      setLogError(err instanceof Error ? err.message : '计入今日模考时长失败，请重试');
+    } finally {
+      setLoggingSession(false);
+    }
+  };
+
   return (
-    <div className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-xs font-mono tabular-nums">
-      <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-      <span className="text-[var(--text-primary)] font-semibold">
-        {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:
-        {String(elapsedSeconds % 60).padStart(2, '0')}
-      </span>
-      <span className="text-[11px] text-[var(--text-muted)]">/{durationMin}m</span>
-      <button
-        type="button"
-        onClick={() => setTimerRunning((r) => !r)}
-        aria-label={timerRunning ? '暂停计时' : '开始计时'}
-        className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--accent-text)]"
-      >
-        {timerRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-      </button>
-      {elapsedSeconds > 0 && (
+    <div className="inline-flex flex-wrap items-center gap-1.5">
+      <div className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-xs font-mono tabular-nums">
+        <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+        <span className="text-[var(--text-primary)] font-semibold">
+          {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:
+          {String(elapsedSeconds % 60).padStart(2, '0')}
+        </span>
+        <span className="text-[11px] text-[var(--text-muted)]">/{durationMin}m</span>
         <button
           type="button"
-          onClick={() => {
-            setTimerRunning(false);
-            setElapsedSeconds(0);
-          }}
-          aria-label="重置计时"
-          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+          onClick={() => setTimerRunning((r) => !r)}
+          aria-label={timerRunning ? '暂停计时' : '开始计时'}
+          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--accent-text)]"
         >
-          <RotateCcw className="w-3 h-3" />
+          {timerRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
         </button>
+        {elapsedSeconds > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setTimerRunning(false);
+              setElapsedSeconds(0);
+              setLoggedMinutes(null);
+              setLogError('');
+            }}
+            aria-label="重置计时"
+            className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+          >
+            <RotateCcw className="w-3 h-3" />
+          </button>
+        )}
+      </div>
+
+      {((elapsedSeconds > 0 && !timerRunning) || loggedMinutes !== null) && (
+        <button
+          type="button"
+          disabled={loggingSession || loggedMinutes !== null}
+          onClick={() => void handleLogMockExamDuration()}
+          title={
+            loggedMinutes !== null
+              ? `本次模考已计入 ${loggedMinutes} 分钟`
+              : elapsedSeconds < 60
+              ? '不足 1 分钟将按 1 分钟计入今日模考时长'
+              : `将本次 ${Math.max(1, Math.round(elapsedSeconds / 60))} 分钟计入今日模考时长`
+          }
+          className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-60 ${
+            loggedMinutes !== null
+              ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+              : 'border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90'
+          }`}
+        >
+          {loggingSession ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>计入中...</span>
+            </>
+          ) : loggedMinutes !== null ? (
+            <>
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>已计入 {loggedMinutes} 分钟</span>
+            </>
+          ) : (
+            <>
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>计入今日模考时长</span>
+            </>
+          )}
+        </button>
+      )}
+
+      {logError && (
+        <span className="text-[11px] text-red-600 dark:text-red-400">{logError}</span>
       )}
     </div>
   );
@@ -1657,6 +1734,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               {/* Mock Exam Timer + Instant Objective Self-Check */}
               <div className="col-span-2 sm:col-span-1 flex flex-wrap items-center gap-1.5 sm:ml-auto">
                 <MockExamTimer
+                  token={token}
+                  subject={activeExam.subject || subject}
                   durationMin={activeExam.duration_min}
                   resetKey={`${activeExam.id}::${activeExam.title}`}
                   pauseSignal={timerPauseSignal}

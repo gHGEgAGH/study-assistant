@@ -3,14 +3,21 @@ import {
   AlertCircle,
   AlertTriangle,
   Archive,
+  BookmarkPlus,
   BookOpen,
   BrainCircuit,
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Crop,
+  Download,
+  History,
   Loader2,
   Lock,
+  MessageSquare,
   RotateCcw,
   Search,
   Sparkles,
@@ -37,6 +44,7 @@ import { compressImageToBase64 } from '../lib/imageUtils';
 import { MathText } from './MathText';
 import { ImageCropperModal } from './ImageCropperModal';
 import { VoiceInputControl } from './VoiceInputControl';
+import { QuestionTutorDrawer } from './QuestionTutorDrawer';
 
 interface ReviewAdvisorTabProps {
   token: string;
@@ -61,7 +69,163 @@ interface ReviewAdvisorTabProps {
 }
 
 const ADVISOR_DRAFT_KEY = 'day_in_day_out_advisor_draft_v1';
+const ADVISOR_HISTORY_KEY = 'day_in_day_out_advisor_history_v1';
+const ADVISOR_HISTORY_MAX = 20;
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+// 导出讲义 PDF 隐藏容器强制浅色纸面 CSS 变量，确保深色主题下文字与公式清晰可读
+const ARCHIVE_PDF_LIGHT_VARS = {
+  '--bg-canvas': '#ffffff',
+  '--bg-surface': '#ffffff',
+  '--bg-subtle': '#f8fafc',
+  '--bg-hover': '#f8fafc',
+  '--text-primary': '#111827',
+  '--text-secondary': '#374151',
+  '--text-muted': '#4b5563',
+  '--border-subtle': '#d1d5db',
+  '--border-strong': '#9ca3af',
+  '--accent': '#2563eb',
+  '--accent-soft': '#eff6ff',
+  '--accent-text': '#1d4ed8',
+  '--code-bg': '#f1f5f9',
+  '--code-text': '#0f172a',
+} as unknown as React.CSSProperties;
+
+// 格式化本地日期为 YYYYMMDD（用于 PDF 文件名）
+function formatDateYYYYMMDD(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
+// 格式化本地日期为 YYYY-MM-DD（用于讲义 PDF 页眉）
+function formatDateDisplay(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+// 将单篇串讲归档的讲稿正文与验收微测验拼接为标准 Markdown
+function buildArchiveMarkdown(archive: TargetedReviewArchiveRecord): string {
+  const sections: string[] = [];
+  sections.push(`# ${archive.review_title || '专题串讲讲义'}`);
+
+  const metaParts: string[] = [`科目：${archive.subject}`];
+  if (archive.created_at) {
+    metaParts.push(`生成时间：${new Date(archive.created_at).toLocaleString('zh-CN')}`);
+  }
+  if (
+    Array.isArray(archive.weak_points_snapshot_json) &&
+    archive.weak_points_snapshot_json.length > 0
+  ) {
+    const kps = archive.weak_points_snapshot_json
+      .map((w) => w.knowledge_point)
+      .filter(Boolean)
+      .join('、');
+    if (kps) metaParts.push(`涵盖知识点：${kps}`);
+  }
+  sections.push(`> ${metaParts.join(' | ')}`);
+
+  if (archive.lecture_markdown?.trim()) {
+    sections.push(archive.lecture_markdown.trim());
+  }
+
+  const quizList = Array.isArray(archive.verification_quiz_json)
+    ? archive.verification_quiz_json
+    : [];
+  if (quizList.length > 0) {
+    const quizBlocks: string[] = ['## 验收微测验'];
+    quizList.forEach((q, idx) => {
+      const qNum = q.q_num || idx + 1;
+      const lines: string[] = [
+        `### 第 ${qNum} 题${q.knowledge_point ? `（${q.knowledge_point}）` : ''}`,
+      ];
+      if (q.stem?.trim()) {
+        lines.push(q.stem.trim());
+      }
+      if (Array.isArray(q.options) && q.options.length > 0) {
+        const optLines = q.options.map((opt, optIdx) => {
+          const letter = OPTION_LETTERS[optIdx] || String(optIdx + 1);
+          return `- ${letter}. ${opt}`;
+        });
+        lines.push(optLines.join('\n'));
+      }
+      if (q.answer?.trim()) {
+        lines.push(`**参考答案：** ${q.answer.trim()}`);
+      }
+      if (q.analysis?.trim()) {
+        lines.push(`**解析：** ${q.analysis.trim()}`);
+      }
+      quizBlocks.push(lines.join('\n\n'));
+    });
+    sections.push(quizBlocks.join('\n\n'));
+  }
+
+  return sections.join('\n\n');
+}
+
+// 本地难题剖析历史记录结构（不含任何账号敏感信息）
+interface AdvisorHistoryItem {
+  id: string;
+  subject: Subject;
+  knowledgePoint: string;
+  subModule: string;
+  transcribedProblem: string;
+  solutionSteps: string;
+  keyTakeaways: string;
+  pitfallNote: string;
+  completedAt: number;
+}
+
+function readAdvisorHistory(): AdvisorHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(ADVISOR_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is AdvisorHistoryItem =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.transcribedProblem === 'string'
+      )
+      .slice(0, ADVISOR_HISTORY_MAX);
+  } catch {
+    return [];
+  }
+}
+
+function writeAdvisorHistory(items: AdvisorHistoryItem[]): void {
+  try {
+    localStorage.setItem(
+      ADVISOR_HISTORY_KEY,
+      JSON.stringify(items.slice(0, ADVISOR_HISTORY_MAX))
+    );
+  } catch {
+    // 忽略本地存储不可用或配额溢出
+  }
+}
+
+// 拼接外部难题剖析上下文供 AI 助教随题追问使用
+function buildAdvisorTutorContext(params: {
+  transcribedProblem: string;
+  solutionSteps: string;
+  keyTakeaways: string;
+  pitfallNote: string;
+}): string {
+  return [
+    params.transcribedProblem ? `【题目还原】\n${params.transcribedProblem}` : '',
+    params.solutionSteps ? `【分步拆解与解答】\n${params.solutionSteps}` : '',
+    params.keyTakeaways ? `【关键结论】\n${params.keyTakeaways}` : '',
+    params.pitfallNote ? `【避坑提醒】\n${params.pitfallNote}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
 
 function readAdvisorDraft(): {
   subject?: Subject;
@@ -161,6 +325,25 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [archiveStatusFilter, setArchiveStatusFilter] = useState<'all' | 'pending' | 'passed'>(
     'all'
   );
+  // 串讲归档关键词搜索、Markdown 复制与讲义 PDF 导出状态
+  const [archiveKeyword, setArchiveKeyword] = useState('');
+  const [copiedArchiveId, setCopiedArchiveId] = useState<string | null>(null);
+  const [archiveActionNotice, setArchiveActionNotice] = useState('');
+  const [archiveActionError, setArchiveActionError] = useState('');
+  const [exportingArchivePdf, setExportingArchivePdf] = useState(false);
+  const [archivePdfProgress, setArchivePdfProgress] = useState('');
+  const [archivePdfTarget, setArchivePdfTarget] = useState<TargetedReviewArchiveRecord | null>(
+    null
+  );
+  const [lastArchivePdf, setLastArchivePdf] = useState<{
+    filename: string;
+    blobUrl: string;
+    pageCount: number;
+  } | null>(null);
+  const archiveExportRef = useRef<HTMLDivElement>(null);
+  const archivePdfBlobUrlRef = useRef<string | null>(null);
+  const copyNoticeTimerRef = useRef<number | null>(null);
+
   const [activeArchiveId, setActiveArchiveId] = useState<string | null>(null);
   const [selectedQuizOptions, setSelectedQuizOptions] = useState<Record<number, number>>({});
   const [selfCheckCompleted, setSelfCheckCompleted] = useState(false);
@@ -170,6 +353,23 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [deletingArchiveId, setDeletingArchiveId] = useState<string | null>(null);
   const [confirmDeleteArchiveId, setConfirmDeleteArchiveId] = useState<string | null>(null);
   const [highlightLecture, setHighlightLecture] = useState(false);
+
+  // 随题追问 AI 助教抽屉状态
+  const [tutorOpen, setTutorOpen] = useState(false);
+  const [tutorTitle, setTutorTitle] = useState('');
+  const [tutorContextText, setTutorContextText] = useState('');
+
+  // 一键收入错题本状态（按剖析记录键防重）
+  const [savingWrongKey, setSavingWrongKey] = useState<string | null>(null);
+  const [savedWrongKeys, setSavedWrongKeys] = useState<Record<string, boolean>>({});
+  const [saveWrongError, setSaveWrongError] = useState('');
+
+  // 最近剖析历史（localStorage 本地保存，最多 20 条）
+  const [advisorHistory, setAdvisorHistory] = useState<AdvisorHistoryItem[]>(() =>
+    readAdvisorHistory()
+  );
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
 
   const analyzing = advisorTask?.status === 'running';
   const analysisResult =
@@ -221,7 +421,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     }
   }, [subject, problemText, imagePreview, imageBase64, imageMime, selectedWeakIds]);
 
-  // Clear submitted problem draft once external problem analysis succeeds
+  // 外部难题剖析完成时清空草稿、高亮结果，并写入最近剖析历史（最多保留 20 条）
   useEffect(() => {
     if (
       advisorTask?.status === 'done' &&
@@ -234,14 +434,44 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       setImageBase64('');
       setLastRawImageFile(null);
       setDraftSavedAt(null);
+      setSaveWrongError('');
       setHighlightResult(true);
+
+      const doneAnalysis = advisorTask.result?.analysis;
+      if (doneAnalysis) {
+        const completedAt = advisorTask.completedAt;
+        const recordId = `${advisorTask.id || 'advisor'}_${completedAt}`;
+        const historySubject = advisorTask.subject || subject;
+        setAdvisorHistory((prev) => {
+          if (
+            prev.some((item) => item.id === recordId || item.completedAt === completedAt)
+          ) {
+            return prev;
+          }
+          const nextItem: AdvisorHistoryItem = {
+            id: recordId,
+            subject: historySubject,
+            knowledgePoint: doneAnalysis.knowledge_point || '',
+            subModule: doneAnalysis.sub_module || '',
+            transcribedProblem: doneAnalysis.transcribed_problem || '',
+            solutionSteps: doneAnalysis.solution_steps || '',
+            keyTakeaways: doneAnalysis.key_takeaways || '',
+            pitfallNote: doneAnalysis.pitfall_note || '',
+            completedAt,
+          };
+          const next = [nextItem, ...prev].slice(0, ADVISOR_HISTORY_MAX);
+          writeAdvisorHistory(next);
+          return next;
+        });
+      }
+
       requestAnimationFrame(() => {
         analysisResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
       const timer = setTimeout(() => setHighlightResult(false), 3200);
       return () => clearTimeout(timer);
     }
-  }, [advisorTask?.status, advisorTask?.completedAt]);
+  }, [advisorTask?.status, advisorTask?.completedAt, advisorTask?.id, advisorTask?.subject, advisorTask?.result, subject]);
 
   // Sync active archive selection when targetedReviews list changes or new review finishes
   useEffect(() => {
@@ -253,6 +483,20 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       setActiveArchiveId(targetedReviews[0].id);
     }
   }, [targetedReviews, activeArchiveId]);
+
+  // 组件卸载时清理 PDF Blob URL 与复制提示定时器
+  useEffect(() => {
+    return () => {
+      if (archivePdfBlobUrlRef.current) {
+        URL.revokeObjectURL(archivePdfBlobUrlRef.current);
+        archivePdfBlobUrlRef.current = null;
+      }
+      if (copyNoticeTimerRef.current) {
+        window.clearTimeout(copyNoticeTimerRef.current);
+        copyNoticeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Scroll & highlight targeted review archive when background job finishes or user clicks toast CTA
   useEffect(() => {
@@ -355,6 +599,89 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     });
   };
 
+  // 打开随题追问 AI 助教抽屉
+  const handleOpenAdvisorTutor = (params: {
+    title: string;
+    transcribedProblem: string;
+    solutionSteps: string;
+    keyTakeaways: string;
+    pitfallNote: string;
+  }) => {
+    setTutorTitle(params.title);
+    setTutorContextText(
+      buildAdvisorTutorContext({
+        transcribedProblem: params.transcribedProblem,
+        solutionSteps: params.solutionSteps,
+        keyTakeaways: params.keyTakeaways,
+        pitfallNote: params.pitfallNote,
+      })
+    );
+    setTutorOpen(true);
+  };
+
+  // 将剖析结果一键收入错题本（调用 /api/wrong-questions/manual）
+  const handleSaveToWrongBook = async (params: {
+    recordKey: string;
+    targetSubject: Subject;
+    subModule: string;
+    knowledgePoint: string;
+    transcribedProblem: string;
+    solutionSteps: string;
+    keyTakeaways: string;
+    pitfallNote: string;
+  }) => {
+    if (savedWrongKeys[params.recordKey] || savingWrongKey === params.recordKey) return;
+    setSavingWrongKey(params.recordKey);
+    setSaveWrongError('');
+    try {
+      const mergedAnalysis = [
+        params.solutionSteps || '',
+        params.keyTakeaways ? `【关键结论】${params.keyTakeaways}` : '',
+        params.pitfallNote ? `【避坑提醒】${params.pitfallNote}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      await apiFetch('/api/wrong-questions/manual', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: params.targetSubject || subject,
+          unitTag: params.subModule || '外部难题剖析',
+          knowledgePoint: params.knowledgePoint || params.subModule || '难题剖析考点',
+          qType: '解答题',
+          stem: (params.transcribedProblem || '').trim() || '外部难题剖析题目',
+          answer: params.solutionSteps || '',
+          analysis: mergedAnalysis,
+          errorReason: params.pitfallNote || '难题剖析收入错题本',
+        }),
+      });
+      setSavedWrongKeys((prev) => ({ ...prev, [params.recordKey]: true }));
+      void onVerificationSuccess().catch(() => {});
+    } catch (err) {
+      setSaveWrongError(err instanceof Error ? err.message : '收入错题本失败，请稍后重试');
+    } finally {
+      setSavingWrongKey(null);
+    }
+  };
+
+  // 清空本地难题剖析历史
+  const handleClearAdvisorHistory = () => {
+    setAdvisorHistory([]);
+    setExpandedHistoryId(null);
+    try {
+      localStorage.removeItem(ADVISOR_HISTORY_KEY);
+    } catch {
+      // 忽略本地存储移除异常
+    }
+  };
+
+  const currentAnalysisKey = advisorTask
+    ? `${advisorTask.id || 'advisor'}_${advisorTask.completedAt || 'done'}`
+    : 'current_advisor';
+  const currentAnalysisSubject = advisorTask?.subject || subject;
+  const isCurrentSavedWrong = Boolean(savedWrongKeys[currentAnalysisKey]);
+  const isCurrentSavingWrong = savingWrongKey === currentAnalysisKey;
+
   const toggleWeakId = (id: string) => {
     setSelectedWeakIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -387,21 +714,49 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     });
   };
 
-  const filteredArchives = targetedReviews.filter((item) => {
-    if (archiveSubjectFilter !== '全部' && item.subject !== archiveSubjectFilter) return false;
-    if (archiveStatusFilter !== 'all' && item.status !== archiveStatusFilter) return false;
-    return true;
-  });
+  const filteredArchives = useMemo(() => {
+    const kw = archiveKeyword.trim().toLowerCase();
+    return targetedReviews.filter((item) => {
+      if (archiveSubjectFilter !== '全部' && item.subject !== archiveSubjectFilter) return false;
+      if (archiveStatusFilter !== 'all' && item.status !== archiveStatusFilter) return false;
+      if (kw) {
+        const weakText = Array.isArray(item.weak_points_snapshot_json)
+          ? item.weak_points_snapshot_json
+              .map((w) => `${w.knowledge_point || ''} ${w.sub_module || ''}`)
+              .join(' ')
+          : '';
+        const quizKpText = Array.isArray(item.verification_quiz_json)
+          ? item.verification_quiz_json.map((q) => q.knowledge_point || '').join(' ')
+          : '';
+        const searchable = [
+          item.review_title,
+          item.lecture_markdown,
+          weakText,
+          quizKpText,
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase();
+        if (!searchable.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [targetedReviews, archiveSubjectFilter, archiveStatusFilter, archiveKeyword]);
 
   const activeArchive =
-    filteredArchives.find((a) => a.id === activeArchiveId) ||
-    targetedReviews.find((a) => a.id === activeArchiveId) ||
-    filteredArchives[0] ||
-    null;
+    filteredArchives.find((a) => a.id === activeArchiveId) || filteredArchives[0] || null;
+
+  const hasArchiveFilter =
+    archiveSubjectFilter !== '全部' ||
+    archiveStatusFilter !== 'all' ||
+    Boolean(archiveKeyword.trim());
 
   const handleSelectArchive = (archive: TargetedReviewArchiveRecord) => {
     setActiveArchiveId(archive.id);
     setLocalReviewError('');
+    setArchiveActionError('');
+    setArchiveActionNotice('');
+    setLastArchivePdf(null);
     setVerifyFeedback(null);
     setShowQuizAnswers(archive.status === 'passed');
     setSelfCheckCompleted(archive.status === 'passed');
@@ -416,6 +771,97 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
       }
     }
     setSelectedQuizOptions(restored);
+  };
+
+  // 复制当前归档的讲稿与验收微测验 Markdown 到剪贴板
+  const handleCopyArchiveMarkdown = async (archive: TargetedReviewArchiveRecord) => {
+    setArchiveActionError('');
+    setArchiveActionNotice('');
+    setLastArchivePdf(null);
+    try {
+      const markdown = buildArchiveMarkdown(archive);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(markdown);
+      } else {
+        // 非 HTTPS 环境的剪贴板降级复制方案
+        const textarea = document.createElement('textarea');
+        textarea.value = markdown;
+        textarea.style.position = 'fixed';
+        textarea.style.left = '-100000px';
+        document.body.appendChild(textarea);
+        textarea.select();
+        const ok = document.execCommand('copy');
+        textarea.remove();
+        if (!ok) {
+          throw new Error('浏览器未授予剪贴板写入权限。');
+        }
+      }
+
+      setCopiedArchiveId(archive.id);
+      setArchiveActionNotice('已复制讲稿正文与验收微测验 Markdown 到剪贴板。');
+      if (copyNoticeTimerRef.current) {
+        window.clearTimeout(copyNoticeTimerRef.current);
+      }
+      copyNoticeTimerRef.current = window.setTimeout(() => {
+        setCopiedArchiveId(null);
+        copyNoticeTimerRef.current = null;
+      }, 2500);
+    } catch (err) {
+      setArchiveActionError(
+        err instanceof Error ? `复制 Markdown 失败：${err.message}` : '复制 Markdown 失败，请重试。'
+      );
+    }
+  };
+
+  // 导出当前选中的串讲归档为 A4 讲义 PDF（动态加载 pdfExport）
+  const handleExportArchivePdf = async (archive: TargetedReviewArchiveRecord) => {
+    setArchiveActionError('');
+    setArchiveActionNotice('');
+    setExportingArchivePdf(true);
+    setArchivePdfProgress('正在排版串讲讲义与公式...');
+    setArchivePdfTarget(archive);
+
+    try {
+      // 等待隐藏 A4 容器完成 DOM 挂载与 KaTeX 渲染
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+
+      if (!archiveExportRef.current) {
+        throw new Error('讲义 PDF 导出容器未就绪，请重试。');
+      }
+
+      const { exportExamElementToPdf } = await import('../lib/pdfExport');
+      const safeTitle = (archive.review_title || archive.subject || '专题串讲')
+        .replace(/[\\/:*?"<>|\s]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40);
+      const filename = `串讲_${safeTitle || archive.subject}_${formatDateYYYYMMDD()}`;
+
+      const result = await exportExamElementToPdf(archiveExportRef.current, {
+        filename,
+        onProgress: (msg) => setArchivePdfProgress(msg),
+      });
+
+      if (archivePdfBlobUrlRef.current) {
+        URL.revokeObjectURL(archivePdfBlobUrlRef.current);
+      }
+      archivePdfBlobUrlRef.current = result.blobUrl;
+      setLastArchivePdf({
+        filename: result.filename,
+        blobUrl: result.blobUrl,
+        pageCount: result.pageCount,
+      });
+      setArchiveActionNotice(`已导出《${result.filename}》（共 ${result.pageCount} 页）。`);
+    } catch (err) {
+      setArchiveActionError(
+        err instanceof Error ? err.message : '导出讲义 PDF 失败，请重试。'
+      );
+    } finally {
+      setExportingArchivePdf(false);
+      setArchivePdfProgress('');
+      setArchivePdfTarget(null);
+    }
   };
 
   const handleSubmitArchiveVerification = async (archiveId: string) => {
@@ -807,6 +1253,82 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                 <span>匹配本地讲义 {analysisResult.localRefsCount} 段</span>
               </div>
 
+              {/* 快捷操作栏：随题追问 AI + 一键收入错题本 */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleOpenAdvisorTutor({
+                      title: `难题剖析 · ${
+                        analysisResult.analysis.knowledge_point ||
+                        analysisResult.analysis.sub_module
+                      }`,
+                      transcribedProblem: analysisResult.analysis.transcribed_problem,
+                      solutionSteps: analysisResult.analysis.solution_steps,
+                      keyTakeaways: analysisResult.analysis.key_takeaways,
+                      pitfallNote: analysisResult.analysis.pitfall_note,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-xs font-medium transition-colors"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  不懂？追问 AI
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isCurrentSavingWrong || isCurrentSavedWrong}
+                  onClick={() =>
+                    void handleSaveToWrongBook({
+                      recordKey: currentAnalysisKey,
+                      targetSubject: currentAnalysisSubject,
+                      subModule: analysisResult.analysis.sub_module,
+                      knowledgePoint: analysisResult.analysis.knowledge_point,
+                      transcribedProblem: analysisResult.analysis.transcribed_problem,
+                      solutionSteps: analysisResult.analysis.solution_steps,
+                      keyTakeaways: analysisResult.analysis.key_takeaways,
+                      pitfallNote: analysisResult.analysis.pitfall_note,
+                    })
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors disabled:opacity-70 ${
+                    isCurrentSavedWrong
+                      ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                  }`}
+                >
+                  {isCurrentSavingWrong ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      正在收入错题本...
+                    </>
+                  ) : isCurrentSavedWrong ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" />
+                      已收入错题本
+                    </>
+                  ) : (
+                    <>
+                      <BookmarkPlus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      一键收入错题本
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {saveWrongError && (
+                <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex items-center justify-between gap-2">
+                  <span>{saveWrongError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSaveWrongError('')}
+                    aria-label="关闭收入错题错误提示"
+                    className="hover:opacity-75"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               <div className="p-4 rounded-xl academic-subtle space-y-1.5">
                 <div className="text-xs font-semibold text-[var(--text-secondary)]">题目还原</div>
                 <MathText
@@ -824,6 +1346,18 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                   className="text-sm"
                 />
               </div>
+
+              {analysisResult.analysis.key_takeaways && (
+                <div className="p-4 rounded-xl academic-subtle space-y-1.5">
+                  <div className="text-xs font-semibold text-[var(--accent-text)]">
+                    关键结论与解题通法
+                  </div>
+                  <MathText
+                    content={analysisResult.analysis.key_takeaways}
+                    className="text-xs text-[var(--text-secondary)]"
+                  />
+                </div>
+              )}
 
               <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-1.5">
                 <div className="text-xs font-semibold text-amber-800 dark:text-amber-300">
@@ -858,6 +1392,198 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               )}
             </div>
           )}
+
+          {/* 可折叠的最近剖析历史（本地 localStorage，最多 20 条） */}
+          <div className="pt-4 border-t border-[var(--border-subtle)] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setHistoryOpen((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] transition-colors"
+              >
+                {historyOpen ? (
+                  <ChevronDown className="w-4 h-4 text-[var(--text-muted)]" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[var(--text-muted)]" />
+                )}
+                <History className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                <span>最近剖析历史（{advisorHistory.length}）</span>
+              </button>
+
+              {advisorHistory.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearAdvisorHistory}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 transition-colors"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  清空历史
+                </button>
+              )}
+            </div>
+
+            {historyOpen && (
+              <div className="space-y-2.5">
+                {saveWrongError && !analysisResult && (
+                  <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex items-center justify-between gap-2">
+                    <span>{saveWrongError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setSaveWrongError('')}
+                      aria-label="关闭收入错题错误提示"
+                      className="hover:opacity-75"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+                {advisorHistory.length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)] py-2">
+                    暂无本地剖析历史，每次难题剖析完成后会自动保存在本机（最多 20 条）。
+                  </p>
+                ) : (
+                  advisorHistory.map((item) => {
+                    const isExpanded = expandedHistoryId === item.id;
+                    const isSaved = Boolean(savedWrongKeys[item.id]);
+                    const isSaving = savingWrongKey === item.id;
+                    const formattedDate = new Date(item.completedAt).toLocaleString('zh-CN', {
+                      month: '2-digit',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+                    const stemSummary = item.transcribedProblem.replace(/\s+/g, ' ').trim();
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedHistoryId((prev) => (prev === item.id ? null : item.id))
+                          }
+                          className="w-full text-left px-3.5 py-2.5 hover:bg-[var(--bg-hover)] transition-colors space-y-1"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium shrink-0">
+                                {item.subject}
+                              </span>
+                              <span className="font-semibold text-[var(--text-primary)] truncate">
+                                {item.knowledgePoint || item.subModule || '外部难题'}
+                              </span>
+                            </div>
+                            <span className="text-[var(--text-muted)] font-mono tabular-nums shrink-0">
+                              {formattedDate}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[var(--text-secondary)] line-clamp-1">
+                            {stemSummary || '（无题干摘要）'}
+                          </p>
+                        </button>
+
+                        {isExpanded && (
+                          <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--border-subtle)] space-y-3 bg-[var(--bg-canvas)]/35">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleOpenAdvisorTutor({
+                                    title: `历史剖析 · ${
+                                      item.knowledgePoint || item.subModule || item.subject
+                                    }`,
+                                    transcribedProblem: item.transcribedProblem,
+                                    solutionSteps: item.solutionSteps,
+                                    keyTakeaways: item.keyTakeaways,
+                                    pitfallNote: item.pitfallNote,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-[11px] font-medium transition-colors"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                不懂？追问 AI
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isSaving || isSaved}
+                                onClick={() =>
+                                  void handleSaveToWrongBook({
+                                    recordKey: item.id,
+                                    targetSubject: item.subject,
+                                    subModule: item.subModule,
+                                    knowledgePoint: item.knowledgePoint,
+                                    transcribedProblem: item.transcribedProblem,
+                                    solutionSteps: item.solutionSteps,
+                                    keyTakeaways: item.keyTakeaways,
+                                    pitfallNote: item.pitfallNote,
+                                  })
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors disabled:opacity-70 ${
+                                  isSaved
+                                    ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {isSaving ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : isSaved ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <BookmarkPlus className="w-3 h-3 text-[var(--accent-text)]" />
+                                )}
+                                {isSaving ? '收入中...' : isSaved ? '已收入错题本' : '一键收入错题本'}
+                              </button>
+                            </div>
+
+                            <div className="p-3 rounded-lg academic-subtle space-y-1">
+                              <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                                题目还原
+                              </div>
+                              <MathText content={item.transcribedProblem} className="text-xs" />
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                                分步拆解与解答
+                              </div>
+                              <MathText content={item.solutionSteps} className="text-xs" />
+                            </div>
+
+                            {item.keyTakeaways && (
+                              <div className="p-3 rounded-lg academic-subtle space-y-1">
+                                <div className="text-[11px] font-semibold text-[var(--accent-text)]">
+                                  关键结论
+                                </div>
+                                <MathText
+                                  content={item.keyTakeaways}
+                                  className="text-xs text-[var(--text-secondary)]"
+                                />
+                              </div>
+                            )}
+
+                            {item.pitfallNote && (
+                              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 space-y-1">
+                                <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                                  避坑提醒
+                                </div>
+                                <MathText
+                                  content={item.pitfallNote}
+                                  className="text-xs text-amber-900 dark:text-amber-200"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Right: Weak Points Memory Dashboard & Targeted Verification */}
@@ -1122,6 +1848,29 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
               <option value="pending">待完成验收</option>
               <option value="passed">已验收通过</option>
             </select>
+
+            {/* 串讲归档关键词搜索框 */}
+            <div className="relative min-w-[200px] sm:w-60">
+              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={archiveKeyword}
+                onChange={(e) => setArchiveKeyword(e.target.value)}
+                placeholder="搜索标题 / 讲稿正文 / 知识点…"
+                aria-label="搜索串讲归档"
+                className="w-full pl-8.5 pr-7 py-1.5 text-xs academic-input rounded-xl"
+              />
+              {archiveKeyword && (
+                <button
+                  type="button"
+                  onClick={() => setArchiveKeyword('')}
+                  aria-label="清空归档搜索"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1139,13 +1888,32 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
         )}
 
         {filteredArchives.length === 0 ? (
-          <div className="py-10 text-center space-y-2">
+          <div className="py-10 text-center space-y-2.5">
             <p className="text-sm font-medium text-[var(--text-primary)]">
-              暂无已归档的串讲与验收记录
+              {hasArchiveFilter && targetedReviews.length > 0
+                ? '当前筛选或搜索条件下暂无匹配的串讲归档'
+                : '暂无已归档的串讲与验收记录'}
             </p>
             <p className="text-xs text-[var(--text-muted)]">
-              在上方 02 区勾选薄弱点点击「生成串讲 + 验收」，完成后将自动长期归档至此。
+              {hasArchiveFilter && targetedReviews.length > 0
+                ? '可以尝试修改搜索关键词或重置科目/状态筛选条件。'
+                : '在上方 02 区勾选薄弱点点击「生成串讲 + 验收」，完成后将自动长期归档至此。'}
             </p>
+            {hasArchiveFilter && targetedReviews.length > 0 && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setArchiveSubjectFilter('全部');
+                    setArchiveStatusFilter('all');
+                    setArchiveKeyword('');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+                >
+                  重置归档筛选
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1267,20 +2035,107 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                     </h3>
                   </div>
 
-                  {Array.isArray(activeArchive.weak_points_snapshot_json) &&
-                    activeArchive.weak_points_snapshot_json.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {activeArchive.weak_points_snapshot_json.map((w) => (
-                          <span
-                            key={w.id}
-                            className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[var(--text-secondary)]"
-                          >
-                            {w.knowledge_point}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                  {/* 归档阅读区顶部操作按钮排：复制 Markdown + 导出讲义 PDF */}
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyArchiveMarkdown(activeArchive)}
+                      className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                        copiedArchiveId === activeArchive.id
+                          ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {copiedArchiveId === activeArchive.id ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          已复制 Markdown
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                          复制 Markdown
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={exportingArchivePdf}
+                      onClick={() => void handleExportArchivePdf(activeArchive)}
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-xs font-medium transition-colors whitespace-nowrap disabled:opacity-55"
+                    >
+                      {exportingArchivePdf ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          {archivePdfProgress || '导出 PDF 中...'}
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3.5 h-3.5" />
+                          导出讲义 PDF
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
+
+                {archiveActionNotice && (
+                  <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span>{archiveActionNotice}</span>
+                      {lastArchivePdf && (
+                        <a
+                          href={lastArchivePdf.blobUrl}
+                          download={lastArchivePdf.filename}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600/15 hover:bg-emerald-600/25 font-semibold underline-offset-2 hover:underline"
+                        >
+                          <Download className="w-3 h-3" />
+                          重新下载 PDF
+                        </a>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setArchiveActionNotice('');
+                        setLastArchivePdf(null);
+                      }}
+                      aria-label="关闭归档操作提示"
+                      className="hover:opacity-75 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {archiveActionError && (
+                  <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-600 dark:text-red-400 flex items-center justify-between gap-2">
+                    <span>{archiveActionError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setArchiveActionError('')}
+                      aria-label="关闭归档错误提示"
+                      className="hover:opacity-75 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {Array.isArray(activeArchive.weak_points_snapshot_json) &&
+                  activeArchive.weak_points_snapshot_json.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeArchive.weak_points_snapshot_json.map((w) => (
+                        <span
+                          key={w.id}
+                          className="text-[11px] px-2 py-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[var(--text-secondary)]"
+                        >
+                          {w.knowledge_point}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
                 {/* Lecture Content */}
                 <div className="p-5 rounded-xl academic-subtle">
@@ -1464,6 +2319,235 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
         }}
         onCancel={() => setPendingCropFile(null)}
       />
+
+      <QuestionTutorDrawer
+        token={token}
+        open={tutorOpen}
+        onClose={() => setTutorOpen(false)}
+        contextType="advisor"
+        contextTitle={tutorTitle}
+        contextText={tutorContextText}
+      />
+
+      {/* 隐藏 A4 串讲讲义 PDF 导出容器（仅渲染当前选中的归档，浅色白底黑字） */}
+      <div
+        ref={archiveExportRef}
+        aria-hidden="true"
+        style={{
+          ...ARCHIVE_PDF_LIGHT_VARS,
+          position: 'fixed',
+          left: '-100000px',
+          top: 0,
+          width: '794px',
+          background: '#ffffff',
+          color: '#111827',
+          padding: '40px',
+          zIndex: -9999,
+          fontFamily:
+            'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+        }}
+      >
+        {archivePdfTarget && (
+          <div style={{ color: '#111827', background: '#ffffff' }}>
+            {/* 讲义页眉 */}
+            <div
+              style={{
+                borderBottom: '2px solid #1f2937',
+                paddingBottom: '14px',
+                marginBottom: '20px',
+              }}
+            >
+              <h1
+                style={{
+                  fontSize: '21px',
+                  fontWeight: 700,
+                  margin: 0,
+                  color: '#111827',
+                  lineHeight: 1.4,
+                }}
+              >
+                {archivePdfTarget.review_title}
+              </h1>
+              <div
+                style={{
+                  marginTop: '8px',
+                  fontSize: '12px',
+                  color: '#4b5563',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '14px',
+                }}
+              >
+                <span>科目：{archivePdfTarget.subject}</span>
+                <span>导出日期：{formatDateDisplay()}</span>
+                <span>
+                  验收状态：
+                  {archivePdfTarget.status === 'passed'
+                    ? `已通过（${archivePdfTarget.pass_score}%）`
+                    : '待验收'}
+                </span>
+              </div>
+              {Array.isArray(archivePdfTarget.weak_points_snapshot_json) &&
+                archivePdfTarget.weak_points_snapshot_json.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: '8px',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '6px',
+                      fontSize: '11px',
+                    }}
+                  >
+                    {archivePdfTarget.weak_points_snapshot_json.map((w) => (
+                      <span
+                        key={w.id}
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: '4px',
+                          background: '#f3f4f6',
+                          border: '1px solid #d1d5db',
+                          color: '#374151',
+                        }}
+                      >
+                        {w.knowledge_point}
+                      </span>
+                    ))}
+                  </div>
+                )}
+            </div>
+
+            {/* 串讲正文 */}
+            <div
+              style={{
+                marginBottom: '24px',
+                padding: '16px 18px',
+                borderRadius: '8px',
+                background: '#f8fafc',
+                border: '1px solid #e5e7eb',
+                whiteSpace: 'pre-wrap',
+                fontSize: '13px',
+                lineHeight: 1.75,
+                color: '#111827',
+              }}
+            >
+              <MathText content={archivePdfTarget.lecture_markdown} className="text-[13px]" />
+            </div>
+
+            {/* 验收微测验 */}
+            {Array.isArray(archivePdfTarget.verification_quiz_json) &&
+              archivePdfTarget.verification_quiz_json.length > 0 && (
+                <div>
+                  <h2
+                    style={{
+                      fontSize: '16px',
+                      fontWeight: 700,
+                      margin: '0 0 14px 0',
+                      paddingBottom: '8px',
+                      borderBottom: '1px solid #d1d5db',
+                      color: '#111827',
+                    }}
+                  >
+                    验收微测验（共 {archivePdfTarget.verification_quiz_json.length} 题）
+                  </h2>
+
+                  {archivePdfTarget.verification_quiz_json.map((q, idx) => (
+                    <div
+                      key={q.q_num || idx}
+                      className="print-avoid-break"
+                      style={{
+                        pageBreakInside: 'avoid',
+                        breakInside: 'avoid',
+                        border: '1px solid #d1d5db',
+                        borderRadius: '8px',
+                        padding: '14px 16px',
+                        marginBottom: '14px',
+                        background: '#ffffff',
+                        color: '#111827',
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color: '#374151',
+                          marginBottom: '6px',
+                        }}
+                      >
+                        第 {q.q_num || idx + 1} 题
+                        {q.knowledge_point ? ` · ${q.knowledge_point}` : ''}
+                      </div>
+
+                      {/* 题干 */}
+                      <div
+                        style={{
+                          whiteSpace: 'pre-wrap',
+                          fontSize: '13px',
+                          color: '#111827',
+                          marginBottom: '8px',
+                        }}
+                      >
+                        <MathText content={q.stem} className="text-[13px]" />
+                      </div>
+
+                      {/* 选项 */}
+                      {Array.isArray(q.options) && q.options.length > 0 && (
+                        <div style={{ marginBottom: '10px', paddingLeft: '6px' }}>
+                          {q.options.map((opt, optIdx) => (
+                            <div
+                              key={optIdx}
+                              style={{
+                                display: 'flex',
+                                gap: '6px',
+                                marginBottom: '4px',
+                                fontSize: '12px',
+                                color: '#1f2937',
+                                whiteSpace: 'pre-wrap',
+                              }}
+                            >
+                              <span style={{ fontWeight: 600 }}>
+                                {OPTION_LETTERS[optIdx] || optIdx + 1}.
+                              </span>
+                              <div style={{ flex: 1 }}>
+                                <MathText content={opt} className="text-[12px]" />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* 参考答案与解析 */}
+                      {(q.answer || q.analysis) && (
+                        <div
+                          style={{
+                            padding: '10px 12px',
+                            borderRadius: '6px',
+                            background: '#f8fafc',
+                            border: '1px solid #e5e7eb',
+                            fontSize: '12px',
+                            color: '#1f2937',
+                          }}
+                        >
+                          {q.answer && (
+                            <div style={{ marginBottom: q.analysis ? '6px' : 0, whiteSpace: 'pre-wrap' }}>
+                              <strong style={{ color: '#065f46' }}>参考答案：</strong>
+                              <MathText content={q.answer} className="text-[12px]" />
+                            </div>
+                          )}
+                          {q.analysis && (
+                            <div style={{ whiteSpace: 'pre-wrap' }}>
+                              <strong style={{ color: '#374151' }}>解析：</strong>
+                              <MathText content={q.analysis} className="text-[12px]" />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

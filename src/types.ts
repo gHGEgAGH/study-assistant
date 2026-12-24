@@ -112,6 +112,33 @@ export interface ExamRecord {
   created_at: string;
 }
 
+// 模考交卷成绩单单题明细项
+export interface ExamSubmissionPerQuestionItem {
+  index: number;
+  questionId?: string;
+  score: number;
+  maxScore: number;
+  isCorrect: boolean;
+  knowledgePoint?: string;
+}
+
+// 模考交卷成绩单归档记录
+export interface ExamSubmissionRecord {
+  id: string;
+  user_id: string;
+  exam_id: string | null;
+  subject: Subject;
+  source: string;
+  total_questions: number;
+  correct_count: number;
+  total_score: number;
+  max_score: number;
+  accuracy_pct: number | null;
+  duration_seconds: number | null;
+  per_question_json: unknown[];
+  created_at: string;
+}
+
 export interface QuestionRecord {
   id: string;
   exam_id: string;

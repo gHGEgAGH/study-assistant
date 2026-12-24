@@ -1,16 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
   BrainCircuit,
   Camera,
+  Download,
   Eye,
   EyeOff,
   FileText,
   Loader2,
+  MessageSquare,
   MoreHorizontal,
   PenLine,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
   Upload,
@@ -20,16 +23,19 @@ import {
   MasteryStatus,
   ProviderChoice,
   PublicConfig,
+  ReviewScheduleRecord,
   Subject,
   SubjectConfig,
   WrongQuestionRecord,
 } from '../types';
 import { apiFetch } from '../lib/api';
+import { fetchReviewSchedules, submitReviewAttempt } from '../lib/studyApi';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import { extractDocumentInBrowser } from '../lib/docParser';
 import { getSubjectColorStyle } from '../lib/subjects';
 import { MathText } from './MathText';
 import { ImageCropperModal } from './ImageCropperModal';
+import { QuestionTutorDrawer } from './QuestionTutorDrawer';
 
 interface WrongBookTabProps {
   token: string;
@@ -80,6 +86,42 @@ const QUESTION_TYPES = [
   '英语阅读/写作',
 ];
 
+const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+// 导出 PDF 隐藏容器强制浅色纸面 CSS 变量，确保深色/护眼主题下导出的文字与公式清晰可读
+const PDF_LIGHT_PAPER_VARS = {
+  '--bg-canvas': '#ffffff',
+  '--bg-surface': '#ffffff',
+  '--bg-subtle': '#f8fafc',
+  '--bg-hover': '#f8fafc',
+  '--text-primary': '#111827',
+  '--text-secondary': '#374151',
+  '--text-muted': '#4b5563',
+  '--border-subtle': '#d1d5db',
+  '--border-strong': '#9ca3af',
+  '--accent': '#2563eb',
+  '--accent-soft': '#eff6ff',
+  '--accent-text': '#1d4ed8',
+  '--code-bg': '#f1f5f9',
+  '--code-text': '#0f172a',
+} as unknown as React.CSSProperties;
+
+// 格式化本地日期为 YYYYMMDD（用于导出文件名）
+function formatDateYYYYMMDD(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
+// 格式化本地日期为 YYYY-MM-DD（用于导出文档页眉展示）
+function formatDateDisplay(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function extractInitialThoughtProcess(item: WrongQuestionRecord): string {
   if (item.thought_process && item.thought_process.trim()) {
     return item.thought_process.trim();
@@ -116,6 +158,9 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [subjectFilter, setSubjectFilter] = useState<'全部' | Subject>('全部');
   const [statusFilter, setStatusFilter] = useState<'全部' | MasteryStatus>('全部');
   const [categoryFilter, setCategoryFilter] = useState<string>('全部');
+  // 错题关键词搜索与知识点筛选
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [knowledgePointFilter, setKnowledgePointFilter] = useState<string>('全部');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [startingRepractice, setStartingRepractice] = useState(false);
   const [updatingItemId, setUpdatingItemId] = useState<string | null>(null);
@@ -123,6 +168,67 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [notice, setNotice] = useState('');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  // 错题集 PDF 导出状态与隐藏 A4 容器引用
+  const exportContainerRef = useRef<HTMLDivElement>(null);
+  const pdfBlobUrlRef = useRef<string | null>(null);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportProgress, setExportProgress] = useState('');
+  const [pdfExportSnapshot, setPdfExportSnapshot] = useState<WrongQuestionRecord[] | null>(null);
+  const [lastPdfExport, setLastPdfExport] = useState<{
+    filename: string;
+    blobUrl: string;
+    pageCount: number;
+  } | null>(null);
+
+  // 从当前错题数据中提取去重后的知识点下拉选项
+  const knowledgePointOptions = useMemo<string[]>(() => {
+    const points = new Set<string>();
+    for (const item of wrongQuestions) {
+      const kp = (item.questions?.knowledge_point || '').trim();
+      if (kp) points.add(kp);
+    }
+    return ['全部', ...Array.from(points)];
+  }, [wrongQuestions]);
+
+  // 关联的活跃复习调度映射（wrong_question_id -> ReviewScheduleRecord），用于盲测回写与卡片展示下次复习日期
+  const [scheduleByWrongId, setScheduleByWrongId] = useState<
+    Record<string, ReviewScheduleRecord>
+  >({});
+  const todayDateStr = useMemo(() => formatDateDisplay(), []);
+
+  // 组件挂载或错题列表刷新时拉取活跃复习调度队列（静默降级，不阻塞错题本展示）
+  useEffect(() => {
+    let cancelled = false;
+    if (!token) return;
+    void fetchReviewSchedules(token, { status: 'active' })
+      .then((res) => {
+        if (cancelled) return;
+        const map: Record<string, ReviewScheduleRecord> = {};
+        for (const sched of res.schedules || []) {
+          if (sched.wrong_question_id) {
+            map[sched.wrong_question_id] = sched;
+          }
+        }
+        setScheduleByWrongId(map);
+      })
+      .catch(() => {
+        // 学习中心未初始化或请求异常时静默忽略
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, wrongQuestions]);
+
+  // 组件卸载时释放已创建的 PDF Blob URL
+  useEffect(() => {
+    return () => {
+      if (pdfBlobUrlRef.current) {
+        URL.revokeObjectURL(pdfBlobUrlRef.current);
+        pdfBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // Anki-style blind active-recall mode & safe single-card deletion
   const [blindRecallMode, setBlindRecallMode] = useState(false);
@@ -134,6 +240,18 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [openThoughtIds, setOpenThoughtIds] = useState<Record<string, boolean>>({});
   const [thoughtDrafts, setThoughtDrafts] = useState<Record<string, string>>({});
   const [diagnosingId, setDiagnosingId] = useState<string | null>(null);
+
+  // 随题追问 AI 助教抽屉状态
+  const [tutorOpen, setTutorOpen] = useState(false);
+  const [tutorWrongId, setTutorWrongId] = useState<string | undefined>(undefined);
+  const [tutorTitle, setTutorTitle] = useState('');
+
+  const handleOpenWrongTutor = (item: WrongQuestionRecord) => {
+    setTutorWrongId(item.id);
+    const topic = item.questions?.knowledge_point || item.unit_tag || '错题解析';
+    setTutorTitle(`错题追问 · ${item.subject} · ${topic}`);
+    setTutorOpen(true);
+  };
 
   // Manual Wrong Entry Modal States (Zero-Answer supported + Thought Process)
   const [showManualModal, setShowManualModal] = useState(false);
@@ -152,6 +270,15 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       setSubjectFilter('全部');
     }
   }, [subjectFilters, subjectFilter]);
+
+  useEffect(() => {
+    if (
+      knowledgePointFilter !== '全部' &&
+      !knowledgePointOptions.includes(knowledgePointFilter)
+    ) {
+      setKnowledgePointFilter('全部');
+    }
+  }, [knowledgePointOptions, knowledgePointFilter]);
   const [manualUnitTag, setManualUnitTag] = useState('');
   const [manualKnowledgePoint, setManualKnowledgePoint] = useState('');
   const [manualQType, setManualQType] = useState('综合题');
@@ -173,6 +300,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [manualHint, setManualHint] = useState('');
 
   const filtered = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
     return wrongQuestions.filter((item) => {
       if (subjectFilter !== '全部' && item.subject !== subjectFilter) return false;
       if (statusFilter !== '全部' && item.mastery_status !== statusFilter) return false;
@@ -180,9 +308,96 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
         const reason = item.error_reason || '';
         if (!reason.includes(categoryFilter)) return false;
       }
+      if (knowledgePointFilter !== '全部') {
+        const kp = (item.questions?.knowledge_point || '').trim();
+        if (kp !== knowledgePointFilter) return false;
+      }
+      if (query) {
+        const searchable = [
+          item.questions?.stem,
+          item.questions?.knowledge_point,
+          item.unit_tag,
+          item.error_reason,
+          item.thought_process,
+          item.ai_feedback,
+        ]
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase();
+        if (!searchable.includes(query)) return false;
+      }
       return true;
     });
-  }, [wrongQuestions, subjectFilter, statusFilter, categoryFilter]);
+  }, [
+    wrongQuestions,
+    subjectFilter,
+    statusFilter,
+    categoryFilter,
+    knowledgePointFilter,
+    searchQuery,
+  ]);
+
+  // 计算本次导出范围：有勾选则导勾选的错题，否则导当前筛选后的错题列表
+  const exportTargetItems = useMemo(() => {
+    if (selectedIds.length > 0) {
+      const selectedSet = new Set(selectedIds);
+      return wrongQuestions.filter((item) => selectedSet.has(item.id));
+    }
+    return filtered;
+  }, [wrongQuestions, selectedIds, filtered]);
+
+  // 导出错题集为 A4 PDF（动态加载 pdfExport，内部触发下载并保留重新下载链接）
+  const handleExportWrongBookPdf = async () => {
+    setMobileMenuOpen(false);
+    if (exportTargetItems.length === 0) {
+      setError('当前没有可导出的错题，请先调整筛选条件或勾选需要导出的错题。');
+      return;
+    }
+
+    const itemsSnapshot = [...exportTargetItems];
+    setError('');
+    setNotice('');
+    setExportingPdf(true);
+    setExportProgress('正在排版错题集与数学公式...');
+    setPdfExportSnapshot(itemsSnapshot);
+
+    try {
+      // 等待隐藏 A4 容器完成 DOM 挂载与 KaTeX 公式渲染
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+
+      if (!exportContainerRef.current) {
+        throw new Error('PDF 导出容器未就绪，请重试。');
+      }
+
+      const { exportExamElementToPdf } = await import('../lib/pdfExport');
+      const filename = `错题集_${formatDateYYYYMMDD()}`;
+      const result = await exportExamElementToPdf(exportContainerRef.current, {
+        filename,
+        onProgress: (msg) => setExportProgress(msg),
+      });
+
+      if (pdfBlobUrlRef.current) {
+        URL.revokeObjectURL(pdfBlobUrlRef.current);
+      }
+      pdfBlobUrlRef.current = result.blobUrl;
+      setLastPdfExport({
+        filename: result.filename,
+        blobUrl: result.blobUrl,
+        pageCount: result.pageCount,
+      });
+      setNotice(
+        `已导出《${result.filename}》（共 ${itemsSnapshot.length} 题，${result.pageCount} 页）。`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导出错题集 PDF 失败，请重试。');
+    } finally {
+      setExportingPdf(false);
+      setExportProgress('');
+      setPdfExportSnapshot(null);
+    }
+  };
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) =>
@@ -196,7 +411,11 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
     setMobileMenuOpen(false);
   };
 
-  const handleStatusChange = async (id: string, status: MasteryStatus) => {
+  const handleStatusChange = async (
+    id: string,
+    status: MasteryStatus,
+    fromBlindRecall = false
+  ) => {
     setUpdatingItemId(id);
     setError('');
     try {
@@ -204,6 +423,37 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
         method: 'PATCH',
         body: JSON.stringify({ mastery_status: status }),
       });
+
+      // 盲测定级成功后，尽力而为回写关联复习调度的 recall 作答记录（失败静默吞掉不影响 UI）
+      const activeSched = scheduleByWrongId[id];
+      if (fromBlindRecall && activeSched) {
+        try {
+          const attemptRes = await submitReviewAttempt(token, {
+            schedule_id: activeSched.id,
+            practice_mode: 'recall',
+            outcome: 'completed',
+            rating: status === '待巩固' ? 'again' : status === '已重练' ? 'hard' : 'good',
+            is_correct: status !== '待巩固',
+            objective_verified: false,
+            note: `错题本盲测定级：${status}`,
+            duration_seconds: 0,
+          });
+          if (attemptRes?.schedule) {
+            setScheduleByWrongId((prev) => {
+              const next = { ...prev };
+              if (attemptRes.schedule.status === 'active') {
+                next[id] = attemptRes.schedule;
+              } else {
+                delete next[id];
+              }
+              return next;
+            });
+          }
+        } catch {
+          // 复习记录回写失败时不阻断错题状态更新体验
+        }
+      }
+
       await onRefreshWrongBook();
     } catch (err) {
       setError(err instanceof Error ? err.message : '更新状态失败');
@@ -465,7 +715,21 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   };
 
   const hasActiveFilter =
-    subjectFilter !== '全部' || statusFilter !== '全部' || categoryFilter !== '全部';
+    subjectFilter !== '全部' ||
+    statusFilter !== '全部' ||
+    categoryFilter !== '全部' ||
+    knowledgePointFilter !== '全部' ||
+    Boolean(searchQuery.trim());
+
+  // 导出容器页眉展示的科目摘要
+  const exportSubjectHeading = useMemo(() => {
+    if (subjectFilter !== '全部' && selectedIds.length === 0) return subjectFilter;
+    const list = pdfExportSnapshot || exportTargetItems;
+    const uniqueSubjects = Array.from(new Set(list.map((w) => w.subject).filter(Boolean)));
+    if (uniqueSubjects.length === 1) return uniqueSubjects[0];
+    if (uniqueSubjects.length > 1) return uniqueSubjects.join(' / ');
+    return '全部科目';
+  }, [subjectFilter, selectedIds.length, pdfExportSnapshot, exportTargetItems]);
 
   return (
     <div className="space-y-5 pb-20 sm:pb-4">
@@ -553,6 +817,31 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 </button>
               )}
 
+              <button
+                type="button"
+                disabled={exportingPdf}
+                onClick={() => void handleExportWrongBookPdf()}
+                title={
+                  selectedIds.length > 0
+                    ? `导出已勾选的 ${selectedIds.length} 道错题为 A4 PDF`
+                    : `导出当前筛选结果（${filtered.length} 道错题）为 A4 PDF`
+                }
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                {exportingPdf ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                    {exportProgress || '导出 PDF 中...'}
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                    导出错题集 PDF
+                    {selectedIds.length > 0 ? `（已选 ${selectedIds.length}）` : ''}
+                  </>
+                )}
+              </button>
+
               {config.llm.customReady && (
                 <select
                   value={providerChoice}
@@ -599,6 +888,25 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 <div className="absolute right-0 top-12 z-30 w-52 academic-card rounded-xl p-2 space-y-1 shadow-lg">
                   <button
                     type="button"
+                    disabled={exportingPdf}
+                    onClick={() => void handleExportWrongBookPdf()}
+                    className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-primary)] flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {exportingPdf ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                    )}
+                    <span>
+                      {exportingPdf
+                        ? '导出 PDF 中...'
+                        : selectedIds.length > 0
+                        ? `导出错题集 PDF（已选 ${selectedIds.length}）`
+                        : '导出错题集 PDF'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={selectUnmasteredVisible}
                     className="w-full text-left px-3 py-2 text-xs rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
                   >
@@ -638,6 +946,52 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
           </div>
         </div>
 
+        {/* 搜索框 + 知识点筛选栏 */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-2 border-t border-[var(--border-subtle)]">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索题干 / 知识点 / 错因 / 备注…"
+              aria-label="搜索错题"
+              className="w-full pl-8.5 pr-8 py-2 text-xs academic-input rounded-xl"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="清空搜索关键词"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label
+              htmlFor="wrongbook-kp-filter"
+              className="text-[11px] font-medium text-[var(--text-muted)] whitespace-nowrap"
+            >
+              知识点：
+            </label>
+            <select
+              id="wrongbook-kp-filter"
+              value={knowledgePointFilter}
+              onChange={(e) => setKnowledgePointFilter(e.target.value)}
+              className="min-h-[36px] max-w-[240px] px-3 py-1.5 text-xs academic-input rounded-xl"
+            >
+              {knowledgePointOptions.map((kp) => (
+                <option key={kp} value={kp}>
+                  {kp === '全部' ? '全部知识点' : kp}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
         {/* Category Filter Strip */}
         <div className="flex items-center gap-1.5 pt-2 border-t border-[var(--border-subtle)] overflow-x-auto pb-0.5">
           <span className="text-[11px] font-medium text-[var(--text-muted)] shrink-0 mr-1">
@@ -662,12 +1016,27 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
 
       {notice && (
         <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
-          <span>{notice}</span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span>{notice}</span>
+            {lastPdfExport && notice.includes(lastPdfExport.filename) && (
+              <a
+                href={lastPdfExport.blobUrl}
+                download={lastPdfExport.filename}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600/15 hover:bg-emerald-600/25 font-semibold underline-offset-2 hover:underline"
+              >
+                <Download className="w-3 h-3" />
+                重新下载 PDF
+              </a>
+            )}
+          </div>
           <button
             type="button"
-            onClick={() => setNotice('')}
+            onClick={() => {
+              setNotice('');
+              setLastPdfExport(null);
+            }}
             aria-label="关闭提示"
-            className="hover:opacity-75"
+            className="hover:opacity-75 shrink-0"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -711,6 +1080,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                   setSubjectFilter('全部');
                   setStatusFilter('全部');
                   setCategoryFilter('全部');
+                  setKnowledgePointFilter('全部');
+                  setSearchQuery('');
                 }}
                 className="inline-flex items-center gap-1.5 min-h-[44px] px-4 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
               >
@@ -743,6 +1114,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
             const categoryOptions = EDITABLE_CATEGORIES.includes(item.error_reason)
               ? EDITABLE_CATEGORIES
               : [item.error_reason, ...EDITABLE_CATEGORIES];
+            const activeSchedule = scheduleByWrongId[item.id];
 
             return (
               <div
@@ -751,92 +1123,107 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                   checked ? 'ring-1 ring-[var(--accent)]/40 border-[var(--accent)]' : ''
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
-                  <label className="flex items-center gap-3 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleSelect(item.id)}
-                      className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
-                    />
-                    <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-2">
-                      <span
-                        className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
-                          getSubjectColorStyle(item.subject, subjects).badge
-                        }`}
+                <div className="border-b border-[var(--border-subtle)] pb-4 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="flex items-center gap-3 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleSelect(item.id)}
+                        className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                      />
+                      <div className="text-xs text-[var(--text-muted)] flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${
+                            getSubjectColorStyle(item.subject, subjects).badge
+                          }`}
+                        >
+                          {item.subject}
+                        </span>
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {q?.knowledge_point || item.unit_tag}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums text-[var(--text-secondary)]">
+                          {item.score}/{item.max_score} 分
+                        </span>
+                      </div>
+                    </label>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {isUpdating && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                      )}
+                      <select
+                        aria-label="修改错因分类"
+                        value={item.error_reason}
+                        disabled={isUpdating}
+                        onChange={(e) => handleCategoryChange(item.id, e.target.value)}
+                        className="px-2.5 py-1.5 text-xs font-medium academic-input rounded-xl text-amber-800 dark:text-amber-300"
                       >
-                        {item.subject}
-                      </span>
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {q?.knowledge_point || item.unit_tag}
+                        {categoryOptions.map((cat) => (
+                          <option key={cat} value={cat}>
+                            归因：{cat}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="更新掌握状态"
+                        value={item.mastery_status}
+                        disabled={isUpdating}
+                        onChange={(e) =>
+                          handleStatusChange(item.id, e.target.value as MasteryStatus)
+                        }
+                        className="px-3 py-1.5 text-xs font-medium academic-input rounded-xl"
+                      >
+                        <option value="待巩固">状态：待巩固</option>
+                        <option value="已重练">状态：已重练</option>
+                        <option value="已掌握">状态：已掌握</option>
+                      </select>
+                      {confirmDeleteId === item.id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={deletingId === item.id}
+                            onClick={() => void handleDeleteWrongQuestion(item.id)}
+                            className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold whitespace-nowrap"
+                          >
+                            {deletingId === item.id ? '删除中...' : '确认删除'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="min-h-[32px] px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] whitespace-nowrap"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(item.id)}
+                          title="删除该错题并清理关联图片"
+                          aria-label="删除错题"
+                          className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-xl border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-600 hover:border-red-500/30 hover:bg-red-500/10 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {activeSchedule && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)] pl-7">
+                      <span className="font-mono tabular-nums">
+                        下次复习：{activeSchedule.due_date}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums text-[var(--text-secondary)]">
-                        {item.score}/{item.max_score} 分
+                      <span>
+                        {activeSchedule.due_date <= todayDateStr
+                          ? '已加入今日复习'
+                          : '已加入复习队列'}
                       </span>
                     </div>
-                  </label>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {isUpdating && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
-                    )}
-                    <select
-                      aria-label="修改错因分类"
-                      value={item.error_reason}
-                      disabled={isUpdating}
-                      onChange={(e) => handleCategoryChange(item.id, e.target.value)}
-                      className="px-2.5 py-1.5 text-xs font-medium academic-input rounded-xl text-amber-800 dark:text-amber-300"
-                    >
-                      {categoryOptions.map((cat) => (
-                        <option key={cat} value={cat}>
-                          归因：{cat}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label="更新掌握状态"
-                      value={item.mastery_status}
-                      disabled={isUpdating}
-                      onChange={(e) =>
-                        handleStatusChange(item.id, e.target.value as MasteryStatus)
-                      }
-                      className="px-3 py-1.5 text-xs font-medium academic-input rounded-xl"
-                    >
-                      <option value="待巩固">状态：待巩固</option>
-                      <option value="已重练">状态：已重练</option>
-                      <option value="已掌握">状态：已掌握</option>
-                    </select>
-                    {confirmDeleteId === item.id ? (
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={deletingId === item.id}
-                          onClick={() => void handleDeleteWrongQuestion(item.id)}
-                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold whitespace-nowrap"
-                        >
-                          {deletingId === item.id ? '删除中...' : '确认删除'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="min-h-[32px] px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-[11px] text-[var(--text-secondary)] whitespace-nowrap"
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(item.id)}
-                        title="删除该错题并清理关联图片"
-                        aria-label="删除错题"
-                        className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center rounded-xl border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-red-600 hover:border-red-500/30 hover:bg-red-500/10 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -855,16 +1242,26 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                         <p className="text-xs text-[var(--text-secondary)]">
                           盲测模式已隐藏 AI 诊断、错因提示与参考答案，建议在草稿纸上完整推导一遍后再翻卡核对。
                         </p>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setRevealedCardIds((prev) => ({ ...prev, [item.id]: true }))
-                          }
-                          className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          揭晓诊断与参考答案
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRevealedCardIds((prev) => ({ ...prev, [item.id]: true }))
+                            }
+                            className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            揭晓诊断与参考答案
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenWrongTutor(item)}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--bg-surface)] hover:bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            不懂？追问 AI
+                          </button>
+                        </div>
                       </div>
                     ) : (
                       <>
@@ -879,7 +1276,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                                   key={st}
                                   type="button"
                                   disabled={isUpdating}
-                                  onClick={() => void handleStatusChange(item.id, st)}
+                                  onClick={() => void handleStatusChange(item.id, st, true)}
                                   className={`min-h-[30px] px-2.5 py-1 rounded-lg border font-medium whitespace-nowrap transition-colors ${
                                     item.mastery_status === st
                                       ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
@@ -903,23 +1300,33 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                         )}
 
                         <div className="p-4 rounded-xl academic-subtle space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-[var(--text-primary)]">
                               诊断与标记记录
                             </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setOpenThoughtIds((prev) => ({
-                                  ...prev,
-                                  [item.id]: !isThoughtOpen,
-                                }))
-                              }
-                              className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
-                            >
-                              <BrainCircuit className="w-3.5 h-3.5" />
-                              {isThoughtOpen ? '收起思路诊断' : '填写解题思路 · AI 诊断归类'}
-                            </button>
+                            <div className="flex flex-wrap items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenWrongTutor(item)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-[11px] font-medium transition-colors"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                不懂？追问 AI
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenThoughtIds((prev) => ({
+                                    ...prev,
+                                    [item.id]: !isThoughtOpen,
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline"
+                              >
+                                <BrainCircuit className="w-3.5 h-3.5" />
+                                {isThoughtOpen ? '收起思路诊断' : '填写解题思路 · AI 诊断归类'}
+                              </button>
+                            </div>
                           </div>
                           <MathText
                             content={item.ai_feedback}
@@ -1381,6 +1788,320 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
         }}
         onCancel={() => setPendingCropFile(null)}
       />
+
+      <QuestionTutorDrawer
+        token={token}
+        open={tutorOpen}
+        onClose={() => setTutorOpen(false)}
+        contextType="wrong"
+        contextId={tutorWrongId}
+        contextTitle={tutorTitle}
+      />
+
+      {/* 隐藏 A4 错题集 PDF 导出容器（浅色白底黑字，避免深色主题变量影响可读性） */}
+      <div
+        ref={exportContainerRef}
+        aria-hidden="true"
+        style={{
+          ...PDF_LIGHT_PAPER_VARS,
+          position: 'fixed',
+          left: '-100000px',
+          top: 0,
+          width: '794px',
+          background: '#ffffff',
+          color: '#111827',
+          padding: '40px',
+          zIndex: -9999,
+          fontFamily:
+            'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+        }}
+      >
+        {pdfExportSnapshot && pdfExportSnapshot.length > 0 && (
+          <div style={{ color: '#111827', background: '#ffffff' }}>
+            {/* 错题集页眉 */}
+            <div
+              style={{
+                borderBottom: '2px solid #1f2937',
+                paddingBottom: '14px',
+                marginBottom: '20px',
+              }}
+            >
+              <h1
+                style={{
+                  fontSize: '22px',
+                  fontWeight: 700,
+                  margin: 0,
+                  color: '#111827',
+                }}
+              >
+                错题集 · {exportSubjectHeading}
+              </h1>
+              <div
+                style={{
+                  marginTop: '8px',
+                  fontSize: '12px',
+                  color: '#4b5563',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '16px',
+                }}
+              >
+                <span>导出日期：{formatDateDisplay()}</span>
+                <span>共 {pdfExportSnapshot.length} 题</span>
+                <span>
+                  导出范围：{selectedIds.length > 0 ? '已勾选错题' : '当前筛选结果'}
+                </span>
+              </div>
+            </div>
+
+            {/* 错题逐条排版 */}
+            <div>
+              {pdfExportSnapshot.map((item, idx) => {
+                const q = item.questions;
+                const kpLabel = q?.knowledge_point || item.unit_tag || '未分类考点';
+                const extraThought =
+                  item.thought_process &&
+                  item.thought_process.trim() &&
+                  !(item.ai_feedback || '').includes(item.thought_process.trim())
+                    ? item.thought_process.trim()
+                    : '';
+
+                return (
+                  <div
+                    key={item.id}
+                    className="print-avoid-break"
+                    style={{
+                      pageBreakInside: 'avoid',
+                      breakInside: 'avoid',
+                      border: '1px solid #d1d5db',
+                      borderRadius: '10px',
+                      padding: '16px 18px',
+                      marginBottom: '16px',
+                      background: '#ffffff',
+                      color: '#111827',
+                    }}
+                  >
+                    {/* 题头：序号 + 科目 + 知识点 + 错因 + 状态 */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        paddingBottom: '10px',
+                        marginBottom: '12px',
+                        borderBottom: '1px solid #e5e7eb',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          gap: '8px',
+                        }}
+                      >
+                        <strong style={{ fontSize: '14px', color: '#111827' }}>
+                          第 {idx + 1} 题
+                        </strong>
+                        <span
+                          style={{
+                            padding: '2px 8px',
+                            borderRadius: '4px',
+                            background: '#eef2ff',
+                            color: '#3730a3',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {item.subject}
+                        </span>
+                        <span
+                          style={{
+                            padding: '2px 8px',
+                            borderRadius: '4px',
+                            background: '#f3f4f6',
+                            color: '#1f2937',
+                            fontWeight: 500,
+                          }}
+                        >
+                          知识点：{kpLabel}
+                        </span>
+                        {item.error_reason && (
+                          <span
+                            style={{
+                              padding: '2px 8px',
+                              borderRadius: '4px',
+                              background: '#fef3c7',
+                              color: '#92400e',
+                              fontWeight: 500,
+                            }}
+                          >
+                            错因：{item.error_reason}
+                          </span>
+                        )}
+                      </div>
+                      <span style={{ color: '#4b5563' }}>
+                        {item.mastery_status} · {item.score}/{item.max_score} 分
+                      </span>
+                    </div>
+
+                    {/* 题干与选项 */}
+                    {q?.stem && (
+                      <div style={{ marginBottom: '12px' }}>
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: '#374151',
+                            marginBottom: '4px',
+                          }}
+                        >
+                          【题干】
+                        </div>
+                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '13px', color: '#111827' }}>
+                          <MathText content={q.stem} className="text-[13px]" />
+                        </div>
+                        {Array.isArray(q.options_json) && q.options_json.length > 0 && (
+                          <div style={{ marginTop: '8px', paddingLeft: '8px' }}>
+                            {q.options_json.map((opt, optIdx) => (
+                              <div
+                                key={optIdx}
+                                style={{
+                                  display: 'flex',
+                                  gap: '6px',
+                                  marginBottom: '4px',
+                                  fontSize: '12px',
+                                  color: '#1f2937',
+                                  whiteSpace: 'pre-wrap',
+                                }}
+                              >
+                                <span style={{ fontWeight: 600 }}>
+                                  {OPTION_LETTERS[optIdx] || optIdx + 1}.
+                                </span>
+                                <div style={{ flex: 1 }}>
+                                  <MathText content={opt} className="text-[12px]" />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 参考答案 */}
+                    {q?.answer && q.answer.trim() && (
+                      <div
+                        style={{
+                          marginBottom: '10px',
+                          padding: '10px 12px',
+                          borderRadius: '6px',
+                          background: '#f8fafc',
+                          border: '1px solid #e5e7eb',
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: '#065f46',
+                            marginBottom: '4px',
+                          }}
+                        >
+                          【参考答案】
+                        </div>
+                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#111827' }}>
+                          <MathText content={q.answer} className="text-[12px]" />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 原题解析 */}
+                    {q?.analysis && q.analysis.trim() && (
+                      <div style={{ marginBottom: '10px' }}>
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: '#374151',
+                            marginBottom: '4px',
+                          }}
+                        >
+                          【解析】
+                        </div>
+                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#1f2937' }}>
+                          <MathText content={q.analysis} className="text-[12px]" />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 个人解题思路备注 */}
+                    {extraThought && (
+                      <div
+                        style={{
+                          marginBottom: '10px',
+                          padding: '10px 12px',
+                          borderRadius: '6px',
+                          background: '#fffbeb',
+                          border: '1px solid #fde68a',
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: '#92400e',
+                            marginBottom: '4px',
+                          }}
+                        >
+                          【我的解题思路 / 备注】
+                        </div>
+                        <div
+                          style={{
+                            whiteSpace: 'pre-wrap',
+                            fontSize: '12px',
+                            lineHeight: 1.65,
+                            color: '#1f2937',
+                          }}
+                        >
+                          {extraThought}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* AI 反馈与诊断备注 */}
+                    {item.ai_feedback && item.ai_feedback.trim() && (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: '6px',
+                          background: '#f8fafc',
+                          border: '1px solid #e5e7eb',
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            color: '#1e40af',
+                            marginBottom: '4px',
+                          }}
+                        >
+                          【AI 反馈与备注】
+                        </div>
+                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#1f2937' }}>
+                          <MathText content={item.ai_feedback} className="text-[12px]" />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };
