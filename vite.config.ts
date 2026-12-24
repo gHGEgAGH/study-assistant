@@ -76,6 +76,20 @@ export default defineConfig(() => {
               },
             },
             {
+              urlPattern: /^https:\/\/[a-z0-9]+\.supabase\.co\/storage\/v1\/object\/public\/past-exam-assets\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'past-exam-assets-cache',
+                expiration: {
+                  maxEntries: 300,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
               urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/katex.*/i,
               handler: 'CacheFirst',
               options: {
