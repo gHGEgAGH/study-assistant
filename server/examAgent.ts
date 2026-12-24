@@ -475,6 +475,77 @@ function buildFullBookSpec(cfg: SubjectConfig): string {
   }
 }
 
+const ALLOWED_MERMAID_HEADER_RE =
+  /^(?:flowchart(?:\s+(?:TD|TB|LR|RL|BT|td|tb|lr|rl|bt))?|graph\s+(?:TD|TB|LR|RL|BT|td|tb|lr|rl|bt)|sequenceDiagram|stateDiagram-v2|stateDiagram)(?:\s|$)/;
+const FORBIDDEN_MERMAID_DIRECTIVE_RE = /<script\b|javascript:|on\w+\s*=|^\s*click\s+/im;
+
+function hasUnbalancedDoubleQuotes(line: string): boolean {
+  let count = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    if (line[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (line[i] === '"') {
+      count += 1;
+    }
+  }
+  return count % 2 !== 0;
+}
+
+export function validateMermaidSource(rawSource: string): {
+  valid: boolean;
+  cleaned: string;
+  reason?: string;
+} {
+  const cleaned = rawSource
+    .replace(/\r\n?/g, '\n')
+    .replace(/^\s*%%\{[\s\S]*?\}%%\s*$/gm, '')
+    .trim();
+
+  if (!cleaned) {
+    return { valid: false, cleaned: '', reason: 'empty' };
+  }
+  if (cleaned.length > 8000) {
+    return { valid: false, cleaned, reason: 'too_long' };
+  }
+  if (FORBIDDEN_MERMAID_DIRECTIVE_RE.test(cleaned)) {
+    return { valid: false, cleaned, reason: 'forbidden_directive' };
+  }
+
+  const meaningfulLines = cleaned
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('%%'));
+
+  if (meaningfulLines.length < 2 || meaningfulLines.length > 120) {
+    return { valid: false, cleaned, reason: 'line_count_out_of_range' };
+  }
+  if (!ALLOWED_MERMAID_HEADER_RE.test(meaningfulLines[0])) {
+    return { valid: false, cleaned, reason: 'disallowed_diagram_type' };
+  }
+
+  for (const line of meaningfulLines) {
+    if (hasUnbalancedDoubleQuotes(line)) {
+      return { valid: false, cleaned, reason: 'unbalanced_quotes' };
+    }
+  }
+
+  return { valid: true, cleaned };
+}
+
+export function sanitizeMermaidBlocksInMarkdown(text: string): string {
+  if (!text || !text.includes('```')) return text;
+  return text.replace(/```[ \t]*mermaid[ \t]*\r?\n([\s\S]*?)```/gi, (_match, rawBody: string) => {
+    const check = validateMermaidSource(rawBody);
+    if (check.valid) {
+      return `\`\`\`mermaid\n${check.cleaned}\n\`\`\``;
+    }
+    const fallbackBody = check.cleaned || rawBody.replace(/\r\n?/g, '\n').trim();
+    return `\`\`\`text\n${fallbackBody}\n\`\`\``;
+  });
+}
+
 function buildSubjectRules(cfg: SubjectConfig): string {
   switch (cfg.category) {
     case 'math1':
@@ -484,7 +555,16 @@ function buildSubjectRules(cfg: SubjectConfig): string {
     case 'math3':
       return '【考研数学三考纲严格约束】涵盖微积分（可结合边际分析/弹性等经济应用）、线性代数、概率论与数理统计；严禁出现曲线曲面积分、傅里叶级数、空间向量代数与欧拉方程。所有公式使用 LaTeX（$...$ / $$...$$）。';
     case 'cs408':
-      return '408涵盖数据结构、计算机组成原理、操作系统、计算机网络。涉及算法设计或代码跟踪时，使用标准 C/C++ 代码块（```cpp ... ```），并给出时间复杂度与空间复杂度分析；涉及二进制/地址转换/PV操作/TCP状态时请确保数值精确。';
+      return [
+        '408涵盖数据结构、计算机组成原理、操作系统、计算机网络。涉及算法设计或代码跟踪时，使用标准 C/C++ 代码块（```cpp ... ```），并给出时间复杂度与空间复杂度分析；涉及二进制/地址转换/PV操作/TCP状态时请确保数值精确。',
+        '【408 题图与表格规范】',
+        '1. 适用配图场景：考查树（二叉树/BST/AVL/哈夫曼树/B树）、图（有向/无向/带权/DAG/AOE网）、网络拓扑、协议交互时序（TCP 握手挥手/滑动窗口/ARP等）或进程/TCP 状态转换，且图示能显著提升题意清晰度时，使用 ```mermaid 代码块出图；纯概念或纯数值题不要强行画图。',
+        '2. Mermaid 语法约束：仅允许使用 flowchart TD / flowchart LR、sequenceDiagram、stateDiagram-v2 三种图类型；节点 ID 必须为纯英文/数字/下划线（禁止用中文或 end/subgraph 等保留字作 ID）；节点文本含中文、括号、冒号、运算符等特殊字符时必须用英文双引号包裹（如 N1["根结点(10)"]）；不要使用 HTML 标签或复杂样式指令。',
+        '3. 二叉树防歧义铁律：绘制二叉树时，若某结点只有单孩子（仅左孩子或仅右孩子），连线必须显式标注 -->|左| 或 -->|右|（如 A -->|左| B），严禁省略方向标签造成左右子树歧义；双孩子也建议按左先右后标注 -->|左|、-->|右|。',
+        '4. 图文严格一致：图中所有结点值、边权、方向、状态名、IP/端口/序号必须与题干文字、选项、参考答案及解析推导 100% 一致。',
+        '5. 表格优先场景：页表/快表（TLB）、Cache 地址位域与映射、路由表/转发表、进程调度/银行家算法状态表、邻接矩阵与指令格式位域一律使用标准 Markdown 管道表格（| 列1 | 列2 | 与 |---|---|，单元格公式用 $...$），不要硬画成流程图。',
+        '6. 硬件电路禁区：CPU 数据通路、微程序控制器、ALU 门电路、总线时序波形等硬件电路图严禁用 Mermaid 硬画，改用「分步数据流路径 + 寄存器/控制信号 Markdown 表格」结构化表述。',
+      ].join('\n');
     case 'english1':
       return '英语一涵盖完形填空、阅读理解、新题型、5句划线翻译（10分）与小作文/图画大作文（20分）。阅读与新题型需给出贴合考研英语一风格的学术短文与长难句剖析，解析中需逐项分析干扰项设置逻辑。';
     case 'english2':
@@ -889,7 +969,7 @@ export async function generateExamWorkflow(params: {
       "knowledge_point": "考点标签",
       "difficulty": "强化",
       "score_points": 5,
-      "stem": "题干正文（支持 LaTeX 与 Markdown 代码块）",
+      "stem": "题干正文（支持 LaTeX、Markdown 表格与代码块）",
       "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
       "answer": "参考答案",
       "analysis": "【采分步骤】...\n【易错点提示】..."
@@ -989,6 +1069,8 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
             ? '特别核查：本题不得涉及概率论/数理统计、三重积分、曲线曲面积分、无穷级数或空间向量代数；若误出超纲题，必须立刻替换为合法数二考点同题型题目！'
             : subjectCfg.category === 'math3'
             ? '特别核查：本题不得涉及曲面积分、傅里叶级数或空间向量代数。'
+            : subjectCfg.category === 'cs408'
+            ? '特别核查（408 图文与表格一致性）：若题干或解析包含 ```mermaid 代码块，请逐一核验：① 仅使用 flowchart TD/LR、sequenceDiagram、stateDiagram-v2 且语法合法（节点 ID 纯英文、特殊字符用英文双引号包裹、无 HTML 标签）；② 二叉树单孩子边必须标注 -->|左| 或 -->|右| 无歧义；③ 图中所有结点、边权、方向、拓扑与状态信息与题干文字、选项及解析计算 100% 一致；④ 若存在硬画 CPU/硬件电路或无法修复的错误图示，请改写为清晰的 Markdown 表格与结构化文字说明并同步修正题干与解析，绝不保留误导性配图。'
             : '';
         const verified = await raceWithAbort(
           generateJson<GeneratedExamPayload>({
@@ -1068,10 +1150,10 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
     knowledge_point: q.knowledge_point || resolvedUnits,
     difficulty: q.difficulty || effectiveDifficulty,
     score_points: Number(q.score_points) || 10,
-    stem: q.stem || '',
+    stem: sanitizeMermaidBlocksInMarkdown(q.stem || ''),
     options_json: Array.isArray(q.options) ? q.options : null,
     answer: q.answer || '',
-    analysis: q.analysis || '',
+    analysis: sanitizeMermaidBlocksInMarkdown(q.analysis || ''),
   }));
 
   let questionsSaved = false;

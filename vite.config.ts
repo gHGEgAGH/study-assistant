@@ -55,18 +55,19 @@ export default defineConfig(() => {
             '**/vendor-mammoth*.js',
             '**/vendor-jspdf*.js',
             '**/vendor-html2canvas*.js',
+            '**/vendor-mermaid*.js',
             '**/html2canvas*.js',
           ],
           maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/api\//, /^\/pdfjs-cmaps\//, /^\/pdfjs-fonts\//],
           runtimeCaching: [
             {
-              urlPattern: /\/assets\/(?:pdf\.worker.*|vendor-(?:pdfjs|mammoth|jspdf|html2canvas).*|html2canvas.*)\.(?:m?js)$/i,
+              urlPattern: /\/assets\/(?:pdf\.worker.*|vendor-(?:pdfjs|mammoth|jspdf|html2canvas|mermaid).*|html2canvas.*)\.(?:m?js)$/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'ondemand-heavy-libs-cache',
                 expiration: {
-                  maxEntries: 12,
+                  maxEntries: 40,
                   maxAgeSeconds: 60 * 60 * 24 * 90,
                 },
                 cacheableResponse: {
@@ -172,6 +173,11 @@ export default defineConfig(() => {
               {
                 name: 'vendor-mammoth',
                 test: /[\\/]node_modules[\\/]mammoth[\\/]/,
+                priority: 10,
+              },
+              {
+                name: 'vendor-mermaid',
+                test: /[\\/]node_modules[\\/](mermaid|@mermaid-js|dagre-d3-es|cytoscape(?:-cose-bilkent)?|d3(?:-[^\\/]+)?|khroma|stylis|chevrotain|@chevrotain|langium|roughjs)[\\/]/,
                 priority: 10,
               },
             ],

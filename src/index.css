@@ -162,6 +162,19 @@ html.dark[data-has-wallpaper="true"][data-wallpaper-contrast="high"] .katex-disp
   padding: 0.5rem 0.25rem;
 }
 
+.mermaid-diagram-frame {
+  background-color: #ffffff;
+  color: #111827;
+  border-color: #d1d5db;
+}
+
+.mermaid-diagram-svg svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0 auto;
+}
+
 @page {
   size: A4;
   margin: 16mm 16mm;
@@ -213,5 +226,15 @@ html.dark[data-has-wallpaper="true"][data-wallpaper-contrast="high"] .katex-disp
   .print-avoid-break {
     break-inside: avoid;
     page-break-inside: avoid;
+  }
+
+  .mermaid-diagram-frame {
+    background: #ffffff !important;
+    border-color: #d1d5db !important;
+    overflow: visible !important;
+  }
+
+  .math-table-wrap {
+    overflow: visible !important;
   }
 }

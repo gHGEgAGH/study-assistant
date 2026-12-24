@@ -186,7 +186,7 @@ const CS408_SPECS: QuestionTypeSpec[] = [
     defaultPoints: 10,
     realExamNote: '真题上限 7 题（算法/计组/OS/计网）· 共 70 分',
     promptHint:
-      '408 综合应用大题（options 为 null，如算法设计代码题/PV操作/地址映射/网络协议综合分析，q_type 写“综合应用题”）',
+      '408 综合应用大题（options 为 null，如算法设计代码题/PV操作/地址映射/网络协议综合分析；涉及树/图/拓扑/时序可用 ```mermaid 配图，页表/Cache/路由表用 Markdown 表格，q_type 写“综合应用题”）',
   },
 ];
 
