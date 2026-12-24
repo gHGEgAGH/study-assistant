@@ -75,7 +75,7 @@ export const GlobalAsyncToast: React.FC<GlobalAsyncToastProps> = ({
 
   return (
     <div
-      className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5 no-print"
+      className="fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm space-y-2.5 no-print"
       aria-live="polite"
     >
       {studyToast && (

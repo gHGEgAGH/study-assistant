@@ -81,7 +81,7 @@ function renderInlineMathAndEmphasis(line: string, lineKey: string): React.React
   return nodes;
 }
 
-export const MathText: React.FC<MathTextProps> = ({ content, className = '' }) => {
+const MathTextInner: React.FC<MathTextProps> = ({ content, className = '' }) => {
   if (!content) return null;
 
   const segments = content.split(/(```[\s\S]*?```|\$\$[\s\S]+?\$\$)/g);
@@ -152,3 +152,6 @@ export const MathText: React.FC<MathTextProps> = ({ content, className = '' }) =
     </div>
   );
 };
+
+export const MathText = React.memo(MathTextInner);
+MathText.displayName = 'MathText';

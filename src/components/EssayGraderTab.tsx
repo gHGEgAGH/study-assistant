@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -99,8 +99,13 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [tableMissing, setTableMissing] = useState(false);
   const [activeRecord, setActiveRecord] = useState<EssayGradingRecord | null>(null);
+  const activeRecordIdRef = useRef<string | null>(null);
   const [copiedRewrite, setCopiedRewrite] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    activeRecordIdRef.current = activeRecord?.id ?? null;
+  }, [activeRecord]);
 
   const wordCount = useMemo(() => countEnglishWords(essayText), [essayText]);
 
@@ -115,7 +120,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
       setTableMissing(Boolean(res?.tableMissing));
       const list = Array.isArray(res?.essays) ? res.essays : [];
       setHistory(list);
-      if (list.length > 0 && !activeRecord) {
+      if (list.length > 0 && !activeRecordIdRef.current) {
         setActiveRecord(list[0]);
       }
     } catch {
@@ -123,7 +128,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
     } finally {
       setLoadingHistory(false);
     }
-  }, [token, activeRecord]);
+  }, [token]);
 
   useEffect(() => {
     void loadHistory();

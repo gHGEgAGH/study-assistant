@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   fetchActiveStudySession,
   startStudySession,
@@ -367,7 +374,39 @@ function sendBrowserNotification(title: string, body: string): void {
   }
 }
 
-function computeElapsedSeconds(session: StudySessionRecord | null, nowMs: number): number {
+// Subscribable per-second clock store decoupled from root React state.
+// Components displaying live timer/break clocks subscribe via `useNowMs`,
+// preventing root `App` from re-rendering every second while a timer is active.
+let clockNowMs = Date.now();
+const clockListeners = new Set<() => void>();
+
+const noopSubscribe = () => () => {};
+
+function getClockNowMs(): number {
+  return clockNowMs;
+}
+
+function subscribeClock(listener: () => void): () => void {
+  clockListeners.add(listener);
+  return () => {
+    clockListeners.delete(listener);
+  };
+}
+
+function emitClockTick(nextNowMs: number = Date.now()): void {
+  clockNowMs = nextNowMs;
+  clockListeners.forEach((listener) => listener());
+}
+
+export function useNowMs(active = true): number {
+  return useSyncExternalStore(
+    active ? subscribeClock : noopSubscribe,
+    getClockNowMs,
+    getClockNowMs
+  );
+}
+
+export function computeElapsedSeconds(session: StudySessionRecord | null, nowMs: number): number {
   if (!session) return 0;
   const base = Math.max(0, Number(session.accumulated_seconds) || 0);
   if (session.status !== 'running' || !session.segment_started_at) {
@@ -379,6 +418,26 @@ function computeElapsedSeconds(session: StudySessionRecord | null, nowMs: number
   }
   const deltaSec = Math.max(0, Math.floor((nowMs - segStartMs) / 1000));
   return base + deltaSec;
+}
+
+export function computeRemainingSeconds(
+  mode: StudyTimerMode,
+  targetDurationSeconds: number,
+  elapsedSeconds: number
+): number {
+  if (mode === 'stopwatch' || targetDurationSeconds <= 0) return 0;
+  return Math.max(0, targetDurationSeconds - elapsedSeconds);
+}
+
+export function computeBreakRemainingSeconds(
+  pomodoroState: PomodoroRuntimeState,
+  nowMs: number
+): number {
+  if (pomodoroState.phase === 'idle') return 0;
+  if (pomodoroState.breakStatus === 'running' && pomodoroState.breakEndsAtMs !== null) {
+    return Math.max(0, Math.ceil((pomodoroState.breakEndsAtMs - nowMs) / 1000));
+  }
+  return Math.max(0, pomodoroState.breakRemainingSeconds);
 }
 
 export function formatDurationClock(totalSeconds: number): string {
@@ -418,7 +477,6 @@ export function useStudySession(
   const [actionBusy, setActionBusy] = useState<StudySessionAction | null>(null);
   const [error, setError] = useState('');
   const [pauseNotice, setPauseNotice] = useState('');
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [lastTransitionSeq, setLastTransitionSeq] = useState(0);
 
   // Additive timer modes & preferences state
@@ -592,8 +650,8 @@ export function useStudySession(
     try {
       const res = await fetchActiveStudySession(token);
       const nextSession = res.session || null;
+      emitClockTick(Date.now());
       setSession(nextSession);
-      setNowMs(Date.now());
       if (nextSession) {
         const stored = loadActiveTarget();
         if (stored && stored.sessionId === nextSession.id) {
@@ -640,8 +698,8 @@ export function useStudySession(
       setError('');
       try {
         const res = await transitionStudySession(token, current.id, { action: 'pause' });
+        emitClockTick(Date.now());
         setSession(res.session);
-        setNowMs(Date.now());
         setLastTransitionSeq((n) => n + 1);
         if (autoReason) {
           setPauseNotice(autoReason);
@@ -695,70 +753,6 @@ export function useStudySession(
     };
   }, [enabled, session?.id, session?.status]);
 
-  // 1s display tick + browser sleep / prolonged idle detection
-  useEffect(() => {
-    if (!enabled || session?.status !== 'running') return;
-
-    const triggerGuardPause = (reason: string) => {
-      if (autoPausingRef.current || actionLockRef.current) return;
-      autoPausingRef.current = true;
-      void pauseSession(reason).finally(() => {
-        autoPausingRef.current = false;
-      });
-    };
-
-    const isStopwatchMode =
-      !activeTargetRef.current ||
-      activeTargetRef.current.sessionId !== session.id ||
-      activeTargetRef.current.mode === 'stopwatch';
-
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      const tickGap = now - lastTickAtRef.current;
-      lastTickAtRef.current = now;
-
-      if (tickGap > SUSPEND_GAP_MS) {
-        triggerGuardPause(
-          '检测到设备休眠或浏览器挂起，已自动暂停本次计时（挂起时段不直接计入有效时长）。'
-        );
-        return;
-      }
-
-      if (isStopwatchMode && now - lastActivityAtRef.current > IDLE_AUTO_PAUSE_MS) {
-        triggerGuardPause(
-          '检测到超过 30 分钟未操作，已自动暂停本次计时，回来后点击“继续计时”即可恢复。'
-        );
-        return;
-      }
-
-      setNowMs(now);
-    }, 1000);
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
-      const now = Date.now();
-      const tickGap = now - lastTickAtRef.current;
-      if (tickGap > SUSPEND_GAP_MS) {
-        triggerGuardPause(
-          '检测到切出或浏览器挂起超过 90 秒，已自动暂停本次计时，请核对后继续。'
-        );
-      } else if (isStopwatchMode && now - lastActivityAtRef.current > IDLE_AUTO_PAUSE_MS) {
-        triggerGuardPause(
-          '检测到离开页面超过 30 分钟无操作，已自动暂停本次计时。'
-        );
-      } else {
-        lastTickAtRef.current = now;
-        setNowMs(now);
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [enabled, session?.id, session?.status, pauseSession]);
-
   // Pomodoro break countdown ticker (purely local, never creates study sessions)
   useEffect(() => {
     if (pomodoroState.phase === 'idle' || pomodoroState.breakStatus !== 'running') {
@@ -774,7 +768,8 @@ export function useStudySession(
       ) {
         return;
       }
-      const rem = Math.max(0, Math.ceil((current.breakEndsAtMs - Date.now()) / 1000));
+      const now = Date.now();
+      const rem = Math.max(0, Math.ceil((current.breakEndsAtMs - now) / 1000));
       if (rem <= 0) {
         if (breakNotifiedEndsAtRef.current === current.breakEndsAtMs) return;
         breakNotifiedEndsAtRef.current = current.breakEndsAtMs;
@@ -783,6 +778,7 @@ export function useStudySession(
         const breakLabel = current.phase === 'long_break' ? '长休' : '短休';
         const nextRound = current.completedCount + 1;
 
+        emitClockTick(now);
         setPomodoroState((prev) => ({
           ...prev,
           phase: 'idle',
@@ -803,11 +799,10 @@ export function useStudySession(
         return;
       }
 
-      setPomodoroState((prev) =>
-        prev.breakRemainingSeconds === rem ? prev : { ...prev, breakRemainingSeconds: rem }
-      );
+      emitClockTick(now);
     };
 
+    syncBreak();
     const interval = window.setInterval(syncBreak, 1000);
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -886,9 +881,9 @@ export function useStudySession(
           }));
         }
 
+        emitClockTick(now);
         setActiveTarget(nextTarget);
         setSession(res.session);
-        setNowMs(now);
         setLastTransitionSeq((n) => n + 1);
         const modeText =
           currentPrefs.mode === 'countdown'
@@ -929,10 +924,11 @@ export function useStudySession(
     setError('');
     try {
       const res = await transitionStudySession(token, current.id, { action: 'resume' });
-      lastActivityAtRef.current = Date.now();
-      lastTickAtRef.current = Date.now();
+      const now = Date.now();
+      lastActivityAtRef.current = now;
+      lastTickAtRef.current = now;
+      emitClockTick(now);
       setSession(res.session);
-      setNowMs(Date.now());
       setPauseNotice('');
       setLastTransitionSeq((n) => n + 1);
       onNotify?.('success', '已恢复专注计时。');
@@ -1029,11 +1025,13 @@ export function useStudySession(
   }, [token, onNotify]);
 
   const pauseBreak = useCallback(() => {
+    const now = Date.now();
+    emitClockTick(now);
     setPomodoroState((prev) => {
       if (prev.phase === 'idle' || prev.breakStatus !== 'running' || prev.breakEndsAtMs === null) {
         return prev;
       }
-      const rem = Math.max(0, Math.ceil((prev.breakEndsAtMs - Date.now()) / 1000));
+      const rem = Math.max(0, Math.ceil((prev.breakEndsAtMs - now) / 1000));
       return {
         ...prev,
         breakStatus: 'paused',
@@ -1044,13 +1042,15 @@ export function useStudySession(
   }, []);
 
   const resumeBreak = useCallback(() => {
+    const now = Date.now();
+    emitClockTick(now);
     setPomodoroState((prev) => {
       if (prev.phase === 'idle' || prev.breakStatus !== 'paused') return prev;
       const rem = Math.max(1, prev.breakRemainingSeconds);
       return {
         ...prev,
         breakStatus: 'running',
-        breakEndsAtMs: Date.now() + rem * 1000,
+        breakEndsAtMs: now + rem * 1000,
       };
     });
   }, []);
@@ -1078,7 +1078,7 @@ export function useStudySession(
     );
   }, []);
 
-  const elapsedSeconds = computeElapsedSeconds(session, nowMs);
+  const elapsedSeconds = computeElapsedSeconds(session, getClockNowMs());
 
   const activeSessionMode: StudyTimerMode = useMemo(() => {
     if (session && activeTarget && activeTarget.sessionId === session.id) {
@@ -1100,98 +1100,179 @@ export function useStudySession(
     return 0;
   }, [session, activeTarget, timerPrefs]);
 
-  const remainingSeconds = useMemo(() => {
-    if (activeSessionMode === 'stopwatch' || targetDurationSeconds <= 0) return 0;
-    return Math.max(0, targetDurationSeconds - elapsedSeconds);
-  }, [activeSessionMode, targetDurationSeconds, elapsedSeconds]);
+  const remainingSeconds = useMemo(
+    () => computeRemainingSeconds(activeSessionMode, targetDurationSeconds, elapsedSeconds),
+    [activeSessionMode, targetDurationSeconds, elapsedSeconds]
+  );
 
   // Auto-complete countdown / pomodoro focus session when reaching 00:00
+  const checkAutoComplete = useCallback(
+    (now: number): boolean => {
+      if (!enabled) return false;
+      const currentSession = sessionRef.current;
+      const currentTarget = activeTargetRef.current;
+      if (!currentSession || currentSession.status !== 'running') return false;
+      if (!currentTarget || currentTarget.sessionId !== currentSession.id) return false;
+      if (currentTarget.mode === 'stopwatch' || currentTarget.targetSeconds <= 0) return false;
+
+      const currentElapsed = computeElapsedSeconds(currentSession, now);
+      if (currentElapsed < currentTarget.targetSeconds) return false;
+      if (autoCompletedSessionIdRef.current === currentSession.id) return false;
+      if (actionLockRef.current) return false;
+
+      autoCompletedSessionIdRef.current = currentSession.id;
+      const finishedMode = currentTarget.mode;
+      const subjectName = currentSession.subject;
+      const draft = completionDraftRef.current;
+      const prefs = timerPrefsRef.current;
+
+      if (finishedMode === 'pomodoro') {
+        const todayStr = getChinaTodayDateString();
+        const baseCompletedCount =
+          pomodoroStateRef.current.date === todayStr
+            ? pomodoroStateRef.current.completedCount
+            : 0;
+        const nextCount = baseCompletedCount + 1;
+        const isLongBreak = nextCount % prefs.pomodoroLongBreakInterval === 0;
+        const nextBreakPhase: PomodoroBreakPhase = isLongBreak ? 'long_break' : 'short_break';
+        const nextBreakMinutes = isLongBreak
+          ? prefs.pomodoroLongBreakMinutes
+          : prefs.pomodoroShortBreakMinutes;
+        const nextBreakSec = nextBreakMinutes * 60;
+        const breakLabel = isLongBreak ? '长休' : '短休';
+        const finalNote = draft.note.trim() || `番茄钟专注完成（第 ${nextCount} 轮）`;
+
+        void completeSessionInternal(
+          {
+            focus_score: draft.focus_score,
+            note: finalNote,
+          },
+          true
+        ).then((res) => {
+          if (!res.ok) return;
+          const mins = Math.round((Number(res.session?.accumulated_seconds) || 0) / 60);
+          if (prefs.soundEnabled) {
+            playTimerChime('focus_done');
+          }
+          sendBrowserNotification(
+            `第 ${nextCount} 个番茄专注完成！`,
+            `「${subjectName}」已保存 ${mins} 分钟，自动进入${breakLabel} ${nextBreakMinutes} 分钟。`
+          );
+          const breakStartNow = Date.now();
+          const completedDateStr = getChinaTodayDateString();
+          emitClockTick(breakStartNow);
+          setPomodoroState((prev) => ({
+            ...prev,
+            date: completedDateStr,
+            completedCount: (prev.date === completedDateStr ? prev.completedCount : 0) + 1,
+            phase: nextBreakPhase,
+            breakStatus: 'running',
+            breakDurationSeconds: nextBreakSec,
+            breakRemainingSeconds: nextBreakSec,
+            breakEndsAtMs: breakStartNow + nextBreakSec * 1000,
+            breakFinishedNotice: false,
+          }));
+          onNotify?.(
+            'success',
+            `第 ${nextCount} 个番茄完成（已保存 ${mins} 分钟），已自动开始${breakLabel} ${nextBreakMinutes} 分钟。`
+          );
+        });
+      } else {
+        const finalNote = draft.note.trim() || '倒计时专注完成';
+        void completeSessionInternal(
+          {
+            focus_score: draft.focus_score,
+            note: finalNote,
+          },
+          true
+        ).then((res) => {
+          if (!res.ok) return;
+          const mins = Math.round((Number(res.session?.accumulated_seconds) || 0) / 60);
+          if (prefs.soundEnabled) {
+            playTimerChime('focus_done');
+          }
+          sendBrowserNotification(
+            '倒计时专注完成！',
+            `「${subjectName}」学习记录已自动保存（有效时长 ${mins} 分钟）。`
+          );
+          onNotify?.('success', `倒计时结束，已自动保存「${subjectName}」${mins} 分钟专注记录。`);
+        });
+      }
+
+      return true;
+    },
+    [enabled, completeSessionInternal, onNotify]
+  );
+
+  // 1s clock broadcast + browser sleep / prolonged idle detection + countdown/pomodoro auto-complete
   useEffect(() => {
-    if (!enabled || !session || session.status !== 'running') return;
-    if (!activeTarget || activeTarget.sessionId !== session.id) return;
-    if (activeTarget.mode === 'stopwatch' || activeTarget.targetSeconds <= 0) return;
-    if (elapsedSeconds < activeTarget.targetSeconds) return;
-    if (autoCompletedSessionIdRef.current === session.id) return;
+    if (!enabled || session?.status !== 'running') return;
 
-    autoCompletedSessionIdRef.current = session.id;
-    const finishedMode = activeTarget.mode;
-    const subjectName = session.subject;
-    const draft = completionDraftRef.current;
-    const prefs = timerPrefsRef.current;
+    const initialNow = Date.now();
+    emitClockTick(initialNow);
+    if (checkAutoComplete(initialNow)) return;
 
-    if (finishedMode === 'pomodoro') {
-      const nextCount = pomodoroState.completedCount + 1;
-      const isLongBreak = nextCount % prefs.pomodoroLongBreakInterval === 0;
-      const nextBreakPhase: PomodoroBreakPhase = isLongBreak ? 'long_break' : 'short_break';
-      const nextBreakMinutes = isLongBreak
-        ? prefs.pomodoroLongBreakMinutes
-        : prefs.pomodoroShortBreakMinutes;
-      const nextBreakSec = nextBreakMinutes * 60;
-      const breakLabel = isLongBreak ? '长休' : '短休';
-      const finalNote = draft.note.trim() || `番茄钟专注完成（第 ${nextCount} 轮）`;
-
-      void completeSessionInternal(
-        {
-          focus_score: draft.focus_score,
-          note: finalNote,
-        },
-        true
-      ).then((res) => {
-        if (!res.ok) return;
-        const mins = Math.round((Number(res.session?.accumulated_seconds) || 0) / 60);
-        if (prefs.soundEnabled) {
-          playTimerChime('focus_done');
-        }
-        sendBrowserNotification(
-          `第 ${nextCount} 个番茄专注完成！`,
-          `「${subjectName}」已保存 ${mins} 分钟，自动进入${breakLabel} ${nextBreakMinutes} 分钟。`
-        );
-        setPomodoroState((prev) => ({
-          ...prev,
-          date: getChinaTodayDateString(),
-          completedCount: prev.completedCount + 1,
-          phase: nextBreakPhase,
-          breakStatus: 'running',
-          breakDurationSeconds: nextBreakSec,
-          breakRemainingSeconds: nextBreakSec,
-          breakEndsAtMs: Date.now() + nextBreakSec * 1000,
-          breakFinishedNotice: false,
-        }));
-        onNotify?.(
-          'success',
-          `第 ${nextCount} 个番茄完成（已保存 ${mins} 分钟），已自动开始${breakLabel} ${nextBreakMinutes} 分钟。`
-        );
+    const triggerGuardPause = (reason: string) => {
+      if (autoPausingRef.current || actionLockRef.current) return;
+      autoPausingRef.current = true;
+      void pauseSession(reason).finally(() => {
+        autoPausingRef.current = false;
       });
-    } else {
-      const finalNote = draft.note.trim() || '倒计时专注完成';
-      void completeSessionInternal(
-        {
-          focus_score: draft.focus_score,
-          note: finalNote,
-        },
-        true
-      ).then((res) => {
-        if (!res.ok) return;
-        const mins = Math.round((Number(res.session?.accumulated_seconds) || 0) / 60);
-        if (prefs.soundEnabled) {
-          playTimerChime('focus_done');
-        }
-        sendBrowserNotification(
-          '倒计时专注完成！',
-          `「${subjectName}」学习记录已自动保存（有效时长 ${mins} 分钟）。`
+    };
+
+    const isStopwatchMode =
+      !activeTargetRef.current ||
+      activeTargetRef.current.sessionId !== session.id ||
+      activeTargetRef.current.mode === 'stopwatch';
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const tickGap = now - lastTickAtRef.current;
+      lastTickAtRef.current = now;
+
+      if (tickGap > SUSPEND_GAP_MS) {
+        triggerGuardPause(
+          '检测到设备休眠或浏览器挂起，已自动暂停本次计时（挂起时段不直接计入有效时长）。'
         );
-        onNotify?.('success', `倒计时结束，已自动保存「${subjectName}」${mins} 分钟专注记录。`);
-      });
-    }
-  }, [
-    enabled,
-    session,
-    activeTarget,
-    elapsedSeconds,
-    pomodoroState.completedCount,
-    completeSessionInternal,
-    onNotify,
-  ]);
+        return;
+      }
+
+      if (isStopwatchMode && now - lastActivityAtRef.current > IDLE_AUTO_PAUSE_MS) {
+        triggerGuardPause(
+          '检测到超过 30 分钟未操作，已自动暂停本次计时，回来后点击“继续计时”即可恢复。'
+        );
+        return;
+      }
+
+      emitClockTick(now);
+      checkAutoComplete(now);
+    }, 1000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      const tickGap = now - lastTickAtRef.current;
+      if (tickGap > SUSPEND_GAP_MS) {
+        triggerGuardPause(
+          '检测到切出或浏览器挂起超过 90 秒，已自动暂停本次计时，请核对后继续。'
+        );
+      } else if (isStopwatchMode && now - lastActivityAtRef.current > IDLE_AUTO_PAUSE_MS) {
+        triggerGuardPause(
+          '检测到离开页面超过 30 分钟无操作，已自动暂停本次计时。'
+        );
+      } else {
+        lastTickAtRef.current = now;
+        emitClockTick(now);
+        checkAutoComplete(now);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [enabled, session?.id, session?.status, activeTarget, pauseSession, checkAutoComplete]);
 
   return {
     session,

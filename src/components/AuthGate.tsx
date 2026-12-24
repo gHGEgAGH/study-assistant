@@ -112,7 +112,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col justify-center py-10 px-4 sm:px-6 relative">
-      <div className="fixed top-4 right-4 z-20">
+      <div className="fixed top-[calc(1rem+env(safe-area-inset-top))] right-4 z-20">
         <div
           className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-xs"
           role="group"
@@ -176,7 +176,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
               <div className="p-4 rounded-xl academic-subtle space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-semibold text-[var(--text-primary)]">
-                    步骤 1：在 AI Studio Settings → Secrets 中配置环境变量
+                    步骤 1：完成服务端环境变量配置
                   </span>
                   <span
                     className={`text-xs font-medium ${
@@ -187,7 +187,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
                   </span>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                  打开工作区顶部或左侧的 <strong>Settings → Secrets</strong>，添加以下变量并保存：
+                  在部署平台或本地的 <strong>服务端环境变量配置</strong> 中添加以下变量并重启服务：
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 font-mono text-xs text-[var(--text-primary)]">
                   <div className="bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-lg px-3 py-2">

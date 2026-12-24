@@ -17,9 +17,108 @@ export interface UploadResumeCheckpoint {
 }
 
 const UPLOAD_PREFS_KEY = 'day_in_day_out_upload_prefs_v1';
+const MAX_PARSED_CACHE_ENTRIES = 6;
+const MAX_PARSED_CACHE_TOTAL_CHARS = 20_000_000;
+const PARSED_CACHE_TTL_MS = 30 * 60 * 1000;
 
-// In-memory parsed cache keyed by file fingerprint so retries never re-run Vision OCR or waste tokens
-const parsedDocumentCache = new Map<string, ClientParseResult>();
+interface ParsedCacheEntry {
+  value: ClientParseResult;
+  cachedAt: number;
+}
+
+// In-memory LRU+TTL parsed cache keyed by file fingerprint so retries never re-run Vision OCR or waste tokens
+const parsedDocumentCache = new Map<string, ParsedCacheEntry>();
+
+function pruneParsedDocumentCache(now = Date.now()): void {
+  for (const [key, entry] of parsedDocumentCache.entries()) {
+    if (now - entry.cachedAt > PARSED_CACHE_TTL_MS) {
+      parsedDocumentCache.delete(key);
+    }
+  }
+
+  let totalChars = 0;
+  for (const entry of parsedDocumentCache.values()) {
+    totalChars += Math.max(0, entry.value.totalChars || 0);
+  }
+
+  while (
+    parsedDocumentCache.size > MAX_PARSED_CACHE_ENTRIES ||
+    (parsedDocumentCache.size > 1 && totalChars > MAX_PARSED_CACHE_TOTAL_CHARS)
+  ) {
+    const oldestKey = parsedDocumentCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = parsedDocumentCache.get(oldestKey);
+    if (oldest) {
+      totalChars -= Math.max(0, oldest.value.totalChars || 0);
+    }
+    parsedDocumentCache.delete(oldestKey);
+  }
+}
+
+function getCachedParsedDocument(cacheKey: string): ClientParseResult | undefined {
+  const now = Date.now();
+  pruneParsedDocumentCache(now);
+  const entry = parsedDocumentCache.get(cacheKey);
+  if (!entry) return undefined;
+  // Refresh LRU order & timestamp
+  parsedDocumentCache.delete(cacheKey);
+  parsedDocumentCache.set(cacheKey, { value: entry.value, cachedAt: now });
+  return entry.value;
+}
+
+function setCachedParsedDocument(cacheKey: string, value: ClientParseResult): void {
+  const now = Date.now();
+  if (parsedDocumentCache.has(cacheKey)) {
+    parsedDocumentCache.delete(cacheKey);
+  }
+  parsedDocumentCache.set(cacheKey, { value, cachedAt: now });
+  pruneParsedDocumentCache(now);
+}
+
+/**
+ * 与服务端 server/rag.ts `chunkDocument(rawText, 1400, 120)` 保持一致的预切块逻辑，
+ * 用于在并发上传前精确确定每批切片数并分配全局连续递增的 chunk_index，避免单段 >1000 块时撞号。
+ */
+function preChunkDocumentText(rawText: string, maxChars = 1400, overlap = 120): string[] {
+  const normalized = rawText
+    .replace(/\u0000/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!normalized) return [];
+
+  const paragraphs = normalized.split(/\n{2,}/);
+  const chunks: string[] = [];
+  let buffer = '';
+
+  const pushChunk = (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    chunks.push(clean);
+  };
+
+  for (const para of paragraphs) {
+    if ((buffer + '\n\n' + para).length <= maxChars) {
+      buffer = buffer ? `${buffer}\n\n${para}` : para;
+    } else {
+      if (buffer) {
+        pushChunk(buffer);
+        const tail = buffer.slice(Math.max(0, buffer.length - overlap));
+        buffer = para.length > maxChars ? '' : `${tail}\n\n${para}`;
+      }
+      if (para.length > maxChars) {
+        for (let i = 0; i < para.length; i += maxChars - overlap) {
+          pushChunk(para.slice(i, i + maxChars));
+        }
+        buffer = '';
+      }
+    }
+  }
+  if (buffer) {
+    pushChunk(buffer);
+  }
+  return chunks;
+}
 
 function getParseCacheKey(file: File, skipOcr?: boolean, pageRange?: string): string {
   return `${file.name}::${file.size}::${file.lastModified}::${skipOcr ? 'noocr' : 'ocr'}::${
@@ -152,7 +251,7 @@ export async function ingestStudyMaterial({
   const cleanChapter = defaultChapter.trim() || '全书综合';
 
   const cacheKey = getParseCacheKey(file, skipOcr, pageRange);
-  let parsed = parsedDocumentCache.get(cacheKey);
+  let parsed = getCachedParsedDocument(cacheKey);
 
   if (parsed) {
     onStage?.('parsing', 64);
@@ -172,13 +271,44 @@ export async function ingestStudyMaterial({
       },
     });
     if (parsed.chapters.length > 0 && parsed.totalChars >= 20) {
-      parsedDocumentCache.set(cacheKey, parsed);
+      setCachedParsedDocument(cacheKey, parsed);
     }
   }
 
   if (parsed.chapters.length === 0 || parsed.totalChars < 20) {
     throw new Error(
       '未能从文件中提取到有效文本或公式内容，请检查文件是否为空或加密（如为纯扫描件请勿勾选“跳过图片页识图”）。'
+    );
+  }
+
+  // 预切块计算每批准确切片数并分配连续递增 chunk_index，支持并发写入且彻底消除 >1000 块撞号
+  const batchTasks: Array<{
+    batchIdx: number;
+    chapter: string;
+    textSegment: string;
+    startIndex: number;
+  }> = [];
+  let nextChunkIndex = 0;
+
+  for (const ch of parsed.chapters) {
+    const batches = splitTextIntoUploadBatches(ch.text, 800000);
+    for (const piece of batches) {
+      const preChunks = preChunkDocumentText(piece, 1400, 120);
+      if (preChunks.length === 0) continue;
+      const batchIdx = batchTasks.length;
+      batchTasks.push({
+        batchIdx,
+        chapter: ch.chapter,
+        textSegment: piece,
+        startIndex: nextChunkIndex,
+      });
+      nextChunkIndex += preChunks.length;
+    }
+  }
+
+  if (batchTasks.length === 0) {
+    throw new Error(
+      '未能从文件中提取到有效切片内容，请检查文件是否为空或加密（如为纯扫描件请勿勾选“跳过图片页识图”）。'
     );
   }
 
@@ -213,27 +343,6 @@ export async function ingestStudyMaterial({
     onProgress?.(
       `已恢复断点进度（已完成 ${uploadedSet.size} 批切片），继续上传剩余部分...`
     );
-  }
-
-  // Flatten chapter batches with deterministic 1000-slot chunk_index strides so up to 6 batches upload concurrently without index collisions
-  const batchTasks: Array<{
-    batchIdx: number;
-    chapter: string;
-    textSegment: string;
-    startIndex: number;
-  }> = [];
-
-  for (const ch of parsed.chapters) {
-    const batches = splitTextIntoUploadBatches(ch.text, 800000);
-    for (const piece of batches) {
-      const batchIdx = batchTasks.length;
-      batchTasks.push({
-        batchIdx,
-        chapter: ch.chapter,
-        textSegment: piece,
-        startIndex: batchIdx * 1000,
-      });
-    }
   }
 
   const totalBatches = batchTasks.length;

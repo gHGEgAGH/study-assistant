@@ -1,4 +1,4 @@
-import type { Express, Response } from 'express';
+import type { Express, RequestHandler, Response } from 'express';
 import { getAdminSupabase, requireAuth, AuthenticatedRequest } from './supabase.ts';
 import { normalizeSubjectName } from '../src/lib/subjects.ts';
 import { generateJson, getLlmCapabilities, ProviderChoice } from './llm.ts';
@@ -158,7 +158,12 @@ export async function safeEnqueueReviewSchedule(params: {
   }
 }
 
-export function registerStudyRoutes(app: Express): void {
+export function registerStudyRoutes(
+  app: Express,
+  options?: { heavyAiRateLimiter?: RequestHandler }
+): void {
+  const aiRateLimiter: RequestHandler =
+    options?.heavyAiRateLimiter || ((_req, _res, next) => next());
   // ---------------------------------------------------------------------------
   // Study Center Schema Readiness Probe (Non-blocking for Stepwise 1.0)
   // ---------------------------------------------------------------------------
@@ -1326,6 +1331,7 @@ export function registerStudyRoutes(app: Express): void {
   app.post(
     '/api/study/daily-reviews/:date/ai-analyze',
     requireAuth,
+    aiRateLimiter,
     async (req: AuthenticatedRequest, res) => {
       try {
         const targetDate = String(req.params.date || '').trim();
@@ -2107,6 +2113,7 @@ ${JSON.stringify(factSummary, null, 2)}
   app.post(
     '/api/study/review-schedule/:id/verify-answer',
     requireAuth,
+    aiRateLimiter,
     async (req: AuthenticatedRequest, res) => {
       try {
         const id = String(req.params.id || '').trim();
@@ -2577,7 +2584,7 @@ ${cleanAnswerText}`;
     }
   });
 
-  app.post('/api/study/goal-gap-eval', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/study/goal-gap-eval', requireAuth, aiRateLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const { use_web, provider, active_subjects } = (req.body || {}) as {
         use_web?: boolean;
@@ -2620,7 +2627,7 @@ ${cleanAnswerText}`;
     }
   });
 
-  app.post('/api/study/analytics/ai-report', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.post('/api/study/analytics/ai-report', requireAuth, aiRateLimiter, async (req: AuthenticatedRequest, res) => {
     try {
       const { days, provider, active_subjects } = (req.body || {}) as {
         days?: number;

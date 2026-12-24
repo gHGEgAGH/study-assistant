@@ -30,7 +30,11 @@ import {
   updateStudyPlan,
   updateStudyTask,
 } from '../lib/studyApi';
-import { useStudySession } from '../hooks/useStudySession';
+import {
+  computeElapsedSeconds,
+  useNowMs,
+  useStudySession,
+} from '../hooks/useStudySession';
 import { ExamCountdown } from './ExamCountdown';
 import { PomodoroTimer } from './PomodoroTimer';
 import {
@@ -194,7 +198,10 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   const [newTaskMinutes, setNewTaskMinutes] = useState('45');
   const [taskSubmitting, setTaskSubmitting] = useState(false);
   const [taskBusyIds, setTaskBusyIds] = useState<Record<string, boolean>>({});
+  const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState<string | null>(null);
   const [sessionDeleteBusyId, setSessionDeleteBusyId] = useState<string | null>(null);
+  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
+  const [showAllTodaySessions, setShowAllTodaySessions] = useState(false);
 
   const planSubmitLockRef = useRef(false);
   const taskSubmitLockRef = useRef(false);
@@ -255,6 +262,9 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
 
   const tasks = useMemo(() => todayPlan?.tasks || [], [todayPlan]);
 
+  const liveNowMs = useNowMs(studySession.session?.status === 'running');
+  const liveElapsedSeconds = computeElapsedSeconds(studySession.session, liveNowMs);
+
   // Live-accurate breakdown of today's study seconds across activity types
   const todayBreakdown = useMemo(() => {
     const byType: Record<StudySessionActivityType, number> = {
@@ -270,7 +280,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     for (const s of todaySessions) {
       const isCurrentActive = Boolean(active && s.id === active.id);
       const sec = isCurrentActive
-        ? studySession.elapsedSeconds
+        ? liveElapsedSeconds
         : Math.max(0, Number(s.accumulated_seconds) || 0);
       if (isCurrentActive) seenActive = true;
       if (s.activity_type in byType) {
@@ -280,13 +290,13 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
 
     if (active && !seenActive && active.study_date === todayDate) {
       if (active.activity_type in byType) {
-        byType[active.activity_type] += studySession.elapsedSeconds;
+        byType[active.activity_type] += liveElapsedSeconds;
       }
     }
 
     const totalSeconds = Object.values(byType).reduce((sum, val) => sum + val, 0);
     return { byType, totalSeconds };
-  }, [todaySessions, studySession.session, studySession.elapsedSeconds, todayDate]);
+  }, [todaySessions, studySession.session, liveElapsedSeconds, todayDate]);
 
   // 7-day trend including live running delta for today
   const sevenDaySeries = useMemo(() => {
@@ -596,6 +606,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
           : prev
       );
       if (timerTaskId === task.id) setTimerTaskId('');
+      setConfirmDeleteTaskId((prev) => (prev === task.id ? null : prev));
       onNotify?.('success', `已删除任务「${task.title}」。`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '删除任务失败';
@@ -611,6 +622,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     try {
       await deleteStudySession(token, sess.id);
       setTodaySessions((prev) => prev.filter((item) => item.id !== sess.id));
+      setConfirmDeleteSessionId((prev) => (prev === sess.id ? null : prev));
       await loadDashboardData();
       onNotify?.('success', '已删除该条计时记录。');
     } catch (err) {
@@ -1412,15 +1424,37 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                           </button>
                         )}
 
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleDeleteTask(task)}
-                          aria-label={`删除任务 ${task.title}`}
-                          className="min-h-[32px] min-w-[32px] p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-45"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {confirmDeleteTaskId === task.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleDeleteTask(task)}
+                              className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              {busy && <Loader2 className="w-3 h-3 animate-spin" />}
+                              确认删除
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setConfirmDeleteTaskId(null)}
+                              className="min-h-[32px] px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteTaskId(task.id)}
+                            aria-label={`删除任务 ${task.title}`}
+                            className="min-h-[32px] min-w-[32px] p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-45"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -1497,7 +1531,10 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                   今日已记录学习时段（{finishedTodaySessions.length} 条）
                 </div>
                 <div className="divide-y divide-[var(--border-subtle)]">
-                  {finishedTodaySessions.slice(0, 6).map((sess) => {
+                  {(showAllTodaySessions
+                    ? finishedTodaySessions
+                    : finishedTodaySessions.slice(0, 6)
+                  ).map((sess) => {
                     const mins = Math.round((Number(sess.accumulated_seconds) || 0) / 60);
                     const isManual =
                       typeof sess.note === 'string' && sess.note.startsWith('[手动补录]');
@@ -1531,23 +1568,58 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          disabled={sessionDeleteBusyId === sess.id}
-                          onClick={() => void handleDeleteSessionRecord(sess)}
-                          aria-label="删除该计时记录"
-                          className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-[var(--bg-hover)] shrink-0 disabled:opacity-45"
-                        >
-                          {sessionDeleteBusyId === sess.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                        </button>
+                        {confirmDeleteSessionId === sess.id ? (
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={sessionDeleteBusyId === sess.id}
+                              onClick={() => void handleDeleteSessionRecord(sess)}
+                              className="min-h-[30px] px-2 py-1 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              {sessionDeleteBusyId === sess.id && (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              )}
+                              确认删除
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sessionDeleteBusyId === sess.id}
+                              onClick={() => setConfirmDeleteSessionId(null)}
+                              className="min-h-[30px] px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={sessionDeleteBusyId === sess.id}
+                            onClick={() => setConfirmDeleteSessionId(sess.id)}
+                            aria-label="删除该计时记录"
+                            className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-[var(--bg-hover)] shrink-0 disabled:opacity-45"
+                          >
+                            {sessionDeleteBusyId === sess.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
                       </div>
                     );
                   })}
                 </div>
+                {finishedTodaySessions.length > 6 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTodaySessions((v) => !v)}
+                    className="w-full min-h-[36px] py-1.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent-text)] transition-colors"
+                  >
+                    {showAllTodaySessions
+                      ? '收起部分记录'
+                      : `展开全部（共 ${finishedTodaySessions.length} 条）`}
+                  </button>
+                )}
               </div>
             )}
           </section>

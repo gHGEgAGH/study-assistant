@@ -128,6 +128,12 @@ const StudyGoalConfigPanel = lazy(() =>
   import('./components/StudyGoalConfigPanel').then((m) => ({ default: m.StudyGoalConfigPanel }))
 );
 
+declare global {
+  interface Window {
+    __stepwiseOnBack?: () => boolean;
+  }
+}
+
 function TabLoadingFallback() {
   return (
     <div className="academic-card rounded-2xl p-10 flex items-center justify-center gap-2.5 text-xs text-[var(--text-muted)]">
@@ -350,6 +356,10 @@ export default function App() {
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [exams, setExams] = useState<ExamRecord[]>([]);
   const [activeExam, setActiveExam] = useState<ExamRecord | null>(null);
+  const activeExamIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeExamIdRef.current = activeExam?.id ?? null;
+  }, [activeExam]);
   const [activeQuestions, setActiveQuestions] = useState<QuestionRecord[]>([]);
   const [wrongQuestions, setWrongQuestions] = useState<WrongQuestionRecord[]>([]);
   const [weakPoints, setWeakPoints] = useState<WeakPointRecord[]>([]);
@@ -377,6 +387,7 @@ export default function App() {
   const examGenAbortRef = useRef<AbortController | null>(null);
   const examGenTimersRef = useRef<number[]>([]);
   const examGenTaskIdRef = useRef<string>('');
+  const examGenServerJobIdRef = useRef<string | null>(null);
 
   const [pdfExportTask, setPdfExportTask] = useState<GlobalPdfExportTask | null>(null);
   const pdfBlobUrlRef = useRef<string | null>(null);
@@ -391,6 +402,7 @@ export default function App() {
   );
   const targetedReviewAbortRef = useRef<AbortController | null>(null);
   const targetedReviewTaskIdRef = useRef<string>('');
+  const targetedReviewServerJobIdRef = useRef<string | null>(null);
   const [reviewLectureJumpSeq, setReviewLectureJumpSeq] = useState(0);
 
   useEffect(() => {
@@ -479,6 +491,23 @@ export default function App() {
 
   const token = session?.access_token || '';
 
+  // 登录后携带鉴权 token 刷新一次配置，获取已脱敏保护的完整模型显示名称
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    fetch('/api/public-config', {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg: PublicConfig | null) => {
+        if (!cancelled && cfg) setConfig(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+
   // 倒计时届别变化时，把 exam_year 同步回云端考研目标配置（目标面板里保存过的值不再重复写）
   useEffect(() => {
     if (countdownExamYear == null || !token) return;
@@ -560,7 +589,10 @@ export default function App() {
     const res = await apiFetch<{ exams: ExamRecord[] }>('/api/exams', token);
     setExams(res.exams);
     if (res.exams.length > 0) {
-      const stillExists = activeExam && res.exams.some((e) => e.id === activeExam.id);
+      const currentActiveId = activeExamIdRef.current;
+      const stillExists = Boolean(
+        currentActiveId && res.exams.some((e) => e.id === currentActiveId)
+      );
       if (!stillExists) {
         await loadExamDetail(res.exams[0].id);
       }
@@ -568,7 +600,7 @@ export default function App() {
       setActiveExam(null);
       setActiveQuestions([]);
     }
-  }, [token, activeExam, loadExamDetail]);
+  }, [token, loadExamDetail]);
 
   const refreshWrongBook = useCallback(async () => {
     if (!token) return;
@@ -750,25 +782,31 @@ export default function App() {
   }, [userId]);
 
   useEffect(() => {
-    if (!token || !config?.schemaReady) return;
-    Promise.all([
-      refreshSubjectsProfile(),
-      refreshMaterials(),
-      refreshExams(),
-      refreshWrongBook(),
-      refreshWeakPoints(),
-      refreshTargetedReviews(),
-      syncCustomPwaIcon(),
-      syncBackgroundJobs(),
-      fetchStudyGoalConfig(token)
-        .then((res) => {
-          if (res?.goal) setStudyGoalConfig(res.goal);
-        })
-        .catch(() => {}),
-    ]).catch(() => {});
-  }, [
-    token,
-    config?.schemaReady,
+    if (typeof window === 'undefined') return;
+    const handleNativeBack = (): boolean => {
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return true;
+      }
+      if (activeTab === 'study' && studyGoalOpen) {
+        setStudyGoalOpen(false);
+        return true;
+      }
+      if (showOnboardingBanner) {
+        dismissOnboardingBanner();
+        return true;
+      }
+      return false;
+    };
+    window.__stepwiseOnBack = handleNativeBack;
+    return () => {
+      if (window.__stepwiseOnBack === handleNativeBack) {
+        delete window.__stepwiseOnBack;
+      }
+    };
+  }, [settingsOpen, activeTab, studyGoalOpen, showOnboardingBanner, dismissOnboardingBanner]);
+
+  const initFetchersRef = useRef({
     refreshSubjectsProfile,
     refreshMaterials,
     refreshExams,
@@ -777,7 +815,40 @@ export default function App() {
     refreshTargetedReviews,
     syncCustomPwaIcon,
     syncBackgroundJobs,
-  ]);
+  });
+
+  useEffect(() => {
+    initFetchersRef.current = {
+      refreshSubjectsProfile,
+      refreshMaterials,
+      refreshExams,
+      refreshWrongBook,
+      refreshWeakPoints,
+      refreshTargetedReviews,
+      syncCustomPwaIcon,
+      syncBackgroundJobs,
+    };
+  });
+
+  useEffect(() => {
+    if (!token || !config?.schemaReady) return;
+    const fetchers = initFetchersRef.current;
+    Promise.all([
+      fetchers.refreshSubjectsProfile(),
+      fetchers.refreshMaterials(),
+      fetchers.refreshExams(),
+      fetchers.refreshWrongBook(),
+      fetchers.refreshWeakPoints(),
+      fetchers.refreshTargetedReviews(),
+      fetchers.syncCustomPwaIcon(),
+      fetchers.syncBackgroundJobs(),
+      fetchStudyGoalConfig(token)
+        .then((res) => {
+          if (res?.goal) setStudyGoalConfig(res.goal);
+        })
+        .catch(() => {}),
+    ]).catch(() => {});
+  }, [token, config?.schemaReady]);
 
   // Poll running background variant jobs every 2.5s globally across all tabs
   const runningJobs = useMemo(
@@ -860,6 +931,13 @@ export default function App() {
       if (!token) return;
       clearTimers(examGenTimersRef);
       examGenAbortRef.current?.abort();
+      const prevServerJobId = examGenServerJobIdRef.current;
+      examGenServerJobIdRef.current = null;
+      if (prevServerJobId) {
+        void apiFetch(`/api/exams/generate-jobs/${prevServerJobId}`, token, {
+          method: 'DELETE',
+        }).catch(() => {});
+      }
 
       const controller = new AbortController();
       examGenAbortRef.current = controller;
@@ -907,7 +985,7 @@ export default function App() {
         };
         const startRes = await apiFetch<{
           jobId: string;
-          status: 'running' | 'done' | 'error';
+          status: 'running' | 'done' | 'error' | 'cancelled';
           stageIndex: number;
           stageLabel: string;
           pct: number;
@@ -916,6 +994,14 @@ export default function App() {
           body: JSON.stringify(enrichedPayload),
           signal: controller.signal,
         });
+
+        if (controller.signal.aborted || examGenTaskIdRef.current !== taskId) {
+          void apiFetch(`/api/exams/generate-jobs/${startRes.jobId}`, token, {
+            method: 'DELETE',
+          }).catch(() => {});
+          return;
+        }
+        examGenServerJobIdRef.current = startRes.jobId;
 
         let consecutiveNetErrors = 0;
         let finalResult: {
@@ -932,7 +1018,7 @@ export default function App() {
           try {
             const poll = await apiFetch<{
               jobId: string;
-              status: 'running' | 'done' | 'error';
+              status: 'running' | 'done' | 'error' | 'cancelled';
               stageIndex: number;
               stageLabel: string;
               pct: number;
@@ -948,6 +1034,16 @@ export default function App() {
             });
 
             consecutiveNetErrors = 0;
+
+            if (poll.status === 'cancelled') {
+              examGenServerJobIdRef.current = null;
+              setExamGenTask((prev) =>
+                prev && prev.id === taskId
+                  ? { ...prev, status: 'cancelled', stageLabel: poll.stageLabel || '已取消试卷生成' }
+                  : prev
+              );
+              return;
+            }
 
             if (poll.status === 'error') {
               throw new Error(poll.errorMessage || '智能出卷失败');
@@ -988,6 +1084,7 @@ export default function App() {
         }
 
         if (!finalResult || examGenTaskIdRef.current !== taskId) return;
+        examGenServerJobIdRef.current = null;
 
         setExams((prev) => [
           finalResult!.exam,
@@ -1016,6 +1113,7 @@ export default function App() {
       } catch (err) {
         clearTimers(examGenTimersRef);
         if (examGenTaskIdRef.current !== taskId) return;
+        examGenServerJobIdRef.current = null;
         const isAbort = err instanceof Error && err.name === 'AbortError';
         setExamGenTask((prev) =>
           prev && prev.id === taskId
@@ -1038,13 +1136,20 @@ export default function App() {
 
   const cancelExamGeneration = useCallback(() => {
     clearTimers(examGenTimersRef);
+    const serverJobId = examGenServerJobIdRef.current;
+    examGenServerJobIdRef.current = null;
     examGenAbortRef.current?.abort();
+    if (serverJobId && token) {
+      void apiFetch(`/api/exams/generate-jobs/${serverJobId}`, token, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
     setExamGenTask((prev) =>
       prev && prev.status === 'running'
         ? { ...prev, status: 'cancelled', stageLabel: '已取消试卷生成' }
         : prev
     );
-  }, []);
+  }, [token]);
 
   const retryExamGeneration = useCallback(() => {
     if (examGenTask?.lastPayload) {
@@ -1232,6 +1337,13 @@ export default function App() {
     async (payload: TargetedReviewPayload) => {
       if (!token || payload.weakPointIds.length === 0) return;
       targetedReviewAbortRef.current?.abort();
+      const prevServerJobId = targetedReviewServerJobIdRef.current;
+      targetedReviewServerJobIdRef.current = null;
+      if (prevServerJobId) {
+        void apiFetch(`/api/advisor/review-jobs/${prevServerJobId}`, token, {
+          method: 'DELETE',
+        }).catch(() => {});
+      }
 
       const controller = new AbortController();
       targetedReviewAbortRef.current = controller;
@@ -1273,7 +1385,7 @@ export default function App() {
       try {
         const startRes = await apiFetch<{
           jobId: string;
-          status: 'running' | 'done' | 'error';
+          status: 'running' | 'done' | 'error' | 'cancelled';
           stepIndex: number;
           stageLabel: string;
           pct: number;
@@ -1282,6 +1394,14 @@ export default function App() {
           body: JSON.stringify(payload),
           signal: controller.signal,
         });
+
+        if (controller.signal.aborted || targetedReviewTaskIdRef.current !== taskId) {
+          void apiFetch(`/api/advisor/review-jobs/${startRes.jobId}`, token, {
+            method: 'DELETE',
+          }).catch(() => {});
+          return;
+        }
+        targetedReviewServerJobIdRef.current = startRes.jobId;
 
         let consecutiveNetErrors = 0;
         let finalResult: TargetedReviewResult | null = null;
@@ -1293,7 +1413,7 @@ export default function App() {
           try {
             const poll = await apiFetch<{
               jobId: string;
-              status: 'running' | 'done' | 'error';
+              status: 'running' | 'done' | 'error' | 'cancelled';
               stepIndex: number;
               stageLabel: string;
               pct: number;
@@ -1305,6 +1425,19 @@ export default function App() {
 
             consecutiveNetErrors = 0;
 
+            if (poll.status === 'cancelled') {
+              targetedReviewServerJobIdRef.current = null;
+              setTargetedReviewTask((prev) =>
+                prev && prev.id === taskId
+                  ? {
+                      ...prev,
+                      status: 'cancelled',
+                      stageLabel: poll.stageLabel || '已取消本次串讲生成',
+                    }
+                  : prev
+              );
+              return;
+            }
             if (poll.status === 'error') {
               throw new Error(poll.errorMessage || '生成串讲与微测验失败');
             }
@@ -1343,6 +1476,7 @@ export default function App() {
         }
 
         if (!finalResult || targetedReviewTaskIdRef.current !== taskId) return;
+        targetedReviewServerJobIdRef.current = null;
 
         setTargetedReviewTask({
           id: taskId,
@@ -1359,6 +1493,7 @@ export default function App() {
         void refreshTargetedReviews();
       } catch (err) {
         if (targetedReviewTaskIdRef.current !== taskId) return;
+        targetedReviewServerJobIdRef.current = null;
         const isAbort = err instanceof Error && err.name === 'AbortError';
         setTargetedReviewTask((prev) =>
           prev && prev.id === taskId
@@ -1380,13 +1515,20 @@ export default function App() {
   );
 
   const cancelTargetedReview = useCallback(() => {
+    const serverJobId = targetedReviewServerJobIdRef.current;
+    targetedReviewServerJobIdRef.current = null;
     targetedReviewAbortRef.current?.abort();
+    if (serverJobId && token) {
+      void apiFetch(`/api/advisor/review-jobs/${serverJobId}`, token, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
     setTargetedReviewTask((prev) =>
       prev && prev.status === 'running'
         ? { ...prev, status: 'cancelled', stageLabel: '已取消本次串讲生成' }
         : prev
     );
-  }, []);
+  }, [token]);
 
   const retryTargetedReview = useCallback(() => {
     if (targetedReviewTask?.lastPayload) {
@@ -1830,7 +1972,7 @@ export default function App() {
 
       {/* Clean Three-Zone Top Bar (4 Primary Workspaces + Unified Settings Entry) */}
       <header
-        className="backdrop-blur-md border-b border-[var(--border-subtle)] sticky top-0 z-30 no-print transition-colors"
+        className="backdrop-blur-md border-b border-[var(--border-subtle)] sticky top-0 z-30 no-print transition-colors pt-[env(safe-area-inset-top)]"
         style={{
           backgroundColor: wallpaperBg ? 'var(--bg-surface-glass)' : 'var(--bg-surface)',
         }}
@@ -1838,10 +1980,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-15 flex items-center justify-between gap-3 sm:gap-6">
           <button
             type="button"
-            onClick={() => {
-              setActiveTab('exam');
-              setExamView('preview');
-            }}
+            onClick={() => handleSelectWorkspace('study')}
             className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
             <img
@@ -2059,8 +2198,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Content Container (pb-24 on mobile clears fixed bottom nav) */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-24 md:pb-8 space-y-5">
+      {/* Main Content Container (clears fixed bottom nav + safe area on mobile) */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 pt-5 sm:pt-7 pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-8 space-y-5">
         {showOnboardingBanner && (
           <section className="no-print academic-card rounded-2xl p-3.5 sm:p-4 border border-[var(--accent)]/30 bg-[var(--accent-soft)]/30 space-y-2.5">
             <div className="flex items-start justify-between gap-3">

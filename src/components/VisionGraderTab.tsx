@@ -277,6 +277,15 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     persistDraftState(activeExam.id, focusedQuestionId, checkedIds, entriesByQ, resultsByQ);
   }, [activeExam?.id, focusedQuestionId, checkedIds, entriesByQ, resultsByQ, persistDraftState]);
 
+  useEffect(() => {
+    return () => {
+      if (cloudSyncTimerRef.current) {
+        clearTimeout(cloudSyncTimerRef.current);
+        cloudSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const currentQuestion = useMemo(
     () => activeQuestions.find((q) => q.id === focusedQuestionId) || null,
     [activeQuestions, focusedQuestionId]

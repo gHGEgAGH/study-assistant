@@ -34,6 +34,47 @@ export interface GeneratedExamPayload {
   questions: GeneratedQuestionItem[];
 }
 
+function createAbortError(message = '出卷任务已被取消。'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(createAbortError());
+        } else {
+          resolve(value);
+        }
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 interface TypeAllocationTask {
   spec: QuestionTypeSpec;
   count: number;
@@ -102,6 +143,237 @@ function mapQuestionTypeKey(category: SubjectCategory, qTypeRaw: string): string
   return 'essay';
 }
 
+const RAG_PAGE_SIZE = 1000;
+const RAG_MAX_FILTERED_PAGES = 2; // SQL 侧过滤最多分页取 2000 条候选
+const RAG_MAX_FULL_SCAN_ROWS = 3000; // 常规书库全量分页扫描阈值
+const RAG_FALLBACK_WINDOWS = 4; // 超大书库按全库均匀分窗覆盖前中后章节
+const RAG_SQL_STOP_WORDS = new Set([
+  '全书',
+  '综合',
+  '章节',
+  '单元',
+  '测验',
+  '考核',
+  '真题',
+  '模拟',
+  '试卷',
+  '回顾',
+  '重练',
+  '错题',
+  '考点',
+  '题目',
+  '解答',
+  '分析',
+  '计算',
+  '证明',
+  '下列',
+  '以下',
+  '关于',
+  '已知',
+  '求解',
+  '选择题',
+  '填空题',
+  '解答题',
+  '综合题',
+]);
+
+function sanitizePostgrestLikeTerm(raw: string): string {
+  return raw
+    .replace(/[,()*%"'\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
+function extractSqlFilterKeywords(text: string, maxTokens = 24): string[] {
+  const tokens = new Set<string>();
+  const englishMatches = text.match(/[A-Za-z][A-Za-z0-9_+-]{1,24}/g) || [];
+  for (const w of englishMatches) {
+    const lower = w.toLowerCase();
+    if (!RAG_SQL_STOP_WORDS.has(lower)) {
+      tokens.add(lower);
+    }
+  }
+  const cjkMatches = text.match(/[\u4e00-\u9fa5]{2,8}/g) || [];
+  for (const phrase of cjkMatches) {
+    if (!RAG_SQL_STOP_WORDS.has(phrase)) {
+      tokens.add(phrase);
+    }
+    if (phrase.length > 3) {
+      for (let i = 0; i <= phrase.length - 2; i += 1) {
+        const bigram = phrase.slice(i, i + 2);
+        if (!RAG_SQL_STOP_WORDS.has(bigram)) {
+          tokens.add(bigram);
+        }
+      }
+    }
+  }
+  return Array.from(tokens).slice(0, maxTokens);
+}
+
+async function fetchExamCandidateChunks(params: {
+  admin: ReturnType<typeof getAdminSupabase>;
+  userId: string;
+  subject: string;
+  materialIds?: string[];
+  isFullLibraryScope: boolean;
+  unitTags: string[];
+  queryText: string;
+  signal?: AbortSignal;
+}): Promise<ChunkRow[]> {
+  const { admin, userId, subject, materialIds, isFullLibraryScope, unitTags, queryText, signal } =
+    params;
+  const candidateMap = new Map<string, ChunkRow>();
+
+  const appendRows = (rows: ChunkRow[] | null | undefined) => {
+    for (const row of rows || []) {
+      if (row?.id && !candidateMap.has(row.id)) {
+        candidateMap.set(row.id, row);
+      }
+    }
+  };
+
+  const buildScopedSelect = () => {
+    let query = admin
+      .from('material_chunks')
+      .select('id, filename, unit_tag, chapter, content, keywords')
+      .eq('user_id', userId)
+      .eq('subject', subject);
+    if (materialIds && materialIds.length > 0) {
+      query = query.in('material_id', materialIds);
+    }
+    return query;
+  };
+
+  // 1. 非全书范围：先在 SQL 侧按章节/unit_tag 与 keywords[] 过滤，并按 material_id + chunk_index 确定性排序分页
+  if (!isFullLibraryScope) {
+    const chapterTerms = Array.from(
+      new Set(unitTags.map(sanitizePostgrestLikeTerm).filter((t) => t.length >= 2))
+    ).slice(0, 8);
+
+    if (chapterTerms.length > 0) {
+      const orExpr = chapterTerms
+        .flatMap((term) => [`chapter.ilike.*${term}*`, `unit_tag.ilike.*${term}*`])
+        .join(',');
+
+      for (let page = 0; page < RAG_MAX_FILTERED_PAGES; page += 1) {
+        throwIfAborted(signal);
+        const from = page * RAG_PAGE_SIZE;
+        const to = from + RAG_PAGE_SIZE - 1;
+        const { data, error } = await buildScopedSelect()
+          .or(orExpr)
+          .order('material_id', { ascending: true })
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (error) {
+          console.warn('[examAgent] chapter SQL filter fallback:', error.message);
+          break;
+        }
+        const rows = (data || []) as ChunkRow[];
+        appendRows(rows);
+        if (rows.length < RAG_PAGE_SIZE) {
+          break;
+        }
+      }
+    }
+
+    const sqlKeywords = extractSqlFilterKeywords(queryText, 24);
+    if (sqlKeywords.length > 0 && candidateMap.size < 200) {
+      for (let page = 0; page < RAG_MAX_FILTERED_PAGES; page += 1) {
+        throwIfAborted(signal);
+        const from = page * RAG_PAGE_SIZE;
+        const to = from + RAG_PAGE_SIZE - 1;
+        const { data, error } = await buildScopedSelect()
+          .overlaps('keywords', sqlKeywords)
+          .order('material_id', { ascending: true })
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (error) {
+          console.warn('[examAgent] keywords SQL filter fallback:', error.message);
+          break;
+        }
+        const rows = (data || []) as ChunkRow[];
+        appendRows(rows);
+        if (rows.length < RAG_PAGE_SIZE) {
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. 全书考核或 SQL 过滤候选不足时：按确定性顺序分页扫描；超大书库按全库均匀分窗确保靠后章节可被检索
+  if (isFullLibraryScope || candidateMap.size < 40) {
+    throwIfAborted(signal);
+    let countQuery = admin
+      .from('material_chunks')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .eq('subject', subject);
+    if (materialIds && materialIds.length > 0) {
+      countQuery = countQuery.in('material_id', materialIds);
+    }
+    const { count: totalCountRaw, error: countErr } = await countQuery;
+    if (!countErr && totalCountRaw === 0) {
+      return Array.from(candidateMap.values());
+    }
+    const totalCount = !countErr && typeof totalCountRaw === 'number' ? totalCountRaw : 0;
+
+    if (totalCount > RAG_MAX_FULL_SCAN_ROWS) {
+      const maxStart = Math.max(0, totalCount - RAG_PAGE_SIZE);
+      const offsets = Array.from(
+        new Set(
+          Array.from({ length: RAG_FALLBACK_WINDOWS }, (_, idx) =>
+            Math.round((idx * maxStart) / Math.max(1, RAG_FALLBACK_WINDOWS - 1))
+          )
+        )
+      );
+      for (const from of offsets) {
+        throwIfAborted(signal);
+        const to = from + RAG_PAGE_SIZE - 1;
+        const { data, error } = await buildScopedSelect()
+          .order('material_id', { ascending: true })
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (error) {
+          console.warn('[examAgent] windowed chunk scan error:', error.message);
+          break;
+        }
+        appendRows(data as ChunkRow[] | null);
+      }
+    } else {
+      const maxPages = Math.max(1, Math.ceil(RAG_MAX_FULL_SCAN_ROWS / RAG_PAGE_SIZE));
+      for (let page = 0; page < maxPages; page += 1) {
+        throwIfAborted(signal);
+        const from = page * RAG_PAGE_SIZE;
+        const to = from + RAG_PAGE_SIZE - 1;
+        const { data, error } = await buildScopedSelect()
+          .order('material_id', { ascending: true })
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (error) {
+          console.warn('[examAgent] paginated chunk scan error:', error.message);
+          break;
+        }
+        const rows = (data || []) as ChunkRow[];
+        appendRows(rows);
+        if (rows.length < RAG_PAGE_SIZE) {
+          break;
+        }
+      }
+    }
+  }
+
+  return Array.from(candidateMap.values());
+}
+
 function sampleDiverseBookChunks(rows: ChunkRow[], maxChunks = 16): ChunkRow[] {
   if (rows.length <= maxChunks) return rows;
   const byChapter = new Map<string, ChunkRow[]>();
@@ -111,6 +383,21 @@ function sampleDiverseBookChunks(rows: ChunkRow[], maxChunks = 16): ChunkRow[] {
     byChapter.get(key)!.push(row);
   }
   const buckets = Array.from(byChapter.values());
+  if (buckets.length > maxChunks) {
+    const picked: ChunkRow[] = [];
+    for (let i = 0; i < maxChunks; i += 1) {
+      const bucketIdx = Math.min(
+        buckets.length - 1,
+        Math.round((i * (buckets.length - 1)) / Math.max(1, maxChunks - 1))
+      );
+      const bucket = buckets[bucketIdx];
+      if (bucket && bucket.length > 0) {
+        picked.push(bucket[0]);
+      }
+    }
+    return picked;
+  }
+
   const picked: ChunkRow[] = [];
   let round = 0;
   while (picked.length < maxChunks) {
@@ -230,10 +517,16 @@ export async function generateExamWorkflow(params: {
   pastExamYears?: number[];
   providerChoice?: ProviderChoice;
   extraGuidance?: string;
+  signal?: AbortSignal;
   onProgress?: (info: { stageIndex: number; stageLabel: string; pct: number }) => void;
 }) {
   const admin = getAdminSupabase();
-  params.onProgress?.({ stageIndex: 0, stageLabel: '检索本地教辅与考纲资料...', pct: 15 });
+  const reportProgress = (info: { stageIndex: number; stageLabel: string; pct: number }) => {
+    if (params.signal?.aborted) return;
+    params.onProgress?.(info);
+  };
+  throwIfAborted(params.signal);
+  reportProgress({ stageIndex: 0, stageLabel: '检索本地教辅与考纲资料...', pct: 15 });
   const subjectCfg = resolveSubjectConfig(params.subject, params.subjectConfigs);
   const effectiveDifficulty: '基础' | '强化' | '真题' =
     params.mode === '全书考核' ? '真题' : params.difficulty;
@@ -330,7 +623,8 @@ export async function generateExamWorkflow(params: {
     const strategy = params.reviewStrategy || 'original';
 
     if (strategy === 'original') {
-      params.onProgress?.({ stageIndex: 1, stageLabel: '正在从错题库调取原题组卷...', pct: 70 });
+      throwIfAborted(params.signal);
+      reportProgress({ stageIndex: 1, stageLabel: '正在从错题库调取原题组卷...', pct: 70 });
       let pickedRows = uniqueRows;
 
       // If user did NOT manually select specific wrong-question checkboxes, apply per-type or smart caps
@@ -385,7 +679,12 @@ export async function generateExamWorkflow(params: {
         };
       });
 
+      if (clonedQuestions.length === 0) {
+        throw new Error('未能筛选出可重做的历史错题，已取消生成空试卷。');
+      }
+
       const unitSummary = Array.from(checklistMap.keys()).slice(0, 4).join('、') || resolvedUnits;
+      throwIfAborted(params.signal);
       const examRow = await insertExamRowWithFallback(admin, {
         user_id: params.userId,
         title: `【错题回顾 · 原题重做】${params.subject} 历史错题专项卷（共 ${clonedQuestions.length} 题）`,
@@ -401,23 +700,42 @@ export async function generateExamWorkflow(params: {
         web_sources: [],
       });
 
-      const { data: questionRows, error: qError } = await admin
-        .from('questions')
-        .insert(clonedQuestions.map((q) => ({ ...q, exam_id: examRow.id })))
-        .select()
-        .order('q_num', { ascending: true });
+      let questionsSaved = false;
+      try {
+        const { data: questionRows, error: qError } = await admin
+          .from('questions')
+          .insert(clonedQuestions.map((q) => ({ ...q, exam_id: examRow.id })))
+          .select()
+          .order('q_num', { ascending: true });
 
-      if (qError) {
-        throw new Error(`保存错题回顾题目失败：${qError.message}`);
+        if (qError) {
+          throw new Error(`保存错题回顾题目失败：${qError.message}`);
+        }
+        if (!questionRows || questionRows.length === 0) {
+          throw new Error('保存错题回顾题目失败：未写入任何题目记录，已回滚空试卷。');
+        }
+        questionsSaved = true;
+
+        return {
+          exam: examRow,
+          questions: questionRows,
+          usedProvider: '历史错题库原题直调',
+          ragChunkCount: 0,
+          effectiveCounts,
+        };
+      } finally {
+        if (!questionsSaved) {
+          try {
+            await admin
+              .from('exams')
+              .delete()
+              .eq('id', examRow.id)
+              .eq('user_id', params.userId);
+          } catch (rollbackErr) {
+            console.error('[examAgent] failed to rollback review exam row:', rollbackErr);
+          }
+        }
       }
-
-      return {
-        exam: examRow,
-        questions: questionRows || [],
-        usedProvider: '历史错题库原题直调',
-        ragChunkCount: 0,
-        effectiveCounts,
-      };
     }
 
     // Variant strategy inside 错题回顾: synthesize targeted extraGuidance from wrong questions
@@ -453,24 +771,26 @@ export async function generateExamWorkflow(params: {
   // ---------------------------------------------------------------------------
   // Standard / Variant / Targeted Exam Generation (with Per-Type Allocation)
   // ---------------------------------------------------------------------------
-  let chunkQuery = admin
-    .from('material_chunks')
-    .select('id, filename, unit_tag, chapter, content, keywords')
-    .eq('user_id', params.userId)
-    .eq('subject', params.subject)
-    .limit(400);
-
-  if (params.materialIds && params.materialIds.length > 0) {
-    chunkQuery = chunkQuery.in('material_id', params.materialIds);
-  }
-
-  const { data: chunkRows } = await chunkQuery;
   const unitTags = resolvedUnits
     .split(/[,，、;\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const rawChunks = ((chunkRows || []) as ChunkRow[]).filter(
+  const chunkRows = await raceWithAbort(
+    fetchExamCandidateChunks({
+      admin,
+      userId: params.userId,
+      subject: params.subject,
+      materialIds: params.materialIds,
+      isFullLibraryScope,
+      unitTags,
+      queryText: `${resolvedUnits} ${reviewGuidance}`,
+      signal: params.signal,
+    }),
+    params.signal
+  );
+
+  const rawChunks = chunkRows.filter(
     (c) => !isChunkOutOfSyllabus(c, subjectCfg.category, resolvedUnits)
   );
   const relevantChunks = isFullLibraryScope
@@ -495,11 +815,16 @@ export async function generateExamWorkflow(params: {
   let webSummary = '';
   let webSources: WebReferenceItem[] = [];
   if (params.useWeb) {
-    params.onProgress?.({ stageIndex: 0, stageLabel: '正在联网检索最新考研大纲与真题规律...', pct: 25 });
+    throwIfAborted(params.signal);
+    reportProgress({ stageIndex: 0, stageLabel: '正在联网检索最新考研大纲与真题规律...', pct: 25 });
     const webQueryTopic = isFullLibraryScope
       ? `${params.subject} 考研真题 命题规律 考点分值分布`
       : resolvedUnits;
-    const webRes = await searchKaoyanRefs(params.subject, webQueryTopic, 'exam_style');
+    const webRes = await raceWithAbort(
+      searchKaoyanRefs(params.subject, webQueryTopic, 'exam_style'),
+      params.signal
+    );
+    throwIfAborted(params.signal);
     webSummary = webRes.summary;
     webSources = webRes.sources;
   }
@@ -507,6 +832,7 @@ export async function generateExamWorkflow(params: {
   // Optional Real Past Exam Style Reference (strictly isolated in past_exam_papers table)
   let pastExamStyleContext = '';
   if (params.usePastExams) {
+    throwIfAborted(params.signal);
     let pastQuery = admin
       .from('past_exam_papers')
       .select('exam_year, title, paper_content, tags')
@@ -573,11 +899,12 @@ export async function generateExamWorkflow(params: {
 非选择题（如填空题、解答题、综合应用题、英语各大题型）的 options 必须设为 null。`;
 
   for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+    throwIfAborted(params.signal);
     const batch = batches[bIdx];
     const batchTotal = batch.reduce((s, item) => s + item.count, 0);
     const startNum = allQuestions.length + 1;
     const batchBasePct = Math.round(30 + (bIdx / Math.max(1, batches.length)) * 52);
-    params.onProgress?.({
+    reportProgress({
       stageIndex: 1,
       stageLabel:
         batches.length > 1
@@ -620,11 +947,16 @@ ${
 }
 ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}`;
 
-    const generated = await generateJson<GeneratedExamPayload>({
-      systemInstruction,
-      prompt,
-      provider: params.providerChoice,
-    });
+    throwIfAborted(params.signal);
+    const generated = await raceWithAbort(
+      generateJson<GeneratedExamPayload>({
+        systemInstruction,
+        prompt,
+        provider: params.providerChoice,
+      }),
+      params.signal
+    );
+    throwIfAborted(params.signal);
 
     if (!usedProviderName) usedProviderName = generated.usedProvider;
     let batchPayload = generated.data;
@@ -641,8 +973,9 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
       Array.isArray(batchPayload.questions) &&
       batchPayload.questions.length > 0
     ) {
+      throwIfAborted(params.signal);
       const verifyPct = Math.min(86, batchBasePct + Math.round(26 / Math.max(1, batches.length)));
-      params.onProgress?.({
+      reportProgress({
         stageIndex: 2,
         stageLabel:
           batches.length > 1
@@ -657,11 +990,15 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
             : subjectCfg.category === 'math3'
             ? '特别核查：本题不得涉及曲面积分、傅里叶级数或空间向量代数。'
             : '';
-        const verified = await generateJson<GeneratedExamPayload>({
-          systemInstruction: `你是严谨的考研试卷审题与验算专家。请逐题验算数学/专业课推导、边界条件、公式单位、代码逻辑与选择题选项唯一性。${extraVerifyRule}若发现某题计算错误、超纲、多解或选项与答案不一致，请直接修正该题并保持 JSON 结构与题目数量完全不变；若无误则原样返回 JSON。`,
-          prompt: `请审题并验算以下试卷批次 JSON（科目：${params.subject}）：\n${JSON.stringify(batchPayload)}`,
-          provider: params.providerChoice,
-        });
+        const verified = await raceWithAbort(
+          generateJson<GeneratedExamPayload>({
+            systemInstruction: `你是严谨的考研试卷审题与验算专家。请逐题验算数学/专业课推导、边界条件、公式单位、代码逻辑与选择题选项唯一性。${extraVerifyRule}若发现某题计算错误、超纲、多解或选项与答案不一致，请直接修正该题并保持 JSON 结构与题目数量完全不变；若无误则原样返回 JSON。`,
+            prompt: `请审题并验算以下试卷批次 JSON（科目：${params.subject}）：\n${JSON.stringify(batchPayload)}`,
+            provider: params.providerChoice,
+          }),
+          params.signal
+        );
+        throwIfAborted(params.signal);
         if (
           verified.data &&
           Array.isArray(verified.data.questions) &&
@@ -669,7 +1006,13 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
         ) {
           batchPayload = verified.data;
         }
-      } catch {
+      } catch (verifyErr) {
+        if (
+          params.signal?.aborted ||
+          (verifyErr instanceof Error && verifyErr.name === 'AbortError')
+        ) {
+          throw verifyErr;
+        }
         // Keep original generated batch if verification pass fails
       }
     }
@@ -683,6 +1026,9 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
 
     if (Array.isArray(batchPayload.questions)) {
       for (const q of batchPayload.questions) {
+        if (!q || typeof q !== 'object' || !String(q.stem || '').trim()) {
+          continue;
+        }
         allQuestions.push({
           ...q,
           q_num: allQuestions.length + 1,
@@ -691,7 +1037,12 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
     }
   }
 
-  params.onProgress?.({ stageIndex: 3, stageLabel: '正在写入试卷库并整理考点清单...', pct: 92 });
+  if (allQuestions.length === 0) {
+    throw new Error('AI 未能生成有效试题（返回 0 道题），已取消写入空试卷，请重试或切换模型。');
+  }
+
+  throwIfAborted(params.signal);
+  reportProgress({ stageIndex: 3, stageLabel: '正在写入试卷库并整理考点清单...', pct: 92 });
 
   const examRow = await insertExamRowWithFallback(admin, {
     user_id: params.userId,
@@ -723,21 +1074,40 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
     analysis: q.analysis || '',
   }));
 
-  const { data: questionRows, error: qError } = await admin
-    .from('questions')
-    .insert(questionInserts)
-    .select()
-    .order('q_num', { ascending: true });
+  let questionsSaved = false;
+  try {
+    const { data: questionRows, error: qError } = await admin
+      .from('questions')
+      .insert(questionInserts)
+      .select()
+      .order('q_num', { ascending: true });
 
-  if (qError) {
-    throw new Error(`保存题目失败：${qError.message}`);
+    if (qError) {
+      throw new Error(`保存题目失败：${qError.message}`);
+    }
+    if (!questionRows || questionRows.length === 0) {
+      throw new Error('保存题目失败：未写入任何试题记录，已回滚空试卷。');
+    }
+    questionsSaved = true;
+
+    return {
+      exam: examRow,
+      questions: questionRows,
+      usedProvider: usedProviderName,
+      ragChunkCount: relevantChunks.length,
+      effectiveCounts,
+    };
+  } finally {
+    if (!questionsSaved) {
+      try {
+        await admin
+          .from('exams')
+          .delete()
+          .eq('id', examRow.id)
+          .eq('user_id', params.userId);
+      } catch (rollbackErr) {
+        console.error('[examAgent] failed to rollback empty exam row:', rollbackErr);
+      }
+    }
   }
-
-  return {
-    exam: examRow,
-    questions: questionRows || [],
-    usedProvider: usedProviderName,
-    ragChunkCount: relevantChunks.length,
-    effectiveCounts,
-  };
 }

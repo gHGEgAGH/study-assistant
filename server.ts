@@ -70,6 +70,350 @@ const PORT = resolveServerPort();
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_ICON_FILES = new Set(['180.png', '192.png', '512.png', 'maskable-512.png']);
 
+const JOB_TTL_MS = 60 * 60 * 1000; // 1 小时
+const JOB_PRUNE_INTERVAL_MS = 10 * 60 * 1000; // 每 10 分钟定时清理
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+]);
+const ALLOWED_PWA_ICON_MIMES = new Set(['image/png']);
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/ogg',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/flac',
+]);
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_PWA_ICON_BYTES = 2 * 1024 * 1024; // 2 MB / 图标
+const MAX_ESSAY_PROMPT_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_OCR_BATCH_PAGES = 6;
+const MAX_OCR_BATCH_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MB
+const MAX_TEXT_SEGMENT_CHARS = 2_000_000; // 200 万字符（前端单批 80 万字符）
+const MAX_ANSWER_TEXT_CHARS = 50_000;
+const MAX_PROBLEM_TEXT_CHARS = 50_000;
+const MAX_THOUGHT_PROCESS_CHARS = 20_000;
+const MAX_WRONG_FIELD_CHARS = 30_000;
+const MAX_ESSAY_PROMPT_TITLE_CHARS = 5_000;
+const MAX_PAST_EXAM_CONTENT_CHARS = 500_000;
+const MAX_PAST_EXAM_BULK_TOTAL_CHARS = 6_000_000;
+const POSTGREST_PAGE_SIZE = 1000;
+const MAX_MATERIAL_CHUNK_PAGES = 100; // 单本教材分页保护上限：10 万切片
+const CHUNK_DELETE_BATCH_SIZE = 100;
+
+async function summarizeMaterialChunks(
+  admin: ReturnType<typeof getAdminSupabase>,
+  materialId: string,
+  userId: string
+): Promise<{ chunkCount: number; charCount: number }> {
+  let chunkCount = 0;
+  let charCount = 0;
+
+  for (let page = 0; page < MAX_MATERIAL_CHUNK_PAGES; page += 1) {
+    const from = page * POSTGREST_PAGE_SIZE;
+    const to = from + POSTGREST_PAGE_SIZE - 1;
+    const { data, error } = await admin
+      .from('material_chunks')
+      .select('id, content')
+      .eq('material_id', materialId)
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(from, to);
+
+    if (error) throw new Error(error.message);
+    const rows = data || [];
+    chunkCount += rows.length;
+    for (const row of rows) {
+      charCount += (row.content || '').length;
+    }
+    if (rows.length < POSTGREST_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  return { chunkCount, charCount };
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function parsePositiveIntEnv(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const n = Number((raw || '').trim());
+  if (!Number.isFinite(n) || n < min) return fallback;
+  return Math.min(max, Math.round(n));
+}
+
+function isRateLimitDisabled(): boolean {
+  const disabled = (process.env.RATE_LIMIT_DISABLED || '').trim().toLowerCase();
+  if (disabled === '1' || disabled === 'true' || disabled === 'yes') return true;
+  const enabled = (process.env.RATE_LIMIT_ENABLED || '').trim().toLowerCase();
+  if (enabled === '0' || enabled === 'false' || enabled === 'no') return true;
+  return false;
+}
+
+function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  if (Array.isArray(forwarded) && forwarded[0]) {
+    return forwarded[0].split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function createSlidingWindowRateLimiter(options: {
+  windowMs: number;
+  maxRequests: number;
+}): { middleware: express.RequestHandler; prune: () => void } {
+  const hitsByKey = new Map<string, number[]>();
+
+  const prune = () => {
+    const cutoff = Date.now() - options.windowMs;
+    for (const [key, timestamps] of hitsByKey.entries()) {
+      const kept = timestamps.filter((ts) => ts > cutoff);
+      if (kept.length === 0) {
+        hitsByKey.delete(key);
+      } else if (kept.length !== timestamps.length) {
+        hitsByKey.set(key, kept);
+      }
+    }
+  };
+
+  const middleware: express.RequestHandler = (req, res, next) => {
+    if (isRateLimitDisabled()) {
+      next();
+      return;
+    }
+
+    const authReq = req as AuthenticatedRequest;
+    const key = authReq.authUser?.id
+      ? `user:${authReq.authUser.id}`
+      : `ip:${getClientIp(req)}`;
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+
+    if (hitsByKey.size > 5000) {
+      prune();
+    }
+
+    const existing = hitsByKey.get(key) || [];
+    const active = existing.filter((ts) => ts > cutoff);
+
+    if (active.length >= options.maxRequests) {
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((active[0] + options.windowMs - now) / 1000)
+      );
+      hitsByKey.set(key, active);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `请求过于频繁，请 ${retryAfterSec} 秒后再试（当前限流：每 ${Math.round(
+          options.windowMs / 1000
+        )} 秒最多 ${options.maxRequests} 次）。`,
+        retryAfterSec,
+      });
+      return;
+    }
+
+    active.push(now);
+    hitsByKey.set(key, active);
+    next();
+  };
+
+  return { middleware, prune };
+}
+
+function estimateBase64DecodedBytes(b64: string): number {
+  const len = b64.length;
+  if (len === 0) return 0;
+  let padding = 0;
+  if (b64.endsWith('==')) padding = 2;
+  else if (b64.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((len * 3) / 4) - padding);
+}
+
+function validateImagePayload(options: {
+  rawBase64: unknown;
+  mimeType?: unknown;
+  maxBytes?: number;
+  allowedMimes?: Set<string>;
+  defaultMimeIfRaw?: string;
+  fieldLabel?: string;
+}):
+  | { ok: true; base64: string; mimeType: string; bytes: number }
+  | { ok: false; status: number; error: string } {
+  const maxBytes = options.maxBytes ?? MAX_IMAGE_BYTES;
+  const allowedMimes = options.allowedMimes ?? ALLOWED_IMAGE_MIMES;
+  const label = options.fieldLabel || '图片';
+
+  if (typeof options.rawBase64 !== 'string' || !options.rawBase64.trim()) {
+    return { ok: false, status: 400, error: `缺少有效的${label}数据。` };
+  }
+
+  let trimmed = options.rawBase64.trim();
+  let dataUrlMime = '';
+
+  if (trimmed.startsWith('data:')) {
+    const match = trimmed.match(/^data:([^;,]+);base64,([\s\S]*)$/i);
+    if (!match) {
+      return {
+        ok: false,
+        status: 400,
+        error: `${label} Data URL 格式无效，仅支持 base64 编码图片。`,
+      };
+    }
+    dataUrlMime = match[1].trim().toLowerCase();
+    trimmed = match[2].trim();
+  }
+
+  const rawParamMime =
+    typeof options.mimeType === 'string'
+      ? options.mimeType.split(';')[0].trim().toLowerCase()
+      : '';
+  const allowedDesc = Array.from(allowedMimes)
+    .filter((m) => m !== 'image/jpg')
+    .join(' / ');
+
+  if (dataUrlMime && !allowedMimes.has(dataUrlMime)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `不支持的${label}格式（${dataUrlMime}），仅允许 ${allowedDesc}。`,
+    };
+  }
+  if (rawParamMime && !allowedMimes.has(rawParamMime)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `不支持的${label} MIME 类型（${rawParamMime}），仅允许 ${allowedDesc}。`,
+    };
+  }
+
+  const resolvedMime = dataUrlMime || rawParamMime || options.defaultMimeIfRaw || '';
+  if (!resolvedMime || !allowedMimes.has(resolvedMime)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `缺少或不支持的${label}格式，仅允许 ${allowedDesc}。`,
+    };
+  }
+
+  const cleanBase64 = trimmed.replace(/\s+/g, '');
+  if (!cleanBase64) {
+    return { ok: false, status: 400, error: `${label}内容为空。` };
+  }
+
+  const decodedBytes = estimateBase64DecodedBytes(cleanBase64);
+  if (decodedBytes > maxBytes) {
+    const maxMb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+    return {
+      ok: false,
+      status: 413,
+      error: `${label}体积超过上限（最大 ${maxMb}MB），请压缩或裁切后再提交。`,
+    };
+  }
+
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleanBase64) || cleanBase64.length % 4 === 1) {
+    return { ok: false, status: 400, error: `${label} base64 编码格式无效。` };
+  }
+
+  const normalizedMime = resolvedMime === 'image/jpg' ? 'image/jpeg' : resolvedMime;
+  return { ok: true, base64: cleanBase64, mimeType: normalizedMime, bytes: decodedBytes };
+}
+
+function validateAudioPayload(options: {
+  rawBase64: unknown;
+  mimeType?: unknown;
+  maxBytes?: number;
+}):
+  | { ok: true; base64: string; mimeType: string; bytes: number }
+  | { ok: false; status: number; error: string } {
+  const maxBytes = options.maxBytes ?? MAX_AUDIO_BYTES;
+  if (typeof options.rawBase64 !== 'string' || !options.rawBase64.trim()) {
+    return { ok: false, status: 400, error: '缺少有效音频数据。' };
+  }
+
+  let trimmed = options.rawBase64.trim();
+  let dataUrlMime = '';
+  if (trimmed.startsWith('data:')) {
+    const match = trimmed.match(/^data:([^;]+)(?:;[^,]*)?;base64,([\s\S]*)$/i);
+    if (!match) {
+      return { ok: false, status: 400, error: '音频 Data URL 格式无效。' };
+    }
+    dataUrlMime = match[1].trim().toLowerCase();
+    trimmed = match[2].trim();
+  }
+
+  const rawParamMime =
+    typeof options.mimeType === 'string'
+      ? options.mimeType.split(';')[0].trim().toLowerCase()
+      : '';
+  const resolvedMime = dataUrlMime || rawParamMime || 'audio/webm';
+
+  if (!ALLOWED_AUDIO_MIMES.has(resolvedMime)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `不支持的音频格式（${resolvedMime}），仅支持 webm / mp4 / m4a / mp3 / ogg / wav / flac。`,
+    };
+  }
+
+  const cleanBase64 = trimmed.replace(/\s+/g, '');
+  if (!cleanBase64) {
+    return { ok: false, status: 400, error: '缺少有效音频数据。' };
+  }
+
+  const decodedBytes = estimateBase64DecodedBytes(cleanBase64);
+  if (decodedBytes > maxBytes) {
+    const maxMb = Math.round((maxBytes / (1024 * 1024)) * 10) / 10;
+    return {
+      ok: false,
+      status: 413,
+      error: `单次语音片段超过上限（最大 ${maxMb}MB），请分段控制在 90 秒以内后重试。`,
+    };
+  }
+
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleanBase64) || cleanBase64.length % 4 === 1) {
+    return { ok: false, status: 400, error: '音频 base64 编码格式无效。' };
+  }
+
+  return { ok: true, base64: cleanBase64, mimeType: resolvedMime, bytes: decodedBytes };
+}
+
+async function getOptionalAuthUser(req: express.Request): Promise<{ id: string } | null> {
+  const sb = getSupabaseConfig();
+  if (!sb.configured) return null;
+  const authHeader = req.headers.authorization || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match || !match[1]) return null;
+  try {
+    const admin = getAdminSupabase();
+    const { data, error } = await admin.auth.getUser(match[1].trim());
+    if (error || !data?.user) return null;
+    return { id: data.user.id };
+  } catch {
+    return null;
+  }
+}
+
 function sanitizeProvider(val: unknown): ProviderChoice {
   if (val === 'gemini' || val === 'openai_compatible') return val;
   return 'auto';
@@ -158,6 +502,21 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '50mb' }));
 
+  const rateLimitWindowMs = parsePositiveIntEnv(
+    process.env.RATE_LIMIT_WINDOW_MS,
+    60_000,
+    1_000,
+    3_600_000
+  );
+  const heavyAiLimiter = createSlidingWindowRateLimiter({
+    windowMs: rateLimitWindowMs,
+    maxRequests: parsePositiveIntEnv(process.env.RATE_LIMIT_MAX_REQUESTS, 30, 1, 1000),
+  });
+  const ocrLimiter = createSlidingWindowRateLimiter({
+    windowMs: rateLimitWindowMs,
+    maxRequests: parsePositiveIntEnv(process.env.RATE_LIMIT_OCR_MAX_REQUESTS, 60, 1, 1000),
+  });
+
   // Serve local pdf.js CMaps & standard fonts so PDF parsing never stalls on external CDNs
   app.use(
     '/pdfjs-cmaps',
@@ -194,10 +553,26 @@ async function startServer() {
   };
   let cachedSchemaProbe: { flags: SchemaProbeFlags; expiresAt: number } | null = null;
 
+  async function isCoreSchemaReady(): Promise<boolean> {
+    const sb = getSupabaseConfig();
+    if (!sb.configured) return false;
+    if (cachedSchemaProbe && cachedSchemaProbe.expiresAt > Date.now()) {
+      return cachedSchemaProbe.flags.schemaReady;
+    }
+    try {
+      const admin = getAdminSupabase();
+      const { error } = await admin.from('exams').select('id').limit(1);
+      return !error;
+    } catch {
+      return false;
+    }
+  }
+
   app.get('/api/public-config', async (req, res) => {
     const sb = getSupabaseConfig();
     const llm = getLlmCapabilities();
     const forceFresh = req.query.fresh === '1';
+    const authUser = await getOptionalAuthUser(req);
 
     let flags: SchemaProbeFlags = {
       schemaReady: false,
@@ -209,7 +584,7 @@ async function startServer() {
       subjectProfilesReady: false,
       studyCenterReady: false,
     };
-    let schemaCheckError = '';
+    let rawSchemaCheckError = '';
 
     if (sb.configured) {
       const now = Date.now();
@@ -259,14 +634,41 @@ async function startServer() {
             }
           } else {
             cachedSchemaProbe = null;
-            schemaCheckError = error.message;
+            rawSchemaCheckError = error.message;
           }
         } catch (err) {
           cachedSchemaProbe = null;
-          schemaCheckError = err instanceof Error ? err.message : '数据库连接检查失败';
+          rawSchemaCheckError = err instanceof Error ? err.message : '数据库连接检查失败';
         }
       }
     }
+
+    if (rawSchemaCheckError) {
+      console.warn('[public-config] schema check failed:', rawSchemaCheckError);
+    }
+
+    // 未登录时脱敏数据库检查错误与真实后端模型名称，仅保留前端运行所需的就绪状态与通用标签
+    const schemaCheckError = rawSchemaCheckError
+      ? authUser
+        ? '数据库表结构或连接检查未通过，请确认已完成 Supabase 建表迁移。'
+        : '数据库尚未初始化或连接检查未通过，请检查服务端环境变量并在 SQL Editor 执行建表脚本。'
+      : '';
+
+    const publicLlm = authUser
+      ? {
+          geminiReady: llm.geminiReady,
+          customReady: llm.customReady,
+          customTextModel: llm.customTextModel,
+          customVisionModel: llm.customVisionModel,
+          defaultProvider: llm.defaultProvider,
+        }
+      : {
+          geminiReady: llm.geminiReady,
+          customReady: llm.customReady,
+          customTextModel: llm.customReady ? '第三方兼容模型' : '',
+          customVisionModel: llm.customReady ? '第三方视觉模型' : '',
+          defaultProvider: llm.defaultProvider,
+        };
 
     res.json({
       supabaseConfigured: sb.configured,
@@ -276,12 +678,24 @@ async function startServer() {
       ...flags,
       flexibleSubjectsReady: flags.subjectProfilesReady,
       schemaCheckError,
-      llm,
+      llm: publicLlm,
     });
   });
 
-  app.get('/api/schema-sql', (_req, res) => {
+  app.get('/api/schema-sql', async (req, res) => {
     try {
+      // 数据库就绪后要求登录鉴权，避免生产环境匿名暴露完整数据库表结构；
+      // 首次初始化（schemaReady === false 或未配置 Supabase）时放行供 AuthGate 引导建表。
+      const ready = await isCoreSchemaReady();
+      if (ready) {
+        const authUser = await getOptionalAuthUser(req);
+        if (!authUser) {
+          res.status(401).json({
+            error: '数据库已完成初始化，请先登录账号后再读取建表 SQL 脚本。',
+          });
+          return;
+        }
+      }
       const schemaPath = path.resolve(process.cwd(), 'supabase_schema.sql');
       const sql = fs.readFileSync(schemaPath, 'utf-8');
       res.type('text/plain').send(sql);
@@ -373,79 +787,123 @@ async function startServer() {
   });
 
   // Per-page scanned/formula PDF OCR via configured Vision model (original PDF never stored)
-  app.post('/api/materials/ocr-page', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { imageBase64, mimeType, bookName, pageNum, providerChoice } = req.body as {
-        imageBase64?: string;
-        mimeType?: string;
-        bookName?: string;
-        pageNum?: number;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/materials/ocr-page',
+    requireAuth,
+    ocrLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { imageBase64, mimeType, bookName, pageNum, providerChoice } = req.body as {
+          imageBase64?: string;
+          mimeType?: string;
+          bookName?: string;
+          pageNum?: number;
+          providerChoice?: unknown;
+        };
 
-      if (!imageBase64 || !mimeType) {
-        res.status(400).json({ error: '缺少页面图像数据。' });
-        return;
+        const validated = validateImagePayload({
+          rawBase64: imageBase64,
+          mimeType,
+          maxBytes: MAX_IMAGE_BYTES,
+          fieldLabel: '页面图像',
+        });
+        if (!validated.ok) {
+          res.status(validated.status).json({ error: validated.error });
+          return;
+        }
+
+        const markdown = await ocrPdfPageImage({
+          base64Image: validated.base64,
+          mimeType: validated.mimeType,
+          bookName: String(bookName || '考研教辅').slice(0, 80),
+          pageNum: Math.max(1, Number(pageNum) || 1),
+          provider: sanitizeProvider(providerChoice),
+        });
+
+        res.json({ markdown });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '页面识图提取失败';
+        const status = msg.includes('503') ? 503 : msg.includes('429') ? 429 : 500;
+        res.status(status).json({ error: msg });
       }
-
-      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
-      const markdown = await ocrPdfPageImage({
-        base64Image: cleanBase64,
-        mimeType,
-        bookName: String(bookName || '考研教辅').slice(0, 80),
-        pageNum: Math.max(1, Number(pageNum) || 1),
-        provider: sanitizeProvider(providerChoice),
-      });
-
-      res.json({ markdown });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '页面识图提取失败';
-      const status = msg.includes('503') ? 503 : msg.includes('429') ? 429 : 500;
-      res.status(status).json({ error: msg });
     }
-  });
+  );
 
   // Multi-page batch OCR endpoint (cuts HTTP round-trips and Vision API calls in half)
-  app.post('/api/materials/ocr-batch', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { pages, bookName, providerChoice } = req.body as {
-        pages?: Array<{ pageNum?: number; imageBase64?: string; mimeType?: string }>;
-        bookName?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/materials/ocr-batch',
+    requireAuth,
+    ocrLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { pages, bookName, providerChoice } = req.body as {
+          pages?: Array<{ pageNum?: number; imageBase64?: string; mimeType?: string }>;
+          bookName?: string;
+          providerChoice?: unknown;
+        };
 
-      if (!Array.isArray(pages) || pages.length === 0) {
-        res.status(400).json({ error: '缺少批量页面图像数据。' });
-        return;
+        if (!Array.isArray(pages) || pages.length === 0) {
+          res.status(400).json({ error: '缺少批量页面图像数据。' });
+          return;
+        }
+        if (pages.length > MAX_OCR_BATCH_PAGES) {
+          res.status(400).json({
+            error: `单次批量识图最多支持 ${MAX_OCR_BATCH_PAGES} 页，请分批提交。`,
+          });
+          return;
+        }
+
+        const validPages: Array<{ pageNum: number; base64Image: string; mimeType: string }> = [];
+        let totalBytes = 0;
+
+        for (let idx = 0; idx < Math.min(3, pages.length); idx++) {
+          const p = pages[idx];
+          if (!p) continue;
+          const validated = validateImagePayload({
+            rawBase64: p.imageBase64,
+            mimeType: p.mimeType,
+            maxBytes: MAX_IMAGE_BYTES,
+            fieldLabel: `第 ${Math.max(1, Number(p.pageNum) || idx + 1)} 页图像`,
+          });
+          if (!validated.ok) {
+            res.status(validated.status).json({ error: validated.error });
+            return;
+          }
+          totalBytes += validated.bytes;
+          if (totalBytes > MAX_OCR_BATCH_TOTAL_BYTES) {
+            res.status(413).json({
+              error: `批量识图总图片体积超过上限（最大 ${Math.round(
+                MAX_OCR_BATCH_TOTAL_BYTES / (1024 * 1024)
+              )}MB），请减少单次页数或降低分辨率。`,
+            });
+            return;
+          }
+          validPages.push({
+            pageNum: Math.max(1, Number(p.pageNum) || idx + 1),
+            base64Image: validated.base64,
+            mimeType: validated.mimeType,
+          });
+        }
+
+        if (validPages.length === 0) {
+          res.status(400).json({ error: '未检测到有效的页面图像。' });
+          return;
+        }
+
+        const results = await ocrPdfPageBatch({
+          pages: validPages,
+          bookName: String(bookName || '考研教辅').slice(0, 80),
+          provider: sanitizeProvider(providerChoice),
+        });
+
+        res.json({ results });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '批量识图提取失败';
+        const status = msg.includes('503') ? 503 : msg.includes('429') ? 429 : 500;
+        res.status(status).json({ error: msg });
       }
-
-      const validPages = pages
-        .slice(0, 3)
-        .filter((p) => p && typeof p.imageBase64 === 'string' && typeof p.mimeType === 'string')
-        .map((p, idx) => ({
-          pageNum: Math.max(1, Number(p.pageNum) || idx + 1),
-          base64Image: String(p.imageBase64).replace(/^data:image\/\w+;base64,/, ''),
-          mimeType: String(p.mimeType || 'image/jpeg'),
-        }));
-
-      if (validPages.length === 0) {
-        res.status(400).json({ error: '未检测到有效的页面图像。' });
-        return;
-      }
-
-      const results = await ocrPdfPageBatch({
-        pages: validPages,
-        bookName: String(bookName || '考研教辅').slice(0, 80),
-        provider: sanitizeProvider(providerChoice),
-      });
-
-      res.json({ results });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '批量识图提取失败';
-      const status = msg.includes('503') ? 503 : msg.includes('429') ? 429 : 500;
-      res.status(status).json({ error: msg });
     }
-  });
+  );
 
   // Client-extracted Markdown/text ingestion (1200-1500 char blocks, zero binary stored)
   app.post('/api/materials/ingest-init', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -518,12 +976,23 @@ async function startServer() {
         res.status(400).json({ error: '缺少批次参数。' });
         return;
       }
+      const cleanMaterialId = String(materialId).trim();
+      if (!UUID_REGEX.test(cleanMaterialId)) {
+        res.status(400).json({ error: '无效的教辅 ID。' });
+        return;
+      }
+      if (textSegment.length > MAX_TEXT_SEGMENT_CHARS) {
+        res.status(413).json({
+          error: `单次文本切片超过长度上限（最大 ${MAX_TEXT_SEGMENT_CHARS.toLocaleString()} 字符），请拆分后分批上传。`,
+        });
+        return;
+      }
 
       const admin = getAdminSupabase();
       const { data: materialRow, error: findErr } = await admin
         .from('materials')
         .select('*')
-        .eq('id', materialId)
+        .eq('id', cleanMaterialId)
         .eq('user_id', req.authUser!.id)
         .single();
 
@@ -584,8 +1053,9 @@ async function startServer() {
   app.post('/api/materials/ingest-finalize', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const { materialId } = req.body as { materialId?: string };
-      if (!materialId) {
-        res.status(400).json({ error: '缺少 materialId。' });
+      const cleanMaterialId = String(materialId || '').trim();
+      if (!cleanMaterialId || !UUID_REGEX.test(cleanMaterialId)) {
+        res.status(400).json({ error: '无效或缺少 materialId。' });
         return;
       }
 
@@ -593,7 +1063,7 @@ async function startServer() {
       const { data: materialRow, error } = await admin
         .from('materials')
         .select('*')
-        .eq('id', materialId)
+        .eq('id', cleanMaterialId)
         .eq('user_id', req.authUser!.id)
         .single();
 
@@ -602,21 +1072,9 @@ async function startServer() {
         return;
       }
 
-      // Authoritative count recalculation from material_chunks so parallel ingest-batch calls are race-free
-      const { data: insertedRows, error: countErr } = await admin
-        .from('material_chunks')
-        .select('content')
-        .eq('material_id', materialRow.id)
-        .eq('user_id', req.authUser!.id)
-        .limit(25000);
-
-      if (countErr) throw new Error(countErr.message);
-
-      const finalChunkCount = (insertedRows || []).length;
-      const finalCharCount = (insertedRows || []).reduce(
-        (sum, row) => sum + (row.content || '').length,
-        0
-      );
+      // Authoritative count recalculation via PostgREST .range() pagination so >1000 chunks never truncate
+      const { chunkCount: finalChunkCount, charCount: finalCharCount } =
+        await summarizeMaterialChunks(admin, materialRow.id, req.authUser!.id);
 
       if (finalChunkCount <= 0) {
         await admin.from('materials').delete().eq('id', materialRow.id);
@@ -644,11 +1102,16 @@ async function startServer() {
 
   app.get('/api/materials/:id/chapters', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const materialId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(materialId)) {
+        res.status(400).json({ error: '无效的教辅文档 ID。' });
+        return;
+      }
       const admin = getAdminSupabase();
       const { data: materialRow, error: matErr } = await admin
         .from('materials')
         .select('*')
-        .eq('id', req.params.id)
+        .eq('id', materialId)
         .eq('user_id', req.authUser!.id)
         .single();
 
@@ -656,15 +1119,6 @@ async function startServer() {
         res.status(404).json({ error: '未找到教辅文档。' });
         return;
       }
-
-      const { data: chunkRows, error: chunkErr } = await admin
-        .from('material_chunks')
-        .select('id, chapter, unit_tag, chunk_index, content')
-        .eq('material_id', materialRow.id)
-        .eq('user_id', req.authUser!.id)
-        .order('chunk_index', { ascending: true });
-
-      if (chunkErr) throw new Error(chunkErr.message);
 
       const chapterMap = new Map<
         string,
@@ -676,24 +1130,44 @@ async function startServer() {
         }
       >();
 
-      for (const row of chunkRows || []) {
-        const ch = (row.chapter || row.unit_tag || '未分章节').trim() || '未分章节';
-        if (!chapterMap.has(ch)) {
-          chapterMap.set(ch, {
-            chapter: ch,
-            chunkCount: 0,
-            charCount: 0,
-            chunks: [],
+      for (let page = 0; page < MAX_MATERIAL_CHUNK_PAGES; page += 1) {
+        const from = page * POSTGREST_PAGE_SIZE;
+        const to = from + POSTGREST_PAGE_SIZE - 1;
+        const { data: chunkRows, error: chunkErr } = await admin
+          .from('material_chunks')
+          .select('id, chapter, unit_tag, chunk_index, content')
+          .eq('material_id', materialRow.id)
+          .eq('user_id', req.authUser!.id)
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (chunkErr) throw new Error(chunkErr.message);
+
+        const rows = chunkRows || [];
+        for (const row of rows) {
+          const ch = (row.chapter || row.unit_tag || '未分章节').trim() || '未分章节';
+          if (!chapterMap.has(ch)) {
+            chapterMap.set(ch, {
+              chapter: ch,
+              chunkCount: 0,
+              charCount: 0,
+              chunks: [],
+            });
+          }
+          const entry = chapterMap.get(ch)!;
+          entry.chunkCount += 1;
+          entry.charCount += (row.content || '').length;
+          entry.chunks.push({
+            id: row.id,
+            chunk_index: row.chunk_index,
+            content: row.content,
           });
         }
-        const entry = chapterMap.get(ch)!;
-        entry.chunkCount += 1;
-        entry.charCount += (row.content || '').length;
-        entry.chunks.push({
-          id: row.id,
-          chunk_index: row.chunk_index,
-          content: row.content,
-        });
+
+        if (rows.length < POSTGREST_PAGE_SIZE) {
+          break;
+        }
       }
 
       res.json({
@@ -707,8 +1181,20 @@ async function startServer() {
 
   app.delete('/api/materials/:id/chapters', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const materialId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(materialId)) {
+        res.status(400).json({ error: '无效的教辅文档 ID。' });
+        return;
+      }
       const { chapters } = req.body as { chapters?: string[] };
       if (!Array.isArray(chapters) || chapters.length === 0) {
+        res.status(400).json({ error: '请先选择要删除的章节。' });
+        return;
+      }
+      const normalizedChapters = Array.from(
+        new Set(chapters.map((c) => String(c ?? '').trim()).filter(Boolean))
+      );
+      if (normalizedChapters.length === 0) {
         res.status(400).json({ error: '请先选择要删除的章节。' });
         return;
       }
@@ -717,7 +1203,7 @@ async function startServer() {
       const { data: materialRow, error: matErr } = await admin
         .from('materials')
         .select('*')
-        .eq('id', req.params.id)
+        .eq('id', materialId)
         .eq('user_id', req.authUser!.id)
         .single();
 
@@ -726,29 +1212,59 @@ async function startServer() {
         return;
       }
 
-      const { error: delErr } = await admin
-        .from('material_chunks')
-        .delete()
-        .eq('material_id', materialRow.id)
-        .eq('user_id', req.authUser!.id)
-        .in('chapter', chapters);
+      // 分页扫描切片并按与读取一致的语义（chapter || unit_tag || '未分章节'）匹配待删 ID，兼容旧数据仅填 unit_tag 的情况
+      const targetChapterSet = new Set(normalizedChapters);
+      const idsToDelete: string[] = [];
 
-      if (delErr) throw new Error(delErr.message);
+      for (let page = 0; page < MAX_MATERIAL_CHUNK_PAGES; page += 1) {
+        const from = page * POSTGREST_PAGE_SIZE;
+        const to = from + POSTGREST_PAGE_SIZE - 1;
+        const { data: scanRows, error: scanErr } = await admin
+          .from('material_chunks')
+          .select('id, chapter, unit_tag')
+          .eq('material_id', materialRow.id)
+          .eq('user_id', req.authUser!.id)
+          .order('id', { ascending: true })
+          .range(from, to);
 
-      // Recalculate remaining chunk_count and char_count
-      const { data: remaining, error: remErr } = await admin
-        .from('material_chunks')
-        .select('content')
-        .eq('material_id', materialRow.id)
-        .eq('user_id', req.authUser!.id);
+        if (scanErr) throw new Error(scanErr.message);
 
-      if (remErr) throw new Error(remErr.message);
+        const rows = scanRows || [];
+        for (const row of rows) {
+          const rawChapter = String(row.chapter || '').trim();
+          const rawUnitTag = String(row.unit_tag || '').trim();
+          const effectiveChapter = rawChapter || rawUnitTag || '未分章节';
+          if (
+            targetChapterSet.has(effectiveChapter) ||
+            (rawChapter !== '' && targetChapterSet.has(rawChapter)) ||
+            ((!rawChapter || rawChapter === '未分章节') &&
+              rawUnitTag !== '' &&
+              targetChapterSet.has(rawUnitTag))
+          ) {
+            idsToDelete.push(String(row.id));
+          }
+        }
 
-      const newChunkCount = (remaining || []).length;
-      const newCharCount = (remaining || []).reduce(
-        (sum, row) => sum + (row.content || '').length,
-        0
-      );
+        if (rows.length < POSTGREST_PAGE_SIZE) {
+          break;
+        }
+      }
+
+      for (let i = 0; i < idsToDelete.length; i += CHUNK_DELETE_BATCH_SIZE) {
+        const idBatch = idsToDelete.slice(i, i + CHUNK_DELETE_BATCH_SIZE);
+        const { error: delErr } = await admin
+          .from('material_chunks')
+          .delete()
+          .eq('material_id', materialRow.id)
+          .eq('user_id', req.authUser!.id)
+          .in('id', idBatch);
+
+        if (delErr) throw new Error(delErr.message);
+      }
+
+      // Recalculate remaining chunk_count and char_count via paginated scan
+      const { chunkCount: newChunkCount, charCount: newCharCount } =
+        await summarizeMaterialChunks(admin, materialRow.id, req.authUser!.id);
 
       if (newChunkCount === 0) {
         await admin
@@ -778,11 +1294,16 @@ async function startServer() {
 
   app.delete('/api/materials/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const materialId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(materialId)) {
+        res.status(400).json({ error: '无效的教辅文档 ID。' });
+        return;
+      }
       const admin = getAdminSupabase();
       const { error } = await admin
         .from('materials')
         .delete()
-        .eq('id', req.params.id)
+        .eq('id', materialId)
         .eq('user_id', req.authUser!.id);
 
       if (error) throw new Error(error.message);
@@ -811,11 +1332,16 @@ async function startServer() {
 
   app.get('/api/exams/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const examId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(examId)) {
+        res.status(400).json({ error: '无效的试卷 ID。' });
+        return;
+      }
       const admin = getAdminSupabase();
       const { data: exam, error: examErr } = await admin
         .from('exams')
         .select('*')
-        .eq('id', req.params.id)
+        .eq('id', examId)
         .eq('user_id', req.authUser!.id)
         .single();
 
@@ -934,11 +1460,16 @@ async function startServer() {
 
   app.delete('/api/exams/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const examId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(examId)) {
+        res.status(400).json({ error: '无效的试卷 ID。' });
+        return;
+      }
       const admin = getAdminSupabase();
       const { error } = await admin
         .from('exams')
         .delete()
-        .eq('id', req.params.id)
+        .eq('id', examId)
         .eq('user_id', req.authUser!.id);
 
       if (error) throw new Error(error.message);
@@ -951,12 +1482,13 @@ async function startServer() {
   interface ExamGenJobState {
     id: string;
     userId: string;
-    status: 'running' | 'done' | 'error';
+    status: 'running' | 'done' | 'error' | 'cancelled';
     stageIndex: number;
     stageLabel: string;
     pct: number;
     result?: Awaited<ReturnType<typeof generateExamWorkflow>>;
     errorMessage?: string;
+    abortController?: AbortController;
     createdAt: number;
     updatedAt: number;
   }
@@ -964,9 +1496,13 @@ async function startServer() {
   const examGenJobStore = new Map<string, ExamGenJobState>();
 
   function pruneOldExamJobs() {
-    const cutoff = Date.now() - 60 * 60 * 1000;
+    const cutoff = Date.now() - JOB_TTL_MS;
     for (const [id, job] of examGenJobStore.entries()) {
       if (job.updatedAt < cutoff) {
+        if (job.status === 'running') {
+          job.abortController?.abort();
+        }
+        job.abortController = undefined;
         examGenJobStore.delete(id);
       }
     }
@@ -1006,7 +1542,7 @@ async function startServer() {
         : '单元测验';
 
     const cleanUnits =
-      String(units || '').trim() ||
+      String(units || '').trim().slice(0, 500) ||
       (validMode === '错题回顾'
         ? '历史错题回顾'
         : validMode === '全书考核'
@@ -1025,6 +1561,24 @@ async function startServer() {
           .slice(0, 10)
       : undefined;
 
+    let cleanMaterialIds: string[] | undefined;
+    if (Array.isArray(materialIds) && materialIds.length > 0) {
+      const normalized = materialIds.map((v) => String(v || '').trim());
+      if (normalized.some((id) => !UUID_REGEX.test(id))) {
+        throw new Error('包含无效的教辅 ID。');
+      }
+      cleanMaterialIds = normalized;
+    }
+
+    let cleanWrongQuestionIds: string[] | undefined;
+    if (Array.isArray(wrongQuestionIds) && wrongQuestionIds.length > 0) {
+      const normalized = wrongQuestionIds.map((v) => String(v || '').trim());
+      if (normalized.some((id) => !UUID_REGEX.test(id))) {
+        throw new Error('包含无效的错题 ID。');
+      }
+      cleanWrongQuestionIds = normalized;
+    }
+
     const profile = await loadUserSubjectProfile(userId);
     const mergedConfigs = [...profile.subjects];
     if (subjectConfig && typeof subjectConfig === 'object') {
@@ -1041,7 +1595,7 @@ async function startServer() {
       subject: subj,
       subjectConfigs: mergedConfigs,
       units: cleanUnits,
-      materialIds: Array.isArray(materialIds) ? materialIds.map(String) : undefined,
+      materialIds: cleanMaterialIds,
       durationMin: Math.max(15, Math.min(240, Number(durationMin) || 90)),
       difficulty: (difficulty === '基础' || difficulty === '真题' ? difficulty : '强化') as
         | '基础'
@@ -1055,94 +1609,133 @@ async function startServer() {
       reviewStrategy: (reviewStrategy === 'variant' ? 'variant' : 'original') as
         | 'original'
         | 'variant',
-      wrongQuestionIds: Array.isArray(wrongQuestionIds)
-        ? wrongQuestionIds.map(String)
-        : undefined,
+      wrongQuestionIds: cleanWrongQuestionIds,
       usePastExams: Boolean(usePastExams),
       pastExamYears: cleanPastYears && cleanPastYears.length > 0 ? cleanPastYears : undefined,
       providerChoice: sanitizeProvider(providerChoice),
     };
   }
 
-  app.post('/api/exams/generate', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const workflowInput = await buildExamWorkflowInput(
-        req.authUser!.id,
-        (req.body || {}) as Record<string, unknown>
-      );
-      const result = await generateExamWorkflow(workflowInput);
-      res.json(result);
-    } catch (err) {
-      const msg = wrapSubjectSchemaError(err instanceof Error ? err.message : '智能出卷失败');
-      const status = msg.includes('请选择有效科目') ? 400 : 500;
-      res.status(status).json({ error: msg });
+  app.post(
+    '/api/exams/generate',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const workflowInput = await buildExamWorkflowInput(
+          req.authUser!.id,
+          (req.body || {}) as Record<string, unknown>
+        );
+        const result = await generateExamWorkflow(workflowInput);
+        res.json(result);
+      } catch (err) {
+        const msg = wrapSubjectSchemaError(err instanceof Error ? err.message : '智能出卷失败');
+        const status =
+          msg.includes('请选择有效科目') || msg.includes('包含无效的') ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
     }
-  });
+  );
 
-  app.post('/api/exams/generate-async', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      pruneOldExamJobs();
-      const workflowInput = await buildExamWorkflowInput(
-        req.authUser!.id,
-        (req.body || {}) as Record<string, unknown>
-      );
+  app.post(
+    '/api/exams/generate-async',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        pruneOldExamJobs();
+        const workflowInput = await buildExamWorkflowInput(
+          req.authUser!.id,
+          (req.body || {}) as Record<string, unknown>
+        );
 
-      const jobId = crypto.randomUUID();
-      const now = Date.now();
-      const job: ExamGenJobState = {
-        id: jobId,
-        userId: req.authUser!.id,
-        status: 'running',
-        stageIndex: 0,
-        stageLabel: '检索本地教辅与考纲资料...',
-        pct: 12,
-        createdAt: now,
-        updatedAt: now,
-      };
-      examGenJobStore.set(jobId, job);
+        const jobId = crypto.randomUUID();
+        const now = Date.now();
+        const abortController = new AbortController();
+        const job: ExamGenJobState = {
+          id: jobId,
+          userId: req.authUser!.id,
+          status: 'running',
+          stageIndex: 0,
+          stageLabel: '检索本地教辅与考纲资料...',
+          pct: 12,
+          abortController,
+          createdAt: now,
+          updatedAt: now,
+        };
+        examGenJobStore.set(jobId, job);
 
-      setImmediate(async () => {
-        try {
-          const result = await generateExamWorkflow({
-            ...workflowInput,
-            onProgress: (info) => {
-              job.stageIndex = info.stageIndex;
-              job.stageLabel = info.stageLabel;
-              job.pct = info.pct;
+        setImmediate(async () => {
+          try {
+            const result = await generateExamWorkflow({
+              ...workflowInput,
+              signal: abortController.signal,
+              onProgress: (info) => {
+                if (job.status === 'cancelled' || abortController.signal.aborted) return;
+                job.stageIndex = info.stageIndex;
+                job.stageLabel = info.stageLabel;
+                job.pct = info.pct;
+                job.updatedAt = Date.now();
+              },
+            });
+            if (job.status === 'cancelled' || abortController.signal.aborted) {
+              job.status = 'cancelled';
+              job.stageLabel = '已取消试卷生成';
               job.updatedAt = Date.now();
-            },
-          });
-          job.status = 'done';
-          job.stageIndex = 3;
-          job.stageLabel = '试卷生成完成';
-          job.pct = 100;
-          job.result = result;
-          job.updatedAt = Date.now();
-        } catch (err) {
-          job.status = 'error';
-          job.errorMessage = wrapSubjectSchemaError(
-            err instanceof Error ? err.message : '智能出卷失败'
-          );
-          job.updatedAt = Date.now();
-        }
-      });
+              return;
+            }
+            job.status = 'done';
+            job.stageIndex = 3;
+            job.stageLabel = '试卷生成完成';
+            job.pct = 100;
+            job.result = result;
+            job.updatedAt = Date.now();
+          } catch (err) {
+            if (
+              job.status === 'cancelled' ||
+              abortController.signal.aborted ||
+              isAbortError(err)
+            ) {
+              job.status = 'cancelled';
+              job.stageLabel = '已取消试卷生成';
+              job.updatedAt = Date.now();
+              return;
+            }
+            job.status = 'error';
+            job.errorMessage = wrapSubjectSchemaError(
+              err instanceof Error ? err.message : '智能出卷失败'
+            );
+            job.updatedAt = Date.now();
+          } finally {
+            job.abortController = undefined;
+          }
+        });
 
-      res.status(202).json({
-        jobId: job.id,
-        status: job.status,
-        stageIndex: job.stageIndex,
-        stageLabel: job.stageLabel,
-        pct: job.pct,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '启动出卷任务失败';
-      const status = msg.includes('请选择有效科目') ? 400 : 500;
-      res.status(status).json({ error: msg });
+        res.status(202).json({
+          jobId: job.id,
+          status: job.status,
+          stageIndex: job.stageIndex,
+          stageLabel: job.stageLabel,
+          pct: job.pct,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '启动出卷任务失败';
+        const status =
+          msg.includes('请选择有效科目') || msg.includes('包含无效的') ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
     }
-  });
+  );
 
   app.get('/api/exams/jobs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const job = examGenJobStore.get(req.params.id);
+    pruneOldExamJobs();
+    const jobId = String(req.params.id || '').trim();
+    if (!UUID_REGEX.test(jobId)) {
+      res.status(400).json({ error: '无效的出卷任务 ID。' });
+      return;
+    }
+
+    const job = examGenJobStore.get(jobId);
     if (!job || job.userId !== req.authUser!.id) {
       res.status(404).json({
         error: '服务端刚才发生重启或任务已过期，出卷任务已中断，请点击重试。',
@@ -1175,6 +1768,17 @@ async function startServer() {
       return;
     }
 
+    if (job.status === 'cancelled') {
+      res.json({
+        jobId: job.id,
+        status: job.status,
+        stageIndex: job.stageIndex,
+        stageLabel: job.stageLabel || '已取消试卷生成',
+        pct: job.pct,
+      });
+      return;
+    }
+
     res.json({
       jobId: job.id,
       status: job.status,
@@ -1184,46 +1788,111 @@ async function startServer() {
     });
   });
 
+  const handleCancelExamGenJob = (req: AuthenticatedRequest, res: express.Response) => {
+    pruneOldExamJobs();
+    const jobId = String(req.params.id || '').trim();
+    if (!UUID_REGEX.test(jobId)) {
+      res.status(400).json({ error: '无效的出卷任务 ID。' });
+      return;
+    }
+
+    const job = examGenJobStore.get(jobId);
+    if (!job || job.userId !== req.authUser!.id) {
+      res.status(404).json({ error: '未找到该出卷任务或任务已过期。' });
+      return;
+    }
+
+    if (job.status === 'running') {
+      job.status = 'cancelled';
+      job.stageLabel = '已取消试卷生成';
+      job.updatedAt = Date.now();
+      job.abortController?.abort();
+      job.abortController = undefined;
+    }
+
+    res.json({
+      ok: true,
+      jobId: job.id,
+      status: job.status,
+      stageLabel: job.stageLabel,
+    });
+  };
+
+  app.delete('/api/exams/generate-jobs/:id', requireAuth, handleCancelExamGenJob);
+  app.delete('/api/exams/jobs/:id', requireAuth, handleCancelExamGenJob);
+
   // ---------------------------------------------------------------------------
   // Tab 2: Answer Grading (Text Steps or Optional Handwritten Photo)
   // ---------------------------------------------------------------------------
-  app.post('/api/grade', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { questionId, answerText, imageBase64, mimeType, providerChoice } = req.body as {
-        questionId?: string;
-        answerText?: string;
-        imageBase64?: string;
-        mimeType?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/grade',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { questionId, answerText, imageBase64, mimeType, providerChoice } = req.body as {
+          questionId?: string;
+          answerText?: string;
+          imageBase64?: string;
+          mimeType?: string;
+          providerChoice?: unknown;
+        };
 
-      if (!questionId) {
-        res.status(400).json({ error: '请选择要批改的题目。' });
-        return;
+        const cleanQuestionId = String(questionId || '').trim();
+        if (!cleanQuestionId) {
+          res.status(400).json({ error: '请选择要批改的题目。' });
+          return;
+        }
+        if (!UUID_REGEX.test(cleanQuestionId)) {
+          res.status(400).json({ error: '无效的题目 ID。' });
+          return;
+        }
+
+        const cleanAnswerText = typeof answerText === 'string' ? answerText.trim() : '';
+        if (cleanAnswerText.length > MAX_ANSWER_TEXT_CHARS) {
+          res.status(413).json({
+            error: `作答文本过长（上限 ${MAX_ANSWER_TEXT_CHARS.toLocaleString()} 字符），请精简后重试。`,
+          });
+          return;
+        }
+
+        let validatedImg: { base64: string; mimeType: string } | undefined;
+        if (imageBase64) {
+          const check = validateImagePayload({
+            rawBase64: imageBase64,
+            mimeType,
+            maxBytes: MAX_IMAGE_BYTES,
+            fieldLabel: '答题照片',
+          });
+          if (!check.ok) {
+            res.status(check.status).json({ error: check.error });
+            return;
+          }
+          validatedImg = { base64: check.base64, mimeType: check.mimeType };
+        }
+
+        if (!cleanAnswerText && !validatedImg) {
+          res.status(400).json({ error: '请输入你的作答内容，或上传手写答题照片。' });
+          return;
+        }
+
+        const profile = await loadUserSubjectProfile(req.authUser!.id);
+        const result = await gradeAnswerWorkflow({
+          userId: req.authUser!.id,
+          questionId: cleanQuestionId,
+          subjectConfigs: profile.subjects,
+          answerText: cleanAnswerText || undefined,
+          imageBase64: validatedImg?.base64,
+          mimeType: validatedImg?.mimeType,
+          providerChoice: sanitizeProvider(providerChoice),
+        });
+
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '作答批改失败' });
       }
-
-      if ((!answerText || !answerText.trim()) && (!imageBase64 || !mimeType)) {
-        res.status(400).json({ error: '请输入你的作答内容，或上传手写答题照片。' });
-        return;
-      }
-
-      const cleanBase64 = imageBase64
-        ? imageBase64.replace(/^data:image\/\w+;base64,/, '')
-        : undefined;
-      const result = await gradeAnswerWorkflow({
-        userId: req.authUser!.id,
-        questionId,
-        answerText: answerText?.trim(),
-        imageBase64: cleanBase64,
-        mimeType: cleanBase64 ? mimeType : undefined,
-        providerChoice: sanitizeProvider(providerChoice),
-      });
-
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '作答批改失败' });
     }
-  });
+  );
 
   // Persistent Grading Drafts (gracefully falls back to client sessionStorage if table not migrated yet)
   app.get('/api/grading-drafts', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1231,6 +1900,10 @@ async function startServer() {
       const examId = typeof req.query.examId === 'string' ? req.query.examId.trim() : '';
       if (!examId) {
         res.status(400).json({ error: '缺少 examId 参数。' });
+        return;
+      }
+      if (!UUID_REGEX.test(examId)) {
+        res.status(400).json({ error: '无效的试卷 ID。' });
         return;
       }
 
@@ -1259,8 +1932,13 @@ async function startServer() {
   app.put('/api/grading-drafts', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const { examId, draft } = req.body as { examId?: string; draft?: unknown };
-      if (!examId || !draft || typeof draft !== 'object') {
+      const cleanExamId = String(examId || '').trim();
+      if (!cleanExamId || !draft || typeof draft !== 'object') {
         res.status(400).json({ error: '缺少草稿参数。' });
+        return;
+      }
+      if (!UUID_REGEX.test(cleanExamId)) {
+        res.status(400).json({ error: '无效的试卷 ID。' });
         return;
       }
 
@@ -1268,7 +1946,7 @@ async function startServer() {
       const { error } = await admin.from('grading_drafts').upsert(
         {
           user_id: req.authUser!.id,
-          exam_id: examId,
+          exam_id: cleanExamId,
           draft_json: draft,
           updated_at: new Date().toISOString(),
         },
@@ -1339,6 +2017,12 @@ async function startServer() {
 
   app.patch('/api/wrong-questions/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      const wrongId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(wrongId)) {
+        res.status(400).json({ error: '无效的错题记录 ID。' });
+        return;
+      }
+
       const { mastery_status, error_reason } = req.body as {
         mastery_status?: string;
         error_reason?: string;
@@ -1375,7 +2059,7 @@ async function startServer() {
       const { data, error } = await admin
         .from('wrong_questions')
         .update(updates)
-        .eq('id', req.params.id)
+        .eq('id', wrongId)
         .eq('user_id', req.authUser!.id)
         .select('*, questions(id, exam_id, q_num, q_type, knowledge_point, difficulty, stem, options_json, answer, analysis)')
         .single();
@@ -1508,26 +2192,42 @@ ${params.thoughtProcess}
   }
 
   // Submit or update student's thought process on a wrong question for AI diagnosis & auto-tagging
-  app.post('/api/wrong-questions/:id/diagnose', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { thoughtProcess, providerChoice } = req.body as {
-        thoughtProcess?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/wrong-questions/:id/diagnose',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const wrongId = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(wrongId)) {
+          res.status(400).json({ error: '无效的错题记录 ID。' });
+          return;
+        }
 
-      const cleanThought = String(thoughtProcess || '').trim();
-      if (!cleanThought) {
-        res.status(400).json({ error: '请先输入你的解题思路或卡壳出错过程。' });
-        return;
-      }
+        const { thoughtProcess, providerChoice } = req.body as {
+          thoughtProcess?: string;
+          providerChoice?: unknown;
+        };
 
-      const admin = getAdminSupabase();
-      const { data: row, error: findErr } = await admin
-        .from('wrong_questions')
-        .select('*, questions(id, q_type, knowledge_point, stem, answer, analysis)')
-        .eq('id', req.params.id)
-        .eq('user_id', req.authUser!.id)
-        .single();
+        const cleanThought = String(thoughtProcess || '').trim();
+        if (!cleanThought) {
+          res.status(400).json({ error: '请先输入你的解题思路或卡壳出错过程。' });
+          return;
+        }
+        if (cleanThought.length > MAX_THOUGHT_PROCESS_CHARS) {
+          res.status(413).json({
+            error: `解题思路文本过长（上限 ${MAX_THOUGHT_PROCESS_CHARS.toLocaleString()} 字符），请精简后重试。`,
+          });
+          return;
+        }
+
+        const admin = getAdminSupabase();
+        const { data: row, error: findErr } = await admin
+          .from('wrong_questions')
+          .select('*, questions(id, q_type, knowledge_point, stem, answer, analysis)')
+          .eq('id', wrongId)
+          .eq('user_id', req.authUser!.id)
+          .single();
 
       if (findErr || !row) {
         res.status(404).json({ error: '未找到该错题记录或无权操作。' });
@@ -1612,7 +2312,14 @@ ${params.thoughtProcess}
     userId: string;
     wrongQuestionIds: string[];
     providerChoice: ProviderChoice;
+    signal?: AbortSignal;
   }) {
+    if (params.signal?.aborted) {
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
+
     const admin = getAdminSupabase();
     const { data: rows, error } = await admin
       .from('wrong_questions')
@@ -1659,8 +2366,15 @@ ${params.thoughtProcess}
       useWeb: true,
       mode: '错题重练',
       providerChoice: params.providerChoice,
+      signal: params.signal,
       extraGuidance: `请针对以下学生历史错题与易错根因，设计“同源考点变式题”，改变题设条件或设问角度以检验是否真正掌握：\n${extraGuidance}`,
     });
+
+    if (params.signal?.aborted) {
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
 
     await admin
       .from('wrong_questions')
@@ -1676,27 +2390,48 @@ ${params.thoughtProcess}
     id: string;
     userId: string;
     job_type: 'repractice';
-    status: 'running' | 'done' | 'error';
+    status: 'running' | 'done' | 'error' | 'cancelled';
     title: string;
     wrongQuestionIds: string[];
     examId?: string;
     examTitle?: string;
     questionCount?: number;
     errorMessage?: string;
+    abortController?: AbortController;
+    updatedAtMs: number;
     created_at: string;
     updated_at: string;
   }
 
   const jobStore = new Map<string, ServerJobState>();
 
+  function pruneOldRepracticeJobs() {
+    const cutoff = Date.now() - JOB_TTL_MS;
+    for (const [id, job] of jobStore.entries()) {
+      if (job.updatedAtMs < cutoff) {
+        if (job.status === 'running') {
+          job.abortController?.abort();
+        }
+        job.abortController = undefined;
+        jobStore.delete(id);
+      }
+    }
+  }
+
+  function serializeRepracticeJob(job: ServerJobState) {
+    const { userId: _uid, abortController: _ac, updatedAtMs: _ts, ...rest } = job;
+    return rest;
+  }
+
   async function persistJobRecord(job: ServerJobState) {
     try {
       const admin = getAdminSupabase();
+      const dbStatus = job.status === 'cancelled' ? 'error' : job.status;
       await admin.from('background_jobs').upsert({
         id: job.id,
         user_id: job.userId,
         job_type: job.job_type,
-        status: job.status,
+        status: dbStatus,
         title: job.title,
         payload_json: { wrongQuestionIds: job.wrongQuestionIds },
         result_json: job.examId
@@ -1706,7 +2441,8 @@ ${params.thoughtProcess}
               questionCount: job.questionCount,
             }
           : {},
-        error_message: job.errorMessage || '',
+        error_message:
+          job.errorMessage || (job.status === 'cancelled' ? '已取消后台变式任务' : ''),
         created_at: job.created_at,
         updated_at: job.updated_at,
       });
@@ -1715,72 +2451,105 @@ ${params.thoughtProcess}
     }
   }
 
-  app.post('/api/jobs/repractice', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { wrongQuestionIds, providerChoice } = req.body as {
-        wrongQuestionIds?: string[];
-        providerChoice?: unknown;
-      };
-      if (!Array.isArray(wrongQuestionIds) || wrongQuestionIds.length === 0) {
-        res.status(400).json({ error: '请先勾选至少一道错题。' });
-        return;
-      }
-
-      const cleanIds = wrongQuestionIds.map(String);
-      const now = new Date().toISOString();
-      const job: ServerJobState = {
-        id: crypto.randomUUID(),
-        userId: req.authUser!.id,
-        job_type: 'repractice',
-        status: 'running',
-        title: `同源变式重练卷（${cleanIds.length} 道错题）`,
-        wrongQuestionIds: cleanIds,
-        created_at: now,
-        updated_at: now,
-      };
-      jobStore.set(job.id, job);
-      await persistJobRecord(job);
-
-      const chosenProvider = sanitizeProvider(providerChoice);
-      setImmediate(async () => {
-        try {
-          const generated = await executeRepracticeWorkflow({
-            userId: job.userId,
-            wrongQuestionIds: job.wrongQuestionIds,
-            providerChoice: chosenProvider,
-          });
-          job.status = 'done';
-          job.examId = generated.exam.id;
-          job.examTitle = generated.exam.title;
-          job.questionCount = generated.questions.length;
-          job.updated_at = new Date().toISOString();
-          await persistJobRecord(job);
-        } catch (err) {
-          job.status = 'error';
-          job.errorMessage = err instanceof Error ? err.message : '生成变式重练卷失败';
-          job.updated_at = new Date().toISOString();
-          await persistJobRecord(job);
+  app.post(
+    '/api/jobs/repractice',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        pruneOldRepracticeJobs();
+        const { wrongQuestionIds, providerChoice } = req.body as {
+          wrongQuestionIds?: string[];
+          providerChoice?: unknown;
+        };
+        if (!Array.isArray(wrongQuestionIds) || wrongQuestionIds.length === 0) {
+          res.status(400).json({ error: '请先勾选至少一道错题。' });
+          return;
         }
-      });
 
-      res.status(202).json({
-        job: {
-          id: job.id,
-          job_type: job.job_type,
-          status: job.status,
-          title: job.title,
-          wrongQuestionIds: job.wrongQuestionIds,
-          created_at: job.created_at,
-          updated_at: job.updated_at,
-        },
-      });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '启动后台变式任务失败' });
+        const cleanIds = wrongQuestionIds.map((id) => String(id || '').trim());
+        if (cleanIds.some((id) => !UUID_REGEX.test(id))) {
+          res.status(400).json({ error: '包含无效的错题记录 ID。' });
+          return;
+        }
+
+        const nowMs = Date.now();
+        const now = new Date(nowMs).toISOString();
+        const abortController = new AbortController();
+        const job: ServerJobState = {
+          id: crypto.randomUUID(),
+          userId: req.authUser!.id,
+          job_type: 'repractice',
+          status: 'running',
+          title: `同源变式重练卷（${cleanIds.length} 道错题）`,
+          wrongQuestionIds: cleanIds,
+          abortController,
+          updatedAtMs: nowMs,
+          created_at: now,
+          updated_at: now,
+        };
+        jobStore.set(job.id, job);
+        await persistJobRecord(job);
+
+        const chosenProvider = sanitizeProvider(providerChoice);
+        setImmediate(async () => {
+          try {
+            const generated = await executeRepracticeWorkflow({
+              userId: job.userId,
+              wrongQuestionIds: job.wrongQuestionIds,
+              providerChoice: chosenProvider,
+              signal: abortController.signal,
+            });
+            if (job.status === 'cancelled' || abortController.signal.aborted) {
+              job.status = 'cancelled';
+              job.errorMessage = '已取消后台变式任务';
+              job.updatedAtMs = Date.now();
+              job.updated_at = new Date(job.updatedAtMs).toISOString();
+              await persistJobRecord(job);
+              return;
+            }
+            job.status = 'done';
+            job.examId = generated.exam.id;
+            job.examTitle = generated.exam.title;
+            job.questionCount = generated.questions.length;
+            job.updatedAtMs = Date.now();
+            job.updated_at = new Date(job.updatedAtMs).toISOString();
+            await persistJobRecord(job);
+          } catch (err) {
+            if (
+              job.status === 'cancelled' ||
+              abortController.signal.aborted ||
+              isAbortError(err)
+            ) {
+              job.status = 'cancelled';
+              job.errorMessage = '已取消后台变式任务';
+              job.updatedAtMs = Date.now();
+              job.updated_at = new Date(job.updatedAtMs).toISOString();
+              await persistJobRecord(job);
+              return;
+            }
+            job.status = 'error';
+            job.errorMessage = err instanceof Error ? err.message : '生成变式重练卷失败';
+            job.updatedAtMs = Date.now();
+            job.updated_at = new Date(job.updatedAtMs).toISOString();
+            await persistJobRecord(job);
+          } finally {
+            job.abortController = undefined;
+          }
+        });
+
+        res.status(202).json({
+          job: serializeRepracticeJob(job),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '启动后台变式任务失败' });
+      }
     }
-  });
+  );
 
   app.get('/api/jobs', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      pruneOldRepracticeJobs();
       const userId = req.authUser!.id;
       const merged = new Map<string, ServerJobState>();
 
@@ -1816,6 +2585,7 @@ ${params.thoughtProcess}
                 examTitle: result.examTitle,
                 questionCount: result.questionCount,
                 errorMessage: row.error_message || undefined,
+                updatedAtMs: Date.parse(row.updated_at || '') || Date.now(),
                 created_at: row.created_at,
                 updated_at: row.updated_at,
               });
@@ -1829,7 +2599,7 @@ ${params.thoughtProcess}
       const jobs = Array.from(merged.values())
         .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
         .slice(0, 10)
-        .map(({ userId: _uid, ...rest }) => rest);
+        .map(serializeRepracticeJob);
 
       res.json({ jobs });
     } catch (err) {
@@ -1839,11 +2609,17 @@ ${params.thoughtProcess}
 
   app.get('/api/jobs/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
+      pruneOldRepracticeJobs();
+      const jobId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(jobId)) {
+        res.status(400).json({ error: '无效的后台任务 ID。' });
+        return;
+      }
+
       const userId = req.authUser!.id;
-      const mem = jobStore.get(req.params.id);
+      const mem = jobStore.get(jobId);
       if (mem && mem.userId === userId) {
-        const { userId: _uid, ...rest } = mem;
-        res.json({ job: rest });
+        res.json({ job: serializeRepracticeJob(mem) });
         return;
       }
 
@@ -1851,7 +2627,7 @@ ${params.thoughtProcess}
       const { data: row, error } = await admin
         .from('background_jobs')
         .select('*')
-        .eq('id', req.params.id)
+        .eq('id', jobId)
         .eq('user_id', userId)
         .maybeSingle();
 
@@ -1886,48 +2662,98 @@ ${params.thoughtProcess}
     }
   });
 
-  app.post('/api/wrong-questions/repractice', requireAuth, async (req: AuthenticatedRequest, res) => {
+  app.delete('/api/jobs/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { wrongQuestionIds, providerChoice } = req.body as {
-        wrongQuestionIds?: string[];
-        providerChoice?: unknown;
-      };
-      if (!Array.isArray(wrongQuestionIds) || wrongQuestionIds.length === 0) {
-        res.status(400).json({ error: '请先勾选至少一道错题。' });
+      pruneOldRepracticeJobs();
+      const jobId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(jobId)) {
+        res.status(400).json({ error: '无效的后台任务 ID。' });
         return;
       }
 
-      const generated = await executeRepracticeWorkflow({
-        userId: req.authUser!.id,
-        wrongQuestionIds: wrongQuestionIds.map(String),
-        providerChoice: sanitizeProvider(providerChoice),
-      });
+      const job = jobStore.get(jobId);
+      if (!job || job.userId !== req.authUser!.id) {
+        res.status(404).json({ error: '未找到该后台任务或任务已过期。' });
+        return;
+      }
 
-      res.json(generated);
+      if (job.status === 'running') {
+        job.status = 'cancelled';
+        job.errorMessage = '已取消后台变式任务';
+        job.updatedAtMs = Date.now();
+        job.updated_at = new Date(job.updatedAtMs).toISOString();
+        job.abortController?.abort();
+        job.abortController = undefined;
+        await persistJobRecord(job);
+      }
+
+      res.json({ ok: true, job: serializeRepracticeJob(job) });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '生成变式重练卷失败' });
+      res.status(500).json({ error: err instanceof Error ? err.message : '取消后台任务失败' });
     }
   });
 
-  // Extract structured wrong-question fields from a photo screenshot
-  app.post('/api/wrong-questions/extract-image', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { subject, imageBase64, mimeType, providerChoice } = req.body as {
-        subject?: string;
-        imageBase64?: string;
-        mimeType?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/wrong-questions/repractice',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { wrongQuestionIds, providerChoice } = req.body as {
+          wrongQuestionIds?: string[];
+          providerChoice?: unknown;
+        };
+        if (!Array.isArray(wrongQuestionIds) || wrongQuestionIds.length === 0) {
+          res.status(400).json({ error: '请先勾选至少一道错题。' });
+          return;
+        }
+        const cleanIds = wrongQuestionIds.map((id) => String(id || '').trim());
+        if (cleanIds.some((id) => !UUID_REGEX.test(id))) {
+          res.status(400).json({ error: '包含无效的错题记录 ID。' });
+          return;
+        }
 
-      const subj = parseSubjectParam(subject) || '数学一';
-      if (!imageBase64 || !mimeType) {
-        res.status(400).json({ error: '请先上传题目图片。' });
-        return;
+        const generated = await executeRepracticeWorkflow({
+          userId: req.authUser!.id,
+          wrongQuestionIds: cleanIds,
+          providerChoice: sanitizeProvider(providerChoice),
+        });
+
+        res.json(generated);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '生成变式重练卷失败' });
       }
+    }
+  );
 
-      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
-      const visionRes = await generateWithVision({
-        systemInstruction: `你是考研【${subj}】错题录入整理助手。请精准识别图片中的题目与已知解答/笔记，整理为规范文本（数学/工科公式使用 LaTeX $...$ / $$...$$，代码使用代码块）。
+  // Extract structured wrong-question fields from a photo screenshot
+  app.post(
+    '/api/wrong-questions/extract-image',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { subject, imageBase64, mimeType, providerChoice } = req.body as {
+          subject?: string;
+          imageBase64?: string;
+          mimeType?: string;
+          providerChoice?: unknown;
+        };
+
+        const subj = parseSubjectParam(subject) || '数学一';
+        const validatedImg = validateImagePayload({
+          rawBase64: imageBase64,
+          mimeType,
+          maxBytes: MAX_IMAGE_BYTES,
+          fieldLabel: '题目图片',
+        });
+        if (!validatedImg.ok) {
+          res.status(validatedImg.status).json({ error: validatedImg.error });
+          return;
+        }
+
+        const visionRes = await generateWithVision({
+          systemInstruction: `你是考研【${subj}】错题录入整理助手。请精准识别图片中的题目与已知解答/笔记，整理为规范文本（数学/工科公式使用 LaTeX $...$ / $$...$$，代码使用代码块）。
 必须严格返回合法 JSON：
 {
   "stem": "完整清晰的题干文本（含选项，如有）",
@@ -1935,83 +2761,128 @@ ${params.thoughtProcess}
   "answer": "参考答案（若图片中未包含可留空或简写）",
   "analysis": "解题思路或已知解析（若图片中未包含可留空）"
 }`,
-        prompt: `请识别这张考研【${subj}】错题图片，提取题干、核心考点及答案解析（如有）：`,
-        base64Data: cleanBase64,
-        mimeType,
-        provider: sanitizeProvider(providerChoice),
-        jsonMode: true,
-      });
+          prompt: `请识别这张考研【${subj}】错题图片，提取题干、核心考点及答案解析（如有）：`,
+          base64Data: validatedImg.base64,
+          mimeType: validatedImg.mimeType,
+          provider: sanitizeProvider(providerChoice),
+          jsonMode: true,
+        });
 
-      const parsed = parseJsonSafely<{
-        stem?: string;
-        knowledgePoint?: string;
-        answer?: string;
-        analysis?: string;
-      }>(visionRes.text);
+        const parsed = parseJsonSafely<{
+          stem?: string;
+          knowledgePoint?: string;
+          answer?: string;
+          analysis?: string;
+        }>(visionRes.text);
 
-      res.json({
-        stem: parsed.stem || '',
-        knowledgePoint: parsed.knowledgePoint || '',
-        answer: parsed.answer || '',
-        analysis: parsed.analysis || '',
-        usedProvider: visionRes.usedProvider,
-      });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '拍照识图提取错题失败' });
+        res.json({
+          stem: parsed.stem || '',
+          knowledgePoint: parsed.knowledgePoint || '',
+          answer: parsed.answer || '',
+          analysis: parsed.analysis || '',
+          usedProvider: visionRes.usedProvider,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '拍照识图提取错题失败' });
+      }
     }
-  });
+  );
 
   // Manual Wrong Question Entry (zero-answer entry supported; optional thoughtProcess triggers AI diagnosis & auto-tagging)
-  app.post('/api/wrong-questions/manual', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const {
-        subject,
-        unitTag,
-        knowledgePoint,
-        qType,
-        stem,
-        answer,
-        analysis,
-        errorReason,
-        thoughtProcess,
-        providerChoice,
-        imageBase64,
-        mimeType,
-      } = req.body as {
-        subject?: string;
-        unitTag?: string;
-        knowledgePoint?: string;
-        qType?: string;
-        stem?: string;
-        answer?: string;
-        analysis?: string;
-        errorReason?: string;
-        thoughtProcess?: string;
-        providerChoice?: unknown;
-        imageBase64?: string;
-        mimeType?: string;
-      };
+  app.post(
+    '/api/wrong-questions/manual',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const {
+          subject,
+          unitTag,
+          knowledgePoint,
+          qType,
+          stem,
+          answer,
+          analysis,
+          errorReason,
+          thoughtProcess,
+          providerChoice,
+          imageBase64,
+          mimeType,
+        } = req.body as {
+          subject?: string;
+          unitTag?: string;
+          knowledgePoint?: string;
+          qType?: string;
+          stem?: string;
+          answer?: string;
+          analysis?: string;
+          errorReason?: string;
+          thoughtProcess?: string;
+          providerChoice?: unknown;
+          imageBase64?: string;
+          mimeType?: string;
+        };
 
-      const subj = parseSubjectParam(subject);
-      if (!subj) {
-        res.status(400).json({ error: '请选择或填写有效科目。' });
-        return;
-      }
+        const subj = parseSubjectParam(subject);
+        if (!subj) {
+          res.status(400).json({ error: '请选择或填写有效科目。' });
+          return;
+        }
 
-      const cleanStem = String(stem || '').trim();
-      if (!cleanStem) {
-        res.status(400).json({ error: '请填写或提取错题题干内容。' });
-        return;
-      }
+        const cleanStem = String(stem || '').trim();
+        if (!cleanStem) {
+          res.status(400).json({ error: '请填写或提取错题题干内容。' });
+          return;
+        }
+        if (cleanStem.length > MAX_WRONG_FIELD_CHARS) {
+          res.status(413).json({
+            error: `错题题干过长（上限 ${MAX_WRONG_FIELD_CHARS.toLocaleString()} 字符），请精简后重试。`,
+          });
+          return;
+        }
+        if (typeof answer === 'string' && answer.length > MAX_WRONG_FIELD_CHARS) {
+          res.status(413).json({
+            error: `参考答案过长（上限 ${MAX_WRONG_FIELD_CHARS.toLocaleString()} 字符）。`,
+          });
+          return;
+        }
+        if (typeof analysis === 'string' && analysis.length > MAX_WRONG_FIELD_CHARS) {
+          res.status(413).json({
+            error: `解析内容过长（上限 ${MAX_WRONG_FIELD_CHARS.toLocaleString()} 字符）。`,
+          });
+          return;
+        }
+        const rawThought = String(thoughtProcess || '').trim();
+        if (rawThought.length > MAX_THOUGHT_PROCESS_CHARS) {
+          res.status(413).json({
+            error: `解题思路过长（上限 ${MAX_THOUGHT_PROCESS_CHARS.toLocaleString()} 字符）。`,
+          });
+          return;
+        }
 
-      let cleanKnowledge = String(knowledgePoint || unitTag || '手动录入考点').trim().slice(0, 80);
-      const cleanUnit = String(unitTag || cleanKnowledge || '手动录入').trim().slice(0, 80);
-      const cleanAnswer = String(answer || '').trim() || '纸质作答 / 待核对参考答案';
-      const cleanAnalysis =
-        String(analysis || '').trim() || '手动录入错题，建议补充解题思路调用 AI 诊断或直接生成同源变式重练。';
-      let cleanReason = String(errorReason || '重点复盘').trim().slice(0, 60);
-      const cleanThought = String(thoughtProcess || '').trim();
-      const cleanQType = String(qType || '综合题').trim().slice(0, 24);
+        let validatedManualImg: { base64: string; mimeType: string } | undefined;
+        if (imageBase64) {
+          const check = validateImagePayload({
+            rawBase64: imageBase64,
+            mimeType,
+            maxBytes: MAX_IMAGE_BYTES,
+            fieldLabel: '错题附图',
+          });
+          if (!check.ok) {
+            res.status(check.status).json({ error: check.error });
+            return;
+          }
+          validatedManualImg = { base64: check.base64, mimeType: check.mimeType };
+        }
+
+        let cleanKnowledge = String(knowledgePoint || unitTag || '手动录入考点').trim().slice(0, 80);
+        const cleanUnit = String(unitTag || cleanKnowledge || '手动录入').trim().slice(0, 80);
+        const cleanAnswer = String(answer || '').trim() || '纸质作答 / 待核对参考答案';
+        const cleanAnalysis =
+          String(analysis || '').trim() || '手动录入错题，建议补充解题思路调用 AI 诊断或直接生成同源变式重练。';
+        let cleanReason = String(errorReason || '重点复盘').trim().slice(0, 60);
+        const cleanThought = rawThought;
+        const cleanQType = String(qType || '综合题').trim().slice(0, 24);
 
       let aiFeedbackBlock = `【手动录入错题】\n考点：${cleanKnowledge}\n错因归类：${cleanReason}`;
       let diagnosisPitfall = `手动录入错题（${cleanReason}）：${cleanStem.slice(0, 90)}`;
@@ -2165,14 +3036,17 @@ ${params.thoughtProcess}
       }
 
       let storedImagePath = '';
-      if (imageBase64 && mimeType) {
-        const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
-        const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+      if (validatedManualImg) {
+        const ext = validatedManualImg.mimeType.includes('png')
+          ? 'png'
+          : validatedManualImg.mimeType.includes('webp')
+          ? 'webp'
+          : 'jpg';
         const filePath = `${req.authUser!.id}/manual-wrong/${Date.now()}_${insertedQuestion.id}.${ext}`;
         const { error: upErr } = await admin.storage
           .from('kaoyan-uploads')
-          .upload(filePath, Buffer.from(cleanBase64, 'base64'), {
-            contentType: mimeType,
+          .upload(filePath, Buffer.from(validatedManualImg.base64, 'base64'), {
+            contentType: validatedManualImg.mimeType,
             upsert: false,
           });
         if (!upErr) storedImagePath = filePath;
@@ -2246,8 +3120,18 @@ ${params.thoughtProcess}
         errorReason?: string;
       };
 
-      if (!examId || !Array.isArray(questionIds) || questionIds.length === 0) {
+      const cleanExamId = String(examId || '').trim();
+      if (!cleanExamId || !Array.isArray(questionIds) || questionIds.length === 0) {
         res.status(400).json({ error: '请先勾选至少一道试卷题目。' });
+        return;
+      }
+      if (!UUID_REGEX.test(cleanExamId)) {
+        res.status(400).json({ error: '无效的试卷 ID。' });
+        return;
+      }
+      const cleanQuestionIds = questionIds.map((qid) => String(qid || '').trim());
+      if (cleanQuestionIds.some((qid) => !UUID_REGEX.test(qid))) {
+        res.status(400).json({ error: '包含无效的题目 ID。' });
         return;
       }
 
@@ -2255,7 +3139,7 @@ ${params.thoughtProcess}
       const { data: exam, error: examErr } = await admin
         .from('exams')
         .select('*')
-        .eq('id', examId)
+        .eq('id', cleanExamId)
         .eq('user_id', req.authUser!.id)
         .single();
 
@@ -2269,7 +3153,7 @@ ${params.thoughtProcess}
         .select('*')
         .eq('exam_id', exam.id)
         .eq('user_id', req.authUser!.id)
-        .in('id', questionIds);
+        .in('id', cleanQuestionIds);
 
       if (qErr || !questions || questions.length === 0) {
         res.status(404).json({ error: '未找到选中的题目。' });
@@ -2280,7 +3164,7 @@ ${params.thoughtProcess}
         .from('wrong_questions')
         .select('question_id')
         .eq('user_id', req.authUser!.id)
-        .in('question_id', questionIds);
+        .in('question_id', cleanQuestionIds);
 
       const existingSet = new Set((existingRows || []).map((r) => r.question_id));
       const toInsert = questions.filter((q) => !existingSet.has(q.id));
@@ -2403,9 +3287,24 @@ ${params.thoughtProcess}
         ['maskable-512.png', maskable512Base64],
       ];
 
+      const validatedEntries: Array<[string, string]> = [];
+      for (const [filename, rawB64] of entries) {
+        const check = validateImagePayload({
+          rawBase64: rawB64,
+          maxBytes: MAX_PWA_ICON_BYTES,
+          allowedMimes: ALLOWED_PWA_ICON_MIMES,
+          defaultMimeIfRaw: 'image/png',
+          fieldLabel: `应用图标(${filename})`,
+        });
+        if (!check.ok) {
+          res.status(check.status).json({ error: check.error });
+          return;
+        }
+        validatedEntries.push([filename, check.base64]);
+      }
+
       await Promise.all(
-        entries.map(async ([filename, rawB64]) => {
-          const clean = rawB64.replace(/^data:image\/\w+;base64,/, '');
+        validatedEntries.map(async ([filename, clean]) => {
           const { error } = await admin.storage
             .from('kaoyan-uploads')
             .upload(`${userId}/pwa-icons/${filename}`, Buffer.from(clean, 'base64'), {
@@ -2582,100 +3481,148 @@ ${params.thoughtProcess}
     }
   });
 
-  app.post('/api/advisor/analyze-problem', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { subject, problemText, imageBase64, mimeType, usePastExams, providerChoice } =
-        req.body as {
-          subject?: string;
-          problemText?: string;
-          imageBase64?: string;
+  app.post(
+    '/api/advisor/analyze-problem',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      const abortController = new AbortController();
+      const handleClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', handleClose);
+
+      try {
+        const { subject, problemText, imageBase64, mimeType, usePastExams, providerChoice } =
+          req.body as {
+            subject?: string;
+            problemText?: string;
+            imageBase64?: string;
+            mimeType?: string;
+            usePastExams?: boolean;
+            providerChoice?: unknown;
+          };
+
+        const subj = parseSubjectParam(subject);
+        if (!subj) {
+          res.status(400).json({ error: '请选择有效科目。' });
+          return;
+        }
+
+        const cleanProblemText = typeof problemText === 'string' ? problemText.trim() : '';
+        if (cleanProblemText.length > MAX_PROBLEM_TEXT_CHARS) {
+          res.status(413).json({
+            error: `难题描述文本过长（上限 ${MAX_PROBLEM_TEXT_CHARS.toLocaleString()} 字符），请精简后重试。`,
+          });
+          return;
+        }
+
+        let validatedImg: { base64: string; mimeType: string } | undefined;
+        if (imageBase64) {
+          const check = validateImagePayload({
+            rawBase64: imageBase64,
+            mimeType,
+            maxBytes: MAX_IMAGE_BYTES,
+            fieldLabel: '习题截图',
+          });
+          if (!check.ok) {
+            res.status(check.status).json({ error: check.error });
+            return;
+          }
+          validatedImg = { base64: check.base64, mimeType: check.mimeType };
+        }
+
+        const profile = await loadUserSubjectProfile(req.authUser!.id);
+        const result = await analyzeExternalProblemWorkflow({
+          userId: req.authUser!.id,
+          subject: subj,
+          subjectConfigs: profile.subjects,
+          problemText: cleanProblemText || undefined,
+          imageBase64: validatedImg?.base64,
+          mimeType: validatedImg?.mimeType,
+          usePastExams: Boolean(usePastExams),
+          providerChoice: sanitizeProvider(providerChoice),
+          signal: abortController.signal,
+        });
+
+        if (!res.writableEnded) {
+          res.json(result);
+        }
+      } catch (err) {
+        if (isAbortError(err) || abortController.signal.aborted) {
+          if (!res.writableEnded) {
+            res.status(499).json({ error: '难题剖析请求已取消。' });
+          }
+          return;
+        }
+        res.status(500).json({
+          error: wrapSubjectSchemaError(err instanceof Error ? err.message : '难题联合剖析失败'),
+        });
+      } finally {
+        res.off('close', handleClose);
+      }
+    }
+  );
+
+  app.post(
+    '/api/audio/transcribe',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { audioBase64, mimeType, subjectHint, providerChoice } = req.body as {
+          audioBase64?: string;
           mimeType?: string;
-          usePastExams?: boolean;
+          subjectHint?: string;
           providerChoice?: unknown;
         };
 
-      const subj = parseSubjectParam(subject);
-      if (!subj) {
-        res.status(400).json({ error: '请选择有效科目。' });
-        return;
+        const validatedAudio = validateAudioPayload({
+          rawBase64: audioBase64,
+          mimeType,
+          maxBytes: MAX_AUDIO_BYTES,
+        });
+        if (!validatedAudio.ok) {
+          res.status(validatedAudio.status).json({ error: validatedAudio.error });
+          return;
+        }
+
+        const cleanSubjectHint = parseSubjectParam(subjectHint);
+        const result = await transcribeAudio({
+          base64Audio: validatedAudio.base64,
+          mimeType: validatedAudio.mimeType,
+          subjectHint: cleanSubjectHint || undefined,
+          provider: sanitizeProvider(providerChoice),
+        });
+
+        res.json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '语音转写失败';
+        const isUnsupported =
+          msg.includes('不支持音频转写') ||
+          msg.includes('暂不支持该语音格式') ||
+          msg.includes('未配置独立音频模型');
+        const status = isUnsupported ? 422 : 500;
+        res.status(status).json({
+          error: msg,
+          errorCode: isUnsupported ? 'AUDIO_UNSUPPORTED_TEXT_MODEL' : 'AUDIO_TRANSCRIBE_ERROR',
+        });
       }
-
-      const cleanBase64 = imageBase64
-        ? imageBase64.replace(/^data:image\/\w+;base64,/, '')
-        : undefined;
-
-      const profile = await loadUserSubjectProfile(req.authUser!.id);
-      const result = await analyzeExternalProblemWorkflow({
-        userId: req.authUser!.id,
-        subject: subj,
-        subjectConfigs: profile.subjects,
-        problemText,
-        imageBase64: cleanBase64,
-        mimeType,
-        usePastExams: Boolean(usePastExams),
-        providerChoice: sanitizeProvider(providerChoice),
-      });
-
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({
-        error: wrapSubjectSchemaError(err instanceof Error ? err.message : '难题联合剖析失败'),
-      });
     }
-  });
-
-  app.post('/api/audio/transcribe', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { audioBase64, mimeType, subjectHint, providerChoice } = req.body as {
-        audioBase64?: string;
-        mimeType?: string;
-        subjectHint?: string;
-        providerChoice?: unknown;
-      };
-
-      const rawBase64 = typeof audioBase64 === 'string' ? audioBase64.trim() : '';
-      const cleanBase64 = rawBase64.replace(/^data:audio\/[^;]+;base64,/i, '').trim();
-      if (!cleanBase64) {
-        res.status(400).json({ error: '缺少有效音频数据。' });
-        return;
-      }
-      if (cleanBase64.length > 12 * 1024 * 1024) {
-        res.status(413).json({ error: '单次语音片段过长，请分段控制在 90 秒以内后重试。' });
-        return;
-      }
-
-      const cleanSubjectHint = parseSubjectParam(subjectHint);
-      const result = await transcribeAudio({
-        base64Audio: cleanBase64,
-        mimeType: typeof mimeType === 'string' ? mimeType : 'audio/webm',
-        subjectHint: cleanSubjectHint || undefined,
-        provider: sanitizeProvider(providerChoice),
-      });
-
-      res.json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '语音转写失败';
-      const isUnsupported =
-        msg.includes('不支持音频转写') ||
-        msg.includes('暂不支持该语音格式') ||
-        msg.includes('未配置独立音频模型');
-      const status = isUnsupported ? 422 : 500;
-      res.status(status).json({
-        error: msg,
-        errorCode: isUnsupported ? 'AUDIO_UNSUPPORTED_TEXT_MODEL' : 'AUDIO_TRANSCRIBE_ERROR',
-      });
-    }
-  });
+  );
 
   interface TargetedReviewJobState {
     id: string;
     userId: string;
-    status: 'running' | 'done' | 'error';
+    status: 'running' | 'done' | 'error' | 'cancelled';
     stepIndex: number;
     stageLabel: string;
     pct: number;
     result?: Awaited<ReturnType<typeof generateTargetedReviewWorkflow>>;
     errorMessage?: string;
+    abortController?: AbortController;
     createdAt: number;
     updatedAt: number;
   }
@@ -2683,93 +3630,135 @@ ${params.thoughtProcess}
   const reviewJobStore = new Map<string, TargetedReviewJobState>();
 
   function pruneOldReviewJobs() {
-    const cutoff = Date.now() - 60 * 60 * 1000;
+    const cutoff = Date.now() - JOB_TTL_MS;
     for (const [id, job] of reviewJobStore.entries()) {
       if (job.updatedAt < cutoff) {
+        if (job.status === 'running') {
+          job.abortController?.abort();
+        }
+        job.abortController = undefined;
         reviewJobStore.delete(id);
       }
     }
   }
 
-  app.post('/api/advisor/targeted-review-async', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      pruneOldReviewJobs();
-      const { subject, weakPointIds, providerChoice } = req.body as {
-        subject?: string;
-        weakPointIds?: string[];
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/advisor/targeted-review-async',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        pruneOldReviewJobs();
+        const { subject, weakPointIds, providerChoice } = req.body as {
+          subject?: string;
+          weakPointIds?: string[];
+          providerChoice?: unknown;
+        };
 
-      const subj = parseSubjectParam(subject);
-      if (!subj) {
-        res.status(400).json({ error: '请选择有效科目。' });
-        return;
-      }
-      if (!Array.isArray(weakPointIds) || weakPointIds.length === 0) {
-        res.status(400).json({ error: '请先勾选至少一个薄弱知识点。' });
-        return;
-      }
-
-      const profile = await loadUserSubjectProfile(req.authUser!.id);
-      const jobId = crypto.randomUUID();
-      const now = Date.now();
-      const job: TargetedReviewJobState = {
-        id: jobId,
-        userId: req.authUser!.id,
-        status: 'running',
-        stepIndex: 0,
-        stageLabel: '读取薄弱知识点与历史避坑笔记...',
-        pct: 12,
-        createdAt: now,
-        updatedAt: now,
-      };
-      reviewJobStore.set(jobId, job);
-
-      const cleanWeakIds = weakPointIds.map((id) => String(id));
-      const cleanProvider = sanitizeProvider(providerChoice);
-
-      setImmediate(async () => {
-        try {
-          const result = await generateTargetedReviewWorkflow({
-            userId: req.authUser!.id,
-            subject: subj,
-            subjectConfigs: profile.subjects,
-            weakPointIds: cleanWeakIds,
-            providerChoice: cleanProvider,
-            onProgress: (info) => {
-              job.stepIndex = info.stepIndex;
-              job.stageLabel = info.stageLabel;
-              job.pct = info.pct;
-              job.updatedAt = Date.now();
-            },
-          });
-          job.status = 'done';
-          job.stepIndex = 3;
-          job.stageLabel = '串讲与微测验生成完成';
-          job.pct = 100;
-          job.result = result;
-          job.updatedAt = Date.now();
-        } catch (err) {
-          job.status = 'error';
-          job.errorMessage = err instanceof Error ? err.message : '生成串讲与微测验失败';
-          job.updatedAt = Date.now();
+        const subj = parseSubjectParam(subject);
+        if (!subj) {
+          res.status(400).json({ error: '请选择有效科目。' });
+          return;
         }
-      });
+        if (!Array.isArray(weakPointIds) || weakPointIds.length === 0) {
+          res.status(400).json({ error: '请先勾选至少一个薄弱知识点。' });
+          return;
+        }
+        const cleanWeakIds = weakPointIds.map((id) => String(id || '').trim());
+        if (cleanWeakIds.some((id) => !UUID_REGEX.test(id))) {
+          res.status(400).json({ error: '包含无效的薄弱知识点 ID。' });
+          return;
+        }
 
-      res.status(202).json({
-        jobId: job.id,
-        status: job.status,
-        stepIndex: job.stepIndex,
-        stageLabel: job.stageLabel,
-        pct: job.pct,
-      });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '启动串讲生成任务失败' });
+        const profile = await loadUserSubjectProfile(req.authUser!.id);
+        const jobId = crypto.randomUUID();
+        const now = Date.now();
+        const abortController = new AbortController();
+        const job: TargetedReviewJobState = {
+          id: jobId,
+          userId: req.authUser!.id,
+          status: 'running',
+          stepIndex: 0,
+          stageLabel: '读取薄弱知识点与历史避坑笔记...',
+          pct: 12,
+          abortController,
+          createdAt: now,
+          updatedAt: now,
+        };
+        reviewJobStore.set(jobId, job);
+
+        const cleanProvider = sanitizeProvider(providerChoice);
+
+        setImmediate(async () => {
+          try {
+            const result = await generateTargetedReviewWorkflow({
+              userId: req.authUser!.id,
+              subject: subj,
+              subjectConfigs: profile.subjects,
+              weakPointIds: cleanWeakIds,
+              providerChoice: cleanProvider,
+              signal: abortController.signal,
+              onProgress: (info) => {
+                if (job.status === 'cancelled' || abortController.signal.aborted) return;
+                job.stepIndex = info.stepIndex;
+                job.stageLabel = info.stageLabel;
+                job.pct = info.pct;
+                job.updatedAt = Date.now();
+              },
+            });
+            if (job.status === 'cancelled' || abortController.signal.aborted) {
+              job.status = 'cancelled';
+              job.stageLabel = '已取消串讲生成';
+              job.updatedAt = Date.now();
+              return;
+            }
+            job.status = 'done';
+            job.stepIndex = 3;
+            job.stageLabel = '串讲与微测验生成完成';
+            job.pct = 100;
+            job.result = result;
+            job.updatedAt = Date.now();
+          } catch (err) {
+            if (
+              job.status === 'cancelled' ||
+              abortController.signal.aborted ||
+              isAbortError(err)
+            ) {
+              job.status = 'cancelled';
+              job.stageLabel = '已取消串讲生成';
+              job.updatedAt = Date.now();
+              return;
+            }
+            job.status = 'error';
+            job.errorMessage = err instanceof Error ? err.message : '生成串讲与微测验失败';
+            job.updatedAt = Date.now();
+          } finally {
+            job.abortController = undefined;
+          }
+        });
+
+        res.status(202).json({
+          jobId: job.id,
+          status: job.status,
+          stepIndex: job.stepIndex,
+          stageLabel: job.stageLabel,
+          pct: job.pct,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '启动串讲生成任务失败' });
+      }
     }
-  });
+  );
 
   app.get('/api/advisor/review-jobs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
-    const job = reviewJobStore.get(req.params.id);
+    pruneOldReviewJobs();
+    const jobId = String(req.params.id || '').trim();
+    if (!UUID_REGEX.test(jobId)) {
+      res.status(400).json({ error: '无效的串讲任务 ID。' });
+      return;
+    }
+
+    const job = reviewJobStore.get(jobId);
     if (!job || job.userId !== req.authUser!.id) {
       res.status(404).json({
         error: '服务端刚才发生重启或任务已过期，串讲生成已中断，请点击重试。',
@@ -2802,6 +3791,17 @@ ${params.thoughtProcess}
       return;
     }
 
+    if (job.status === 'cancelled') {
+      res.json({
+        jobId: job.id,
+        status: job.status,
+        stepIndex: job.stepIndex,
+        stageLabel: job.stageLabel || '已取消串讲生成',
+        pct: job.pct,
+      });
+      return;
+    }
+
     res.json({
       jobId: job.id,
       status: job.status,
@@ -2811,38 +3811,78 @@ ${params.thoughtProcess}
     });
   });
 
-  app.post('/api/advisor/targeted-review', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { subject, weakPointIds, providerChoice } = req.body as {
-        subject?: string;
-        weakPointIds?: string[];
-        providerChoice?: unknown;
-      };
-
-      const subj = parseSubjectParam(subject);
-      if (!subj) {
-        res.status(400).json({ error: '请选择有效科目。' });
-        return;
-      }
-      if (!Array.isArray(weakPointIds) || weakPointIds.length === 0) {
-        res.status(400).json({ error: '请先勾选至少一个薄弱知识点。' });
-        return;
-      }
-
-      const profile = await loadUserSubjectProfile(req.authUser!.id);
-      const result = await generateTargetedReviewWorkflow({
-        userId: req.authUser!.id,
-        subject: subj,
-        subjectConfigs: profile.subjects,
-        weakPointIds,
-        providerChoice: sanitizeProvider(providerChoice),
-      });
-
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '生成串讲与微测验失败' });
+  app.delete('/api/advisor/review-jobs/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    pruneOldReviewJobs();
+    const jobId = String(req.params.id || '').trim();
+    if (!UUID_REGEX.test(jobId)) {
+      res.status(400).json({ error: '无效的串讲任务 ID。' });
+      return;
     }
+
+    const job = reviewJobStore.get(jobId);
+    if (!job || job.userId !== req.authUser!.id) {
+      res.status(404).json({ error: '未找到该串讲任务或任务已过期。' });
+      return;
+    }
+
+    if (job.status === 'running') {
+      job.status = 'cancelled';
+      job.stageLabel = '已取消串讲生成';
+      job.updatedAt = Date.now();
+      job.abortController?.abort();
+      job.abortController = undefined;
+    }
+
+    res.json({
+      ok: true,
+      jobId: job.id,
+      status: job.status,
+      stageLabel: job.stageLabel,
+    });
   });
+
+  app.post(
+    '/api/advisor/targeted-review',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { subject, weakPointIds, providerChoice } = req.body as {
+          subject?: string;
+          weakPointIds?: string[];
+          providerChoice?: unknown;
+        };
+
+        const subj = parseSubjectParam(subject);
+        if (!subj) {
+          res.status(400).json({ error: '请选择有效科目。' });
+          return;
+        }
+        if (!Array.isArray(weakPointIds) || weakPointIds.length === 0) {
+          res.status(400).json({ error: '请先勾选至少一个薄弱知识点。' });
+          return;
+        }
+        const cleanWeakIds = weakPointIds.map((id) => String(id || '').trim());
+        if (cleanWeakIds.some((id) => !UUID_REGEX.test(id))) {
+          res.status(400).json({ error: '包含无效的薄弱知识点 ID。' });
+          return;
+        }
+
+        const profile = await loadUserSubjectProfile(req.authUser!.id);
+        const result = await generateTargetedReviewWorkflow({
+          userId: req.authUser!.id,
+          subject: subj,
+          subjectConfigs: profile.subjects,
+          weakPointIds: cleanWeakIds,
+          providerChoice: sanitizeProvider(providerChoice),
+        });
+
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '生成串讲与微测验失败' });
+      }
+    }
+  );
 
   // Strict Mastery Gate: only boosts mastery via verified targeted_reviews archive
   app.post('/api/weak-points/pass-verification', requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -3213,111 +4253,134 @@ ${params.thoughtProcess}
     }
   });
 
-  app.post('/api/essays/ocr-image', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { imageBase64, mimeType, essayType, englishVariant, providerChoice } = req.body as {
-        imageBase64?: string;
-        mimeType?: string;
-        essayType?: string;
-        englishVariant?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/essays/ocr-image',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { imageBase64, mimeType, essayType, englishVariant, providerChoice } = req.body as {
+          imageBase64?: string;
+          mimeType?: string;
+          essayType?: string;
+          englishVariant?: string;
+          providerChoice?: unknown;
+        };
 
-      if (!imageBase64 || !mimeType) {
-        res.status(400).json({ error: '请先上传或拍摄作文照片。' });
-        return;
+        const validatedImg = validateImagePayload({
+          rawBase64: imageBase64,
+          mimeType,
+          maxBytes: MAX_IMAGE_BYTES,
+          fieldLabel: '作文照片',
+        });
+        if (!validatedImg.ok) {
+          res.status(validatedImg.status).json({ error: validatedImg.error });
+          return;
+        }
+
+        const normalizedType: EssayType = essayType === 'small' ? 'small' : 'large';
+        const normalizedVariant = englishVariant === '英语二' ? '英语二' : '英语一';
+        const result = await ocrEssayImageWorkflow({
+          base64Data: validatedImg.base64,
+          mimeType: validatedImg.mimeType,
+          essayType: normalizedType,
+          englishVariant: normalizedVariant,
+          providerChoice: sanitizeProvider(providerChoice),
+        });
+
+        res.json(result);
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '手写作文识图失败' });
       }
-
-      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
-      const normalizedType: EssayType = essayType === 'small' ? 'small' : 'large';
-      const normalizedVariant = englishVariant === '英语二' ? '英语二' : '英语一';
-      const result = await ocrEssayImageWorkflow({
-        base64Data: cleanBase64,
-        mimeType,
-        essayType: normalizedType,
-        englishVariant: normalizedVariant,
-        providerChoice: sanitizeProvider(providerChoice),
-      });
-
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '手写作文识图失败' });
     }
-  });
+  );
 
-  app.post('/api/essays/grade', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const {
-        essayType,
-        englishVariant,
-        promptTitle,
-        promptImageBase64,
-        promptImageMimeType,
-        essayText,
-        providerChoice,
-      } = req.body as {
-        essayType?: string;
-        englishVariant?: string;
-        promptTitle?: string;
-        promptImageBase64?: string;
-        promptImageMimeType?: string;
-        essayText?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/essays/grade',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const {
+          essayType,
+          englishVariant,
+          promptTitle,
+          promptImageBase64,
+          promptImageMimeType,
+          essayText,
+          providerChoice,
+        } = req.body as {
+          essayType?: string;
+          englishVariant?: string;
+          promptTitle?: string;
+          promptImageBase64?: string;
+          promptImageMimeType?: string;
+          essayText?: string;
+          providerChoice?: unknown;
+        };
 
-      if (essayType !== 'small' && essayType !== 'large') {
-        res.status(400).json({ error: '请选择有效的作文类型：小作文（small）或大作文（large）。' });
-        return;
+        if (essayType !== 'small' && essayType !== 'large') {
+          res.status(400).json({ error: '请选择有效的作文类型：小作文（small）或大作文（large）。' });
+          return;
+        }
+
+        const cleanText = String(essayText || '').trim();
+        if (cleanText.length < 15) {
+          res.status(400).json({ error: '作文正文过短，请输入至少 15 个字符。' });
+          return;
+        }
+        if (cleanText.length > 20000) {
+          res.status(413).json({ error: '单篇作文请控制在 20000 字符以内。' });
+          return;
+        }
+        if (typeof promptTitle === 'string' && promptTitle.length > MAX_ESSAY_PROMPT_TITLE_CHARS) {
+          res.status(413).json({
+            error: `题目要求说明过长（上限 ${MAX_ESSAY_PROMPT_TITLE_CHARS.toLocaleString()} 字符）。`,
+          });
+          return;
+        }
+
+        let validatedPromptImg: { base64: string; mimeType: string } | undefined;
+        if (typeof promptImageBase64 === 'string' && promptImageBase64.trim()) {
+          const check = validateImagePayload({
+            rawBase64: promptImageBase64,
+            mimeType: promptImageMimeType,
+            maxBytes: MAX_ESSAY_PROMPT_IMAGE_BYTES,
+            defaultMimeIfRaw: 'image/jpeg',
+            fieldLabel: '作文题图',
+          });
+          if (!check.ok) {
+            res.status(check.status).json({ error: check.error });
+            return;
+          }
+          validatedPromptImg = { base64: check.base64, mimeType: check.mimeType };
+        }
+
+        const normalizedVariant = englishVariant === '英语二' ? '英语二' : '英语一';
+        const result = await gradeEnglishEssayWorkflow({
+          userId: req.authUser!.id,
+          essayType,
+          englishVariant: normalizedVariant,
+          promptTitle: typeof promptTitle === 'string' ? promptTitle : '',
+          promptImageBase64: validatedPromptImg?.base64,
+          promptImageMimeType: validatedPromptImg?.mimeType,
+          essayText: cleanText,
+          providerChoice: sanitizeProvider(providerChoice),
+        });
+
+        res.json({
+          essay: result.essay,
+          visionUsed: result.visionUsed,
+          visionDegraded: result.visionDegraded,
+          visionNotice: result.visionNotice,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '考研英语作文批改失败';
+        const status = msg.includes('essay_gradings') ? 503 : 500;
+        res.status(status).json({ error: msg });
       }
-
-      const cleanText = String(essayText || '').trim();
-      if (cleanText.length < 15) {
-        res.status(400).json({ error: '作文正文过短，请输入至少 15 个字符。' });
-        return;
-      }
-      if (cleanText.length > 20000) {
-        res.status(400).json({ error: '单篇作文请控制在 20000 字符以内。' });
-        return;
-      }
-
-      const cleanPromptImg =
-        typeof promptImageBase64 === 'string'
-          ? promptImageBase64.replace(/^data:image\/[\w+.-]+;base64,/, '').trim()
-          : '';
-      if (cleanPromptImg.length > 3 * 1024 * 1024) {
-        res.status(400).json({ error: '题图体积过大，请裁切压缩后再提交（建议不超过 2MB）。' });
-        return;
-      }
-      const allowedMime = new Set(['image/jpeg', 'image/png', 'image/webp']);
-      const cleanPromptMime =
-        typeof promptImageMimeType === 'string' && allowedMime.has(promptImageMimeType)
-          ? promptImageMimeType
-          : 'image/jpeg';
-
-      const normalizedVariant = englishVariant === '英语二' ? '英语二' : '英语一';
-      const result = await gradeEnglishEssayWorkflow({
-        userId: req.authUser!.id,
-        essayType,
-        englishVariant: normalizedVariant,
-        promptTitle: typeof promptTitle === 'string' ? promptTitle : '',
-        promptImageBase64: cleanPromptImg || undefined,
-        promptImageMimeType: cleanPromptImg ? cleanPromptMime : undefined,
-        essayText: cleanText,
-        providerChoice: sanitizeProvider(providerChoice),
-      });
-
-      res.json({
-        essay: result.essay,
-        visionUsed: result.visionUsed,
-        visionDegraded: result.visionDegraded,
-        visionNotice: result.visionNotice,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '考研英语作文批改失败';
-      const status = msg.includes('essay_gradings') ? 503 : 500;
-      res.status(status).json({ error: msg });
     }
-  });
+  );
 
   app.delete('/api/essays/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -3387,37 +4450,47 @@ ${params.thoughtProcess}
     }
   });
 
-  app.post('/api/past-exams/ocr-image', requireAuth, async (req: AuthenticatedRequest, res) => {
-    try {
-      const { subject, imageBase64, mimeType, targetPart, providerChoice } = req.body as {
-        subject?: string;
-        imageBase64?: string;
-        mimeType?: string;
-        targetPart?: string;
-        providerChoice?: unknown;
-      };
+  app.post(
+    '/api/past-exams/ocr-image',
+    requireAuth,
+    heavyAiLimiter.middleware,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const { subject, imageBase64, mimeType, targetPart, providerChoice } = req.body as {
+          subject?: string;
+          imageBase64?: string;
+          mimeType?: string;
+          targetPart?: string;
+          providerChoice?: unknown;
+        };
 
-      const subj = parseSubjectParam(subject) || '数学一';
-      if (!imageBase64 || !mimeType) {
-        res.status(400).json({ error: '请先上传真题照片。' });
-        return;
+        const subj = parseSubjectParam(subject) || '数学一';
+        const validatedImg = validateImagePayload({
+          rawBase64: imageBase64,
+          mimeType,
+          maxBytes: MAX_IMAGE_BYTES,
+          fieldLabel: '真题照片',
+        });
+        if (!validatedImg.ok) {
+          res.status(validatedImg.status).json({ error: validatedImg.error });
+          return;
+        }
+
+        const partLabel = targetPart === 'answer' ? '参考答案与解析' : '真题试卷正文';
+        const visionRes = await generateWithVision({
+          systemInstruction: `你是考研【${subj}】历年真题数字化转录助手。请精准还原图片中的${partLabel}，数学/工科公式严格使用 LaTeX（$...$ / $$...$$），代码使用 Markdown 代码块，保留题号与选项结构。只输出整理后的文本，不要多余寒暄。`,
+          prompt: `请精准提取这张考研【${subj}】历年真题图片中的${partLabel}：`,
+          base64Data: validatedImg.base64,
+          mimeType: validatedImg.mimeType,
+          provider: sanitizeProvider(providerChoice),
+        });
+
+        res.json({ text: visionRes.text.trim(), usedProvider: visionRes.usedProvider });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : '真题图片识别失败' });
       }
-
-      const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
-      const partLabel = targetPart === 'answer' ? '参考答案与解析' : '真题试卷正文';
-      const visionRes = await generateWithVision({
-        systemInstruction: `你是考研【${subj}】历年真题数字化转录助手。请精准还原图片中的${partLabel}，数学/工科公式严格使用 LaTeX（$...$ / $$...$$），代码使用 Markdown 代码块，保留题号与选项结构。只输出整理后的文本，不要多余寒暄。`,
-        prompt: `请精准提取这张考研【${subj}】历年真题图片中的${partLabel}：`,
-        base64Data: cleanBase64,
-        mimeType,
-        provider: sanitizeProvider(providerChoice),
-      });
-
-      res.json({ text: visionRes.text.trim(), usedProvider: visionRes.usedProvider });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : '真题图片识别失败' });
     }
-  });
+  );
 
   app.post('/api/past-exams', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -3451,6 +4524,15 @@ ${params.thoughtProcess}
 
       if (cleanPaper.length < 15) {
         res.status(400).json({ error: '请输入或导入有效的真题卷正文内容（至少 15 个字符）。' });
+        return;
+      }
+      if (
+        cleanPaper.length > MAX_PAST_EXAM_CONTENT_CHARS ||
+        cleanAnswer.length > MAX_PAST_EXAM_CONTENT_CHARS
+      ) {
+        res.status(413).json({
+          error: `单套真题原卷或解析文本超过上限（最大 ${MAX_PAST_EXAM_CONTENT_CHARS.toLocaleString()} 字符），请精简或拆分后再保存。`,
+        });
         return;
       }
 
@@ -3528,6 +4610,25 @@ ${params.thoughtProcess}
       }
       if (items.length > 50) {
         res.status(400).json({ error: '单次批量导入最多支持 50 个年份，请分批提交。' });
+        return;
+      }
+
+      let totalBulkChars = 0;
+      for (const rawItem of items) {
+        const pLen = typeof rawItem?.paperContent === 'string' ? rawItem.paperContent.length : 0;
+        const aLen = typeof rawItem?.answerContent === 'string' ? rawItem.answerContent.length : 0;
+        if (pLen > MAX_PAST_EXAM_CONTENT_CHARS || aLen > MAX_PAST_EXAM_CONTENT_CHARS) {
+          res.status(413).json({
+            error: `单年份真题原卷或解析文本超过上限（最大 ${MAX_PAST_EXAM_CONTENT_CHARS.toLocaleString()} 字符），请拆分后导入。`,
+          });
+          return;
+        }
+        totalBulkChars += pLen + aLen;
+      }
+      if (totalBulkChars > MAX_PAST_EXAM_BULK_TOTAL_CHARS) {
+        res.status(413).json({
+          error: `单次批量导入总文本超过上限（最大 ${MAX_PAST_EXAM_BULK_TOTAL_CHARS.toLocaleString()} 字符），请减少单批年份数量。`,
+        });
         return;
       }
 
@@ -3879,8 +4980,25 @@ ${params.thoughtProcess}
     }
   });
 
+  // Periodic TTL cleanup for all in-memory async job maps & sliding-window rate limiters
+  const memoryPruneTimer: unknown = setInterval(() => {
+    pruneOldExamJobs();
+    pruneOldRepracticeJobs();
+    pruneOldReviewJobs();
+    heavyAiLimiter.prune();
+    ocrLimiter.prune();
+  }, JOB_PRUNE_INTERVAL_MS);
+  if (
+    typeof memoryPruneTimer === 'object' &&
+    memoryPruneTimer !== null &&
+    'unref' in memoryPruneTimer &&
+    typeof (memoryPruneTimer as { unref?: unknown }).unref === 'function'
+  ) {
+    (memoryPruneTimer as { unref: () => void }).unref();
+  }
+
   // Register Stepwise 2.0 Study Center Routes
-  registerStudyRoutes(app);
+  registerStudyRoutes(app, { heavyAiRateLimiter: heavyAiLimiter.middleware });
 
   // JSON error handler for Express payload errors
   app.use(
@@ -3890,6 +5008,22 @@ ${params.thoughtProcess}
       res: express.Response,
       _next: express.NextFunction
     ) => {
+      const errObj = err as {
+        status?: number;
+        statusCode?: number;
+        type?: string;
+        message?: string;
+      } | null;
+      if (
+        errObj?.type === 'entity.too.large' ||
+        errObj?.status === 413 ||
+        errObj?.statusCode === 413
+      ) {
+        res.status(413).json({
+          error: '请求体体积超过服务端上限，请压缩图片或拆分内容后再提交。',
+        });
+        return;
+      }
       const message = err instanceof Error ? err.message : '服务器处理请求时发生异常';
       res.status(500).json({ error: message });
     }

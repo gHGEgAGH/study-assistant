@@ -171,6 +171,75 @@ function groupQuestionsIntoSections(questions: QuestionRecord[]): ExamSection[] 
   return sections;
 }
 
+interface MockExamTimerProps {
+  durationMin: number;
+  resetKey: string;
+  pauseSignal: number;
+}
+
+const MockExamTimerInner: React.FC<MockExamTimerProps> = ({
+  durationMin,
+  resetKey,
+  pauseSignal,
+}) => {
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  useEffect(() => {
+    setTimerRunning(false);
+    setElapsedSeconds(0);
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (pauseSignal > 0) {
+      setTimerRunning(false);
+    }
+  }, [pauseSignal]);
+
+  useEffect(() => {
+    if (!timerRunning) return;
+    const id = window.setInterval(() => {
+      setElapsedSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [timerRunning]);
+
+  return (
+    <div className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-xs font-mono tabular-nums">
+      <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+      <span className="text-[var(--text-primary)] font-semibold">
+        {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:
+        {String(elapsedSeconds % 60).padStart(2, '0')}
+      </span>
+      <span className="text-[11px] text-[var(--text-muted)]">/{durationMin}m</span>
+      <button
+        type="button"
+        onClick={() => setTimerRunning((r) => !r)}
+        aria-label={timerRunning ? '暂停计时' : '开始计时'}
+        className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--accent-text)]"
+      >
+        {timerRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+      </button>
+      {elapsedSeconds > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            setTimerRunning(false);
+            setElapsedSeconds(0);
+          }}
+          aria-label="重置计时"
+          className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+        >
+          <RotateCcw className="w-3 h-3" />
+        </button>
+      )}
+    </div>
+  );
+};
+
+const MockExamTimer = React.memo(MockExamTimerInner);
+MockExamTimer.displayName = 'MockExamTimer';
+
 export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   token,
   config,
@@ -225,6 +294,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [pastExamYearsInput, setPastExamYearsInput] = useState('');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
   const [deletingExam, setDeletingExam] = useState(false);
+  const [confirmDeleteCurrent, setConfirmDeleteCurrent] = useState(false);
   const [genError, setGenError] = useState('');
 
   // Inline Exam Title Editing States
@@ -253,27 +323,17 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [markNotice, setMarkNotice] = useState('');
   const [markError, setMarkError] = useState('');
 
-  // Mock-exam timer & instant objective MCQ self-check
-  const [timerRunning, setTimerRunning] = useState(false);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  // Instant objective MCQ self-check & signal to pause isolated mock-exam timer
+  const [timerPauseSignal, setTimerPauseSignal] = useState(0);
   const [mcqChecked, setMcqChecked] = useState(false);
 
   useEffect(() => {
     setEditingTitle(false);
     setTitleDraft(activeExam?.title || '');
     setTitleError('');
-    setTimerRunning(false);
-    setElapsedSeconds(0);
+    setConfirmDeleteCurrent(false);
     setMcqChecked(false);
   }, [activeExam?.id, activeExam?.title]);
-
-  useEffect(() => {
-    if (!timerRunning) return;
-    const id = window.setInterval(() => {
-      setElapsedSeconds((s) => s + 1);
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [timerRunning]);
 
   useEffect(() => {
     setBatchSelectedExamIds((prev) => prev.filter((id) => exams.some((e) => e.id === id)));
@@ -509,6 +569,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     setDeletingExam(true);
     try {
       await onDeleteExam(examId);
+      setConfirmDeleteCurrent(false);
     } finally {
       setDeletingExam(false);
     }
@@ -1081,10 +1142,10 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               type="button"
                               onClick={() => handleCountChange(spec.key, val - 1, spec.max)}
                               disabled={val <= 0}
-                              className="w-7 h-7 flex items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
                               aria-label={`减少${spec.label}`}
                             >
-                              <Minus className="w-3 h-3" />
+                              <Minus className="w-3.5 h-3.5" />
                             </button>
                             <input
                               type="number"
@@ -1094,16 +1155,16 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               onChange={(e) =>
                                 handleCountChange(spec.key, Number(e.target.value), spec.max)
                               }
-                              className="w-12 py-1 text-center text-xs font-mono tabular-nums academic-input rounded-lg"
+                              className="w-12 min-h-[40px] py-1 text-center text-xs font-mono tabular-nums academic-input rounded-lg"
                             />
                             <button
                               type="button"
                               onClick={() => handleCountChange(spec.key, val + 1, spec.max)}
                               disabled={val >= spec.max}
-                              className="w-7 h-7 flex items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
+                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
                               aria-label={`增加${spec.label}`}
                             >
-                              <Plus className="w-3 h-3" />
+                              <Plus className="w-3.5 h-3.5" />
                             </button>
                             <span className="text-xs text-[var(--text-muted)] w-5 text-right">
                               {spec.unit}
@@ -1329,13 +1390,14 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               </select>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+            <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 self-end sm:self-auto">
               {exams.length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     setBatchManageOpen((v) => !v);
                     setConfirmBatchDelete(false);
+                    setConfirmDeleteCurrent(false);
                     setBatchError('');
                   }}
                   className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
@@ -1349,22 +1411,46 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                 </button>
               )}
 
-              {activeExam && (
-                <button
-                  type="button"
-                  disabled={deletingExam}
-                  onClick={() => handleDeleteCurrentExam(activeExam.id)}
-                  title="删除当前试卷"
-                  className="min-h-[42px] min-w-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors shrink-0"
-                >
-                  {deletingExam ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <Trash2 className="w-4 h-4" />
-                  )}
-                  <span className="sm:hidden">删除试卷</span>
-                </button>
-              )}
+              {activeExam &&
+                (confirmDeleteCurrent ? (
+                  <div className="min-h-[42px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-red-500/35 bg-red-500/10 shrink-0">
+                    <span className="text-xs font-medium text-red-700 dark:text-red-300 whitespace-nowrap">
+                      确认删除？
+                    </span>
+                    <button
+                      type="button"
+                      disabled={deletingExam}
+                      onClick={() => void handleDeleteCurrentExam(activeExam.id)}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      {deletingExam && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      确认
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingExam}
+                      onClick={() => setConfirmDeleteCurrent(false)}
+                      className="min-h-[32px] px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={deletingExam}
+                    onClick={() => setConfirmDeleteCurrent(true)}
+                    title="删除当前试卷"
+                    className="min-h-[42px] min-w-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 rounded-xl border border-[var(--border-subtle)] hover:border-red-500/35 hover:bg-red-500/10 disabled:opacity-50 transition-colors shrink-0"
+                  >
+                    {deletingExam ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-4 h-4" />
+                    )}
+                    <span className="sm:hidden">删除试卷</span>
+                  </button>
+                ))}
             </div>
           </div>
 
@@ -1570,37 +1656,11 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
               {/* Mock Exam Timer + Instant Objective Self-Check */}
               <div className="col-span-2 sm:col-span-1 flex flex-wrap items-center gap-1.5 sm:ml-auto">
-                <div className="min-h-[42px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-xs font-mono tabular-nums">
-                  <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-                  <span className="text-[var(--text-primary)] font-semibold">
-                    {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:
-                    {String(elapsedSeconds % 60).padStart(2, '0')}
-                  </span>
-                  <span className="text-[11px] text-[var(--text-muted)]">
-                    /{activeExam.duration_min}m
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setTimerRunning((r) => !r)}
-                    aria-label={timerRunning ? '暂停计时' : '开始计时'}
-                    className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--accent-text)]"
-                  >
-                    {timerRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                  </button>
-                  {elapsedSeconds > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTimerRunning(false);
-                        setElapsedSeconds(0);
-                      }}
-                      aria-label="重置计时"
-                      className="p-1 rounded-md hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
+                <MockExamTimer
+                  durationMin={activeExam.duration_min}
+                  resetKey={`${activeExam.id}::${activeExam.title}`}
+                  pauseSignal={timerPauseSignal}
+                />
 
                 {mcqEvalSummary.totalObjective > 0 && (
                   <button
@@ -1608,7 +1668,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                     disabled={mcqEvalSummary.answeredCount === 0}
                     onClick={() => {
                       setMcqChecked((v) => !v);
-                      setTimerRunning(false);
+                      setTimerPauseSignal((n) => n + 1);
                     }}
                     className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-45 ${
                       mcqChecked

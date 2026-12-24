@@ -78,7 +78,7 @@ html[data-theme="dark"] {
   }
 
   body {
-    font-family: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     line-height: 1.65;
@@ -87,7 +87,7 @@ html[data-theme="dark"] {
   }
 
   code, pre, .font-mono {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   }
 
   select, input, textarea {

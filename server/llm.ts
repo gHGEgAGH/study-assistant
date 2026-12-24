@@ -5,7 +5,7 @@ export type ProviderChoice = 'auto' | 'gemini' | 'openai_compatible';
 function getGeminiClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('未检测到有效的 GEMINI_API_KEY，请在 Settings -> Secrets 中配置。');
+    throw new Error('未检测到有效的 GEMINI_API_KEY，请在服务端环境变量配置中设置。');
   }
   return new GoogleGenAI({
     apiKey,
@@ -74,12 +74,263 @@ function isIdentChar(ch: string): boolean {
 }
 
 /**
+ * Common LaTeX control words whose single-backslash form inside an LLM-generated JSON string
+ * would either fail JSON.parse (e.g. \alpha, \sqrt) or be silently consumed as JSON control
+ * escapes (\b, \f, \n, \r, \t — e.g. \beta, \frac, \nabla, \rho, \theta, \times).
+ */
+const COMMON_LATEX_COMMANDS = new Set<string>([
+  // High-priority commands starting with JSON escape letters (b, f, n, r, t)
+  'beta',
+  'binom',
+  'begin',
+  'bar',
+  'bf',
+  'bm',
+  'big',
+  'bigg',
+  'bmod',
+  'bot',
+  'boxed',
+  'boldsymbol',
+  'bullet',
+  'bigcup',
+  'bigcap',
+  'backslash',
+  'frac',
+  'forall',
+  'flat',
+  'frown',
+  'nabla',
+  'neq',
+  'nu',
+  'neg',
+  'notin',
+  'not',
+  'nleq',
+  'ngeq',
+  'nmid',
+  'nparallel',
+  'rho',
+  'right',
+  'rightarrow',
+  'rfloor',
+  'rceil',
+  'rangle',
+  'rm',
+  'ref',
+  'theta',
+  'times',
+  'tau',
+  'tan',
+  'tanh',
+  'text',
+  'textbf',
+  'textit',
+  'textrm',
+  'texttt',
+  'tilde',
+  'tfrac',
+  'triangle',
+  'therefore',
+  'top',
+  'to',
+  // Common math / CS LaTeX commands starting with other letters
+  'sqrt',
+  'left',
+  'cdot',
+  'cdots',
+  'ldots',
+  'vdots',
+  'ddots',
+  'infty',
+  'alpha',
+  'gamma',
+  'delta',
+  'epsilon',
+  'varepsilon',
+  'zeta',
+  'eta',
+  'iota',
+  'kappa',
+  'lambda',
+  'mu',
+  'xi',
+  'pi',
+  'sigma',
+  'upsilon',
+  'phi',
+  'varphi',
+  'chi',
+  'psi',
+  'omega',
+  'Gamma',
+  'Delta',
+  'Theta',
+  'Lambda',
+  'Xi',
+  'Pi',
+  'Sigma',
+  'Phi',
+  'Psi',
+  'Omega',
+  'Rightarrow',
+  'Leftarrow',
+  'Leftrightarrow',
+  'leftarrow',
+  'leftrightarrow',
+  'mapsto',
+  'implies',
+  'iff',
+  'le',
+  'leq',
+  'ge',
+  'geq',
+  'approx',
+  'equiv',
+  'sim',
+  'simeq',
+  'cong',
+  'propto',
+  'pm',
+  'mp',
+  'div',
+  'ast',
+  'star',
+  'circ',
+  'oplus',
+  'otimes',
+  'sum',
+  'int',
+  'iint',
+  'iiint',
+  'oint',
+  'prod',
+  'lim',
+  'limsup',
+  'liminf',
+  'sup',
+  'inf',
+  'max',
+  'min',
+  'arg',
+  'det',
+  'dim',
+  'gcd',
+  'exp',
+  'ln',
+  'log',
+  'sin',
+  'cos',
+  'cot',
+  'sec',
+  'csc',
+  'arcsin',
+  'arccos',
+  'arctan',
+  'sinh',
+  'cosh',
+  'partial',
+  'exists',
+  'emptyset',
+  'varnothing',
+  'in',
+  'subset',
+  'subseteq',
+  'supset',
+  'supseteq',
+  'cup',
+  'cap',
+  'setminus',
+  'land',
+  'lor',
+  'lnot',
+  'vec',
+  'hat',
+  'widehat',
+  'check',
+  'acute',
+  'grave',
+  'dot',
+  'ddot',
+  'overline',
+  'underline',
+  'overbrace',
+  'underbrace',
+  'overset',
+  'underset',
+  'mathrm',
+  'mathbf',
+  'mathit',
+  'mathcal',
+  'mathbb',
+  'mathfrak',
+  'mathsf',
+  'mathtt',
+  'operatorname',
+  'dfrac',
+  'cfrac',
+  'choose',
+  'end',
+  'quad',
+  'qquad',
+  'hline',
+  'vline',
+  'mid',
+  'parallel',
+  'perp',
+  'angle',
+  'degree',
+  'prime',
+  'lfloor',
+  'lceil',
+  'langle',
+  'lvert',
+  'rvert',
+  'lVert',
+  'rVert',
+  'Vert',
+  'matrix',
+  'pmatrix',
+  'bmatrix',
+  'vmatrix',
+  'Vmatrix',
+  'cases',
+  'aligned',
+  'align',
+  'array',
+]);
+
+/**
+ * Detects whether `input[backslashIndex]` starts an unescaped single-backslash LaTeX control word
+ * (using TeX control-word tokenization: `\` followed by the maximal ASCII letter sequence `[a-zA-Z]+`).
+ *
+ * By matching the full letter sequence against `COMMON_LATEX_COMMANDS`, genuine JSON escapes such as
+ * `\n中文`, `\nThe`, `\nreturn`, `\tcol`, `\r\n`, `\"`, `\\`, `\/`, `\uXXXX` are preserved intact,
+ * while single-backslash LaTeX commands like `\frac{1}{2}`, `\theta `, `\times `, `\beta$`, `\nabla f`
+ * are recognized and doubled to `\\frac`, `\\theta`, etc. before `JSON.parse` can corrupt them.
+ */
+function matchUnescapedLatexCommand(input: string, backslashIndex: number): string | null {
+  const len = input.length;
+  let j = backslashIndex + 1;
+  while (j < len) {
+    const code = input.charCodeAt(j);
+    const isAsciiLetter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+    if (!isAsciiLetter) break;
+    j += 1;
+  }
+  if (j <= backslashIndex + 1) return null;
+  const cmd = input.slice(backslashIndex + 1, j);
+  return COMMON_LATEX_COMMANDS.has(cmd) ? cmd : null;
+}
+
+/**
  * Sanitizes common LLM JSON deviations without altering valid JSON strings:
  * - Strips // and /* *\/ comments outside strings
  * - Converts single-quoted strings outside double-quoted strings to "..."
  * - Quotes unquoted JS object keys ({ title: ... })
  * - Removes trailing commas before } or ]
- * - Escapes raw control characters and invalid backslash escapes (e.g. LaTeX \alpha, \underline) inside strings
+ * - Escapes raw control characters, single-backslash LaTeX commands (including \frac, \theta, \beta, \nabla, \rho),
+ *   and invalid backslash escapes inside strings while preserving valid JSON escapes
  */
 function sanitizeJsonCandidate(input: string): string {
   const out: string[] = [];
@@ -89,7 +340,7 @@ function sanitizeJsonCandidate(input: string): string {
   while (i < len) {
     const ch = input[i];
 
-    // 1. Double-quoted string literal: preserve content while fixing raw control chars & invalid escapes
+    // 1. Double-quoted string literal: preserve content while fixing raw control chars & LaTeX/invalid escapes
     if (ch === '"') {
       out.push('"');
       i += 1;
@@ -97,7 +348,10 @@ function sanitizeJsonCandidate(input: string): string {
         const c = input[i];
         if (c === '\\') {
           const next = i + 1 < len ? input[i + 1] : '';
-          if (next === 'u') {
+          if (next === '\\' || next === '"' || next === '/') {
+            out.push('\\', next);
+            i += 2;
+          } else if (next === 'u') {
             const hex = input.slice(i + 2, i + 6);
             if (/^[0-9a-fA-F]{4}$/.test(hex)) {
               out.push('\\u', hex);
@@ -107,16 +361,22 @@ function sanitizeJsonCandidate(input: string): string {
               out.push('\\\\u');
               i += 2;
             }
-          } else if (next && '"\\/bfnrt'.includes(next)) {
-            out.push('\\', next);
-            i += 2;
-          } else if (next) {
-            // e.g. LaTeX \alpha, \sum, \left, \{ -> \\alpha, \\sum, ...
-            out.push('\\\\', next);
-            i += 2;
           } else {
-            out.push('\\\\');
-            i += 1;
+            const latexCmd = matchUnescapedLatexCommand(input, i);
+            if (latexCmd) {
+              out.push('\\\\', latexCmd);
+              i += 1 + latexCmd.length;
+            } else if (next && 'bfnrt'.includes(next)) {
+              out.push('\\', next);
+              i += 2;
+            } else if (next) {
+              // e.g. LaTeX \alpha, \sum, \left, \{ -> \\alpha, \\sum, ...
+              out.push('\\\\', next);
+              i += 2;
+            } else {
+              out.push('\\\\');
+              i += 1;
+            }
           }
           continue;
         }
@@ -164,6 +424,9 @@ function sanitizeJsonCandidate(input: string): string {
           } else if (next === '"') {
             out.push('\\"');
             i += 2;
+          } else if (next === '\\' || next === '/') {
+            out.push('\\', next);
+            i += 2;
           } else if (next === 'u') {
             const hex = input.slice(i + 2, i + 6);
             if (/^[0-9a-fA-F]{4}$/.test(hex)) {
@@ -173,15 +436,21 @@ function sanitizeJsonCandidate(input: string): string {
               out.push('\\\\u');
               i += 2;
             }
-          } else if (next && '\\/bfnrt'.includes(next)) {
-            out.push('\\', next);
-            i += 2;
-          } else if (next) {
-            out.push('\\\\', next);
-            i += 2;
           } else {
-            out.push('\\\\');
-            i += 1;
+            const latexCmd = matchUnescapedLatexCommand(input, i);
+            if (latexCmd) {
+              out.push('\\\\', latexCmd);
+              i += 1 + latexCmd.length;
+            } else if (next && 'bfnrt'.includes(next)) {
+              out.push('\\', next);
+              i += 2;
+            } else if (next) {
+              out.push('\\\\', next);
+              i += 2;
+            } else {
+              out.push('\\\\');
+              i += 1;
+            }
           }
           continue;
         }
@@ -331,11 +600,11 @@ function extractBalancedJsonSpans(text: string): string[] {
 }
 
 function tryParseJsonCandidate<T>(candidate: string): { ok: true; value: T } | { ok: false } {
-  const attempts = [candidate];
   const sanitized = sanitizeJsonCandidate(candidate);
-  if (sanitized !== candidate) {
-    attempts.push(sanitized);
-  }
+  // Try sanitized first so single-backslash LaTeX escapes starting with b/f/n/r/t
+  // (e.g. \frac, \theta, \times, \beta, \nabla) are repaired instead of being silently
+  // parsed into control characters by raw JSON.parse.
+  const attempts = sanitized !== candidate ? [sanitized, candidate] : [candidate];
 
   for (const attempt of attempts) {
     try {
@@ -343,10 +612,17 @@ function tryParseJsonCandidate<T>(candidate: string): { ok: true; value: T } | {
       if (typeof parsed === 'string') {
         const inner = parsed.trim();
         if (inner.startsWith('{') || inner.startsWith('[')) {
-          try {
-            return { ok: true, value: JSON.parse(inner) as T };
-          } catch {
-            // fall through
+          const innerSanitized = sanitizeJsonCandidate(inner);
+          const innerAttempts = innerSanitized !== inner ? [innerSanitized, inner] : [inner];
+          for (const innerAttempt of innerAttempts) {
+            try {
+              const innerParsed = JSON.parse(innerAttempt) as unknown;
+              if (innerParsed !== null && typeof innerParsed === 'object') {
+                return { ok: true, value: innerParsed as T };
+              }
+            } catch {
+              // try next inner attempt
+            }
           }
         }
       }
@@ -406,6 +682,24 @@ export function parseJsonSafely<T>(raw: string): T {
   return JSON.parse(sanitizeJsonCandidate(fenceStripped)) as T;
 }
 
+const DEFAULT_LLM_TIMEOUT_MS = 90_000;
+
+function getLlmTimeoutMs(): number {
+  const raw = (process.env.LLM_TIMEOUT_MS || '').trim();
+  if (!raw) return DEFAULT_LLM_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1000) return DEFAULT_LLM_TIMEOUT_MS;
+  return Math.min(600_000, Math.round(parsed));
+}
+
+function isTimeoutError(err: unknown): boolean {
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return true;
+  }
+  const msg = getErrorText(err).toLowerCase();
+  return msg.includes('timed out') || msg.includes('timeout') || msg.includes('aborted due to timeout');
+}
+
 async function callOpenAICompatible(params: {
   baseUrl: string;
   apiKey: string;
@@ -418,8 +712,11 @@ async function callOpenAICompatible(params: {
   const url = cleanBase.endsWith('/chat/completions')
     ? cleanBase
     : `${cleanBase}/chat/completions`;
+  const timeoutMs = getLlmTimeoutMs();
+  const retryDelays = [1000, 2000];
+  let useResponseFormat = Boolean(params.jsonMode);
 
-  const sendRequest = async (useResponseFormat: boolean) => {
+  const sendRequest = async (withResponseFormat: boolean) => {
     const body: Record<string, unknown> = {
       model: params.model,
       messages: [
@@ -427,7 +724,7 @@ async function callOpenAICompatible(params: {
         { role: 'user', content: params.userContent },
       ],
     };
-    if (useResponseFormat) {
+    if (withResponseFormat) {
       body.response_format = { type: 'json_object' };
     }
 
@@ -438,48 +735,123 @@ async function callOpenAICompatible(params: {
         Authorization: `Bearer ${params.apiKey}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   };
 
-  let resp = await sendRequest(Boolean(params.jsonMode));
-  if (!resp.ok && params.jsonMode && resp.status === 400) {
-    const firstErr = await resp.text().catch(() => '');
-    if (firstErr.toLowerCase().includes('response_format')) {
-      resp = await sendRequest(false);
-    } else {
-      throw new Error(`第三方模型接口调用失败 (${resp.status}): ${firstErr.slice(0, 300)}`);
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    let resp: Response;
+    try {
+      resp = await sendRequest(useResponseFormat);
+    } catch (err) {
+      if (attempt < retryDelays.length) {
+        console.warn(
+          `[OpenAI-Compatible] Request error (attempt ${attempt + 1}/${retryDelays.length + 1}), retrying in ${retryDelays[attempt]}ms:`,
+          getErrorText(err).slice(0, 200)
+        );
+        await sleep(retryDelays[attempt]);
+        continue;
+      }
+      if (isTimeoutError(err)) {
+        throw new Error(
+          `第三方模型接口请求超时（>${Math.round(timeoutMs / 1000)}s），请稍后重试。`
+        );
+      }
+      throw err instanceof Error ? err : new Error(`第三方模型网络请求失败: ${getErrorText(err)}`);
     }
-  }
 
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    const hint =
-      resp.status === 404
-        ? '（提示：请检查 Secrets 中的 LLM_BASE_URL 格式是否为 https://api.deepseek.com/v1，以及 LLM_TEXT_MODEL 是否为有效的 deepseek-chat / deepseek-reasoner）'
-        : '';
-    throw new Error(`第三方模型接口调用失败 (${resp.status})${hint}: ${errText.slice(0, 300)}`);
-  }
+    if (!resp.ok && useResponseFormat && resp.status === 400) {
+      const firstErr = await resp.text().catch(() => '');
+      if (firstErr.toLowerCase().includes('response_format')) {
+        useResponseFormat = false;
+        try {
+          resp = await sendRequest(false);
+        } catch (err) {
+          if (attempt < retryDelays.length) {
+            console.warn(
+              `[OpenAI-Compatible] Request error after response_format fallback (attempt ${attempt + 1}/${retryDelays.length + 1}), retrying in ${retryDelays[attempt]}ms:`,
+              getErrorText(err).slice(0, 200)
+            );
+            await sleep(retryDelays[attempt]);
+            continue;
+          }
+          if (isTimeoutError(err)) {
+            throw new Error(
+              `第三方模型接口请求超时（>${Math.round(timeoutMs / 1000)}s），请稍后重试。`
+            );
+          }
+          throw err instanceof Error ? err : new Error(`第三方模型网络请求失败: ${getErrorText(err)}`);
+        }
+      } else {
+        throw new Error(`第三方模型接口调用失败 (${resp.status}): ${firstErr.slice(0, 300)}`);
+      }
+    }
 
-  const data = (await resp.json()) as {
-    choices?: Array<{
-      message?: {
-        content?: string | Array<{ type?: string; text?: string }>;
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      const isRetryableStatus = resp.status === 429 || resp.status >= 500;
+      if (isRetryableStatus && attempt < retryDelays.length) {
+        console.warn(
+          `[OpenAI-Compatible] HTTP ${resp.status} (attempt ${attempt + 1}/${retryDelays.length + 1}), retrying in ${retryDelays[attempt]}ms`
+        );
+        await sleep(retryDelays[attempt]);
+        continue;
+      }
+      const hint =
+        resp.status === 404
+          ? '（提示：请检查服务端环境变量配置中的 LLM_BASE_URL 格式是否为 https://api.deepseek.com/v1，以及 LLM_TEXT_MODEL 是否为有效的 deepseek-chat / deepseek-reasoner）'
+          : '';
+      throw new Error(`第三方模型接口调用失败 (${resp.status})${hint}: ${errText.slice(0, 300)}`);
+    }
+
+    let data: {
+      choices?: Array<{
+        message?: {
+          content?: string | Array<{ type?: string; text?: string }>;
+        };
+      }>;
+    };
+    try {
+      data = (await resp.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string | Array<{ type?: string; text?: string }>;
+          };
+        }>;
       };
-    }>;
-  };
-  const rawContent = data.choices?.[0]?.message?.content;
-  let text = '';
-  if (typeof rawContent === 'string') {
-    text = rawContent;
-  } else if (Array.isArray(rawContent)) {
-    text = rawContent
-      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
-      .join('\n');
+    } catch (err) {
+      if (attempt < retryDelays.length) {
+        console.warn(
+          `[OpenAI-Compatible] Response read/parse error (attempt ${attempt + 1}/${retryDelays.length + 1}), retrying in ${retryDelays[attempt]}ms:`,
+          getErrorText(err).slice(0, 200)
+        );
+        await sleep(retryDelays[attempt]);
+        continue;
+      }
+      if (isTimeoutError(err)) {
+        throw new Error(
+          `第三方模型接口响应读取超时（>${Math.round(timeoutMs / 1000)}s），请稍后重试。`
+        );
+      }
+      throw err instanceof Error ? err : new Error(`第三方模型响应解析失败: ${getErrorText(err)}`);
+    }
+
+    const rawContent = data.choices?.[0]?.message?.content;
+    let text = '';
+    if (typeof rawContent === 'string') {
+      text = rawContent;
+    } else if (Array.isArray(rawContent)) {
+      text = rawContent
+        .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+        .join('\n');
+    }
+    if (!text.trim()) {
+      throw new Error('第三方模型未返回有效内容');
+    }
+    return text;
   }
-  if (!text.trim()) {
-    throw new Error('第三方模型未返回有效内容');
-  }
-  return text;
+
+  throw new Error('第三方模型接口调用失败：已达到最大重试次数');
 }
 
 async function callOpenAICompatibleVision(params: {
@@ -495,6 +867,7 @@ async function callOpenAICompatibleVision(params: {
   const url = cleanBase.endsWith('/chat/completions')
     ? cleanBase
     : `${cleanBase}/chat/completions`;
+  const timeoutMs = getLlmTimeoutMs();
 
   const userParts: Array<
     | { type: 'text'; text: string }
@@ -529,6 +902,7 @@ async function callOpenAICompatibleVision(params: {
         Authorization: `Bearer ${params.apiKey}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   };
 
@@ -569,8 +943,57 @@ async function callOpenAICompatibleVision(params: {
   return text.trim();
 }
 
-const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
-const FALLBACK_GEMINI_MODELS = ['gemini-3.5-flash-lite'];
+const DEFAULT_PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_FALLBACK_GEMINI_MODELS = ['gemini-3.5-flash-lite'];
+const DEFAULT_AUDIO_GEMINI_MODEL = 'gemini-3.5-transcribe';
+
+function getPrimaryGeminiModel(): string {
+  return (process.env.GEMINI_PRIMARY_MODEL || '').trim() || DEFAULT_PRIMARY_GEMINI_MODEL;
+}
+
+function getFallbackGeminiModels(): string[] {
+  const raw = (process.env.GEMINI_FALLBACK_MODELS || '').trim();
+  if (!raw) return [...DEFAULT_FALLBACK_GEMINI_MODELS];
+  const parsed = raw
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return parsed.length > 0 ? parsed : [...DEFAULT_FALLBACK_GEMINI_MODELS];
+}
+
+function getAudioGeminiModel(): string {
+  return (process.env.GEMINI_AUDIO_MODEL || '').trim() || DEFAULT_AUDIO_GEMINI_MODEL;
+}
+
+function getGeminiModelChain(preferredModels?: string[]): string[] {
+  const rawList = preferredModels ?? [getPrimaryGeminiModel(), ...getFallbackGeminiModels()];
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const m of rawList) {
+    const trimmed = m.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      unique.push(trimmed);
+    }
+  }
+  return unique.length > 0 ? unique : [DEFAULT_PRIMARY_GEMINI_MODEL, ...DEFAULT_FALLBACK_GEMINI_MODELS];
+}
+
+function getVisionGeminiModels(): string[] {
+  const visionOverride = (process.env.GEMINI_VISION_MODEL || '').trim();
+  if (visionOverride) {
+    return getGeminiModelChain([visionOverride, getPrimaryGeminiModel(), ...getFallbackGeminiModels()]);
+  }
+  return getGeminiModelChain();
+}
+
+function getAudioGeminiModels(): string[] {
+  return getGeminiModelChain([
+    getAudioGeminiModel(),
+    getPrimaryGeminiModel(),
+    ...getFallbackGeminiModels(),
+  ]);
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -586,7 +1009,25 @@ function getErrorText(err: unknown): string {
   }
 }
 
-export function isTransientModelError(err: unknown): boolean {
+export function isModelNotFoundError(err: unknown): boolean {
+  const msg = getErrorText(err).toLowerCase();
+  return (
+    /\b404\b/.test(msg) ||
+    msg.includes('not_found') ||
+    msg.includes('not found') ||
+    msg.includes('unsupported model') ||
+    msg.includes('model is not supported') ||
+    msg.includes('not supported for generatecontent') ||
+    msg.includes('does not exist') ||
+    msg.includes('no such model') ||
+    msg.includes('unknown model') ||
+    msg.includes('invalid model') ||
+    msg.includes('模型不存在')
+  );
+}
+
+function isRetryableTransientError(err: unknown): boolean {
+  if (isTimeoutError(err)) return true;
   const msg = getErrorText(err).toLowerCase();
   return (
     msg.includes('503') ||
@@ -601,8 +1042,14 @@ export function isTransientModelError(err: unknown): boolean {
     msg.includes('500') ||
     msg.includes('etimedout') ||
     msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('socket hang up') ||
     msg.includes('fetch failed')
   );
+}
+
+export function isTransientModelError(err: unknown): boolean {
+  return isRetryableTransientError(err) || isModelNotFoundError(err);
 }
 
 function formatGeminiError(err: unknown): Error {
@@ -621,13 +1068,14 @@ function formatGeminiError(err: unknown): Error {
 
 async function runGeminiWithRetry<T>(
   runner: (model: string) => Promise<T>,
-  models: string[] = [PRIMARY_GEMINI_MODEL, ...FALLBACK_GEMINI_MODELS]
+  models: string[] = getGeminiModelChain()
 ): Promise<{ result: T; usedModel: string }> {
+  const modelChain = getGeminiModelChain(models);
   let lastErr: unknown;
   const retryDelays = [1200, 2800];
 
-  for (let mIdx = 0; mIdx < models.length; mIdx++) {
-    const model = models[mIdx];
+  for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
+    const model = modelChain[mIdx];
     const maxAttempts = mIdx === 0 ? 3 : 2;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -636,12 +1084,28 @@ async function runGeminiWithRetry<T>(
         return { result, usedModel: model };
       } catch (err) {
         lastErr = err;
+        // Model not found / 404 / unsupported: skip retrying the same invalid model and fall back immediately
+        if (isModelNotFoundError(err)) {
+          if (mIdx < modelChain.length - 1) {
+            console.warn(
+              `[Gemini] Model "${model}" unavailable/not found, falling back to "${modelChain[mIdx + 1]}":`,
+              getErrorText(err).slice(0, 200)
+            );
+            break;
+          }
+          throw formatGeminiError(err);
+        }
         if (!isTransientModelError(err)) {
           throw formatGeminiError(err);
         }
         if (attempt < maxAttempts - 1) {
           const jitter = Math.floor(Math.random() * 350);
           await sleep((retryDelays[attempt] || 3000) + jitter);
+        } else if (mIdx < modelChain.length - 1) {
+          console.warn(
+            `[Gemini] Model "${model}" failed after ${maxAttempts} attempts, falling back to "${modelChain[mIdx + 1]}":`,
+            getErrorText(err).slice(0, 200)
+          );
         }
       }
     }
@@ -782,7 +1246,7 @@ export async function generateWithVision(params: {
         return { text, usedProvider: `${model} (Vision)` };
       } catch (err) {
         lastErr = err;
-        if (isTransientModelError(err) && attempt < retryDelays.length) {
+        if (isRetryableTransientError(err) && attempt < retryDelays.length) {
           await sleep(retryDelays[attempt]);
           continue;
         }
@@ -803,6 +1267,7 @@ export async function generateWithVision(params: {
   }
 
   const ai = getGeminiClient();
+  const primaryGeminiModel = getPrimaryGeminiModel();
   const { result: text, usedModel } = await runGeminiWithRetry(async (model) => {
     const response = await ai.models.generateContent({
       model,
@@ -820,7 +1285,7 @@ export async function generateWithVision(params: {
       config: {
         systemInstruction: params.systemInstruction,
         ...(params.jsonMode ? { responseMimeType: 'application/json' } : {}),
-        ...(params.fastMode && model === PRIMARY_GEMINI_MODEL
+        ...(params.fastMode && model === primaryGeminiModel
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
       },
@@ -830,7 +1295,7 @@ export async function generateWithVision(params: {
       throw new Error('多模态视觉模型未返回有效识别内容');
     }
     return out;
-  });
+  }, getVisionGeminiModels());
 
   return { text, usedProvider: `${usedModel} (Vision)` };
 }
@@ -938,6 +1403,7 @@ async function callOpenAICompatibleAudio(params: {
     : `${cleanBase}/chat/completions`;
   const rootBase = cleanBase.replace(/\/chat\/completions$/, '');
   const audioFormat = resolveOpenAiAudioFormat(params.mimeType);
+  const timeoutMs = getLlmTimeoutMs();
 
   let chatStatus = 0;
   let chatErrMsg = '';
@@ -969,6 +1435,7 @@ async function callOpenAICompatibleAudio(params: {
           },
         ],
       }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     if (resp.ok) {
@@ -1022,6 +1489,7 @@ async function callOpenAICompatibleAudio(params: {
           Authorization: `Bearer ${params.apiKey}`,
         },
         body: form,
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       if (resp.ok) {
@@ -1129,7 +1597,7 @@ export async function transcribeAudio(params: {
               });
               return (response.text || '').trim();
             },
-            ['gemini-3.5-transcribe', PRIMARY_GEMINI_MODEL]
+            getAudioGeminiModels()
           );
           return { text, usedModel };
         } catch {
@@ -1159,7 +1627,7 @@ export async function transcribeAudio(params: {
       });
       return (response.text || '').trim();
     },
-    ['gemini-3.5-transcribe', PRIMARY_GEMINI_MODEL]
+    getAudioGeminiModels()
   );
 
   return { text, usedModel };

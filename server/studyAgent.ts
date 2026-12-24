@@ -1104,6 +1104,32 @@ export async function saveUserExamGoalConfig(
   return merged;
 }
 
+const POSTGREST_PAGE_SIZE = 1000;
+const STUDY_ANALYTICS_MAX_PAGES = 10; // 每表最多分页拉取 10,000 行
+
+async function fetchPaginatedRows<T>(
+  fetchPage: (from: number, to: number) => Promise<{ data: T[] | null; error: unknown }>,
+  options?: { pageSize?: number; maxPages?: number }
+): Promise<T[]> {
+  const pageSize = options?.pageSize ?? POSTGREST_PAGE_SIZE;
+  const maxPages = options?.maxPages ?? STUDY_ANALYTICS_MAX_PAGES;
+  const results: T[] = [];
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const from = page * pageSize;
+    const to = from + pageSize - 1;
+    const { data, error } = await fetchPage(from, to);
+    if (error) throw error;
+    const rows = data || [];
+    results.push(...rows);
+    if (rows.length < pageSize) {
+      break;
+    }
+  }
+
+  return results;
+}
+
 export async function buildUserDeterministicAnalytics(params: {
   userId: string;
   days?: number;
@@ -1116,44 +1142,78 @@ export async function buildUserDeterministicAnalytics(params: {
   const sinceLookback = addDaysIsoDate(today, -(lookbackDays - 1));
   const admin = getAdminSupabase();
 
+  type AnalyticsReviewAttemptRow = SchedulerAttemptInput & {
+    schedule_id?: string | null;
+    subject: string;
+    knowledge_point: string;
+  };
+  type RawStudyTaskRow = {
+    id: string;
+    subject: string;
+    status: string;
+    planned_minutes: number;
+    completed_minutes: number;
+    created_at: string;
+    study_plans?: { plan_date?: string } | Array<{ plan_date?: string }> | null;
+  };
+
   const [
-    sessRes,
-    schedRes,
-    attemptsRes,
-    tasksRes,
+    sessionsData,
+    schedulesData,
+    attemptsData,
+    rawTasksData,
     dailyRevRes,
     wrongRes,
     weakRes,
     repracticeExamsRes,
     goalConfig,
   ] = await Promise.all([
-    admin
-      .from('study_sessions')
-      .select('study_date, subject, activity_type, accumulated_seconds, status, focus_score')
-      .eq('user_id', userId)
-      .gte('study_date', sinceLookback)
-      .limit(1000),
-    admin
-      .from('review_schedule')
-      .select(
-        'id, subject, knowledge_point, source_title, source_type, status, due_date, step_index, repeat_error_count, understanding_score, application_score, stability_score, overall_mastery, mastery_label, schedule_epoch_at, created_at'
-      )
-      .eq('user_id', userId)
-      .limit(500),
-    admin
-      .from('review_attempts')
-      .select(
-        'id, schedule_id, subject, knowledge_point, attempt_kind, correction_of_attempt_id, practice_mode, outcome, rating, is_correct, objective_verified, objective_score, objective_max_score, study_date, answered_at, created_at'
-      )
-      .eq('user_id', userId)
-      .order('answered_at', { ascending: true })
-      .limit(1500),
-    admin
-      .from('study_tasks')
-      .select('id, subject, status, planned_minutes, completed_minutes, created_at, study_plans(plan_date)')
-      .eq('user_id', userId)
-      .gte('created_at', `${sinceLookback}T00:00:00Z`)
-      .limit(1000),
+    fetchPaginatedRows<AnalyticsSessionInput>(async (from, to) => {
+      const res = await admin
+        .from('study_sessions')
+        .select('study_date, subject, activity_type, accumulated_seconds, status, focus_score')
+        .eq('user_id', userId)
+        .gte('study_date', sinceLookback)
+        .order('study_date', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to);
+      return { data: res.data as AnalyticsSessionInput[] | null, error: res.error };
+    }),
+    fetchPaginatedRows<AnalyticsScheduleInput>(async (from, to) => {
+      const res = await admin
+        .from('review_schedule')
+        .select(
+          'id, subject, knowledge_point, source_title, source_type, status, due_date, step_index, repeat_error_count, understanding_score, application_score, stability_score, overall_mastery, mastery_label, schedule_epoch_at, created_at'
+        )
+        .eq('user_id', userId)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to);
+      return { data: res.data as AnalyticsScheduleInput[] | null, error: res.error };
+    }),
+    fetchPaginatedRows<AnalyticsReviewAttemptRow>(async (from, to) => {
+      const res = await admin
+        .from('review_attempts')
+        .select(
+          'id, schedule_id, subject, knowledge_point, attempt_kind, correction_of_attempt_id, practice_mode, outcome, rating, is_correct, objective_verified, objective_score, objective_max_score, study_date, answered_at, created_at'
+        )
+        .eq('user_id', userId)
+        .order('answered_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to);
+      return { data: res.data as AnalyticsReviewAttemptRow[] | null, error: res.error };
+    }),
+    fetchPaginatedRows<RawStudyTaskRow>(async (from, to) => {
+      const res = await admin
+        .from('study_tasks')
+        .select('id, subject, status, planned_minutes, completed_minutes, created_at, study_plans(plan_date)')
+        .eq('user_id', userId)
+        .gte('created_at', `${sinceLookback}T00:00:00Z`)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to);
+      return { data: res.data as RawStudyTaskRow[] | null, error: res.error };
+    }),
     admin
       .from('daily_reviews')
       .select('review_date, summary_text, blockers_text, ai_draft_json')
@@ -1179,15 +1239,11 @@ export async function buildUserDeterministicAnalytics(params: {
     params.goalConfig !== undefined ? Promise.resolve(params.goalConfig) : loadUserExamGoalConfig(userId),
   ]);
 
-  if (sessRes.error) throw sessRes.error;
-  if (schedRes.error) throw schedRes.error;
-  if (attemptsRes.error) throw attemptsRes.error;
-  if (tasksRes.error) throw tasksRes.error;
   if (dailyRevRes.error) throw dailyRevRes.error;
   if (wrongRes.error) throw wrongRes.error;
   if (weakRes.error) throw weakRes.error;
 
-  const normalizedTasks: AnalyticsTaskInput[] = (tasksRes.data || []).map((t) => {
+  const normalizedTasks: AnalyticsTaskInput[] = rawTasksData.map((t) => {
     const planObj = Array.isArray(t.study_plans) ? t.study_plans[0] : t.study_plans;
     return {
       id: t.id,
@@ -1217,7 +1273,7 @@ export async function buildUserDeterministicAnalytics(params: {
     string,
     { subject: string; knowledge_point: string; schedule_id: string | null }
   > = {};
-  for (const a of attemptsRes.data || []) {
+  for (const a of attemptsData) {
     attemptMetaById[a.id] = {
       subject: a.subject,
       knowledge_point: a.knowledge_point,
@@ -1228,9 +1284,9 @@ export async function buildUserDeterministicAnalytics(params: {
   return computeDeterministicStudyAnalytics({
     today,
     days,
-    sessions: (sessRes.data || []) as AnalyticsSessionInput[],
-    schedules: (schedRes.data || []) as AnalyticsScheduleInput[],
-    attempts: (attemptsRes.data || []) as SchedulerAttemptInput[],
+    sessions: sessionsData,
+    schedules: schedulesData,
+    attempts: attemptsData,
     attemptMetaById,
     tasks: normalizedTasks,
     dailyReviews: (dailyRevRes.data || []) as AnalyticsDailyReviewInput[],

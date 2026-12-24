@@ -1368,9 +1368,12 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                           </div>
                         )}
                         {showQuizAnswers && (
-                          <div className="mt-2 pt-3 border-t border-[var(--border-subtle)] space-y-1.5 text-xs">
-                            <div className="font-semibold text-emerald-600 dark:text-emerald-400">
-                              答案：<MathText content={q.answer} className="inline text-xs" />
+                          <div className="mt-2 pt-3 border-t border-[var(--border-subtle)] space-y-2 text-xs">
+                            <div className="space-y-1">
+                              <div className="font-semibold text-emerald-600 dark:text-emerald-400">
+                                参考答案：
+                              </div>
+                              <MathText content={q.answer} className="block text-xs font-medium" />
                             </div>
                             <MathText
                               content={q.analysis}

@@ -17,8 +17,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  computeBreakRemainingSeconds,
+  computeElapsedSeconds,
+  computeRemainingSeconds,
   formatCountdownClock,
   formatDurationClock,
+  useNowMs,
   type StudyTimerMode,
   type useStudySession,
 } from '../hooks/useStudySession';
@@ -85,6 +89,17 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
   const activeSession = studySession.session;
   const { timerPrefs, pomodoroState, activeSessionMode } = studySession;
   const isBreakActive = !activeSession && pomodoroState.phase !== 'idle';
+  const isClockTicking =
+    activeSession?.status === 'running' ||
+    (isBreakActive && pomodoroState.breakStatus === 'running');
+  const liveNowMs = useNowMs(isClockTicking);
+  const liveElapsedSeconds = computeElapsedSeconds(activeSession, liveNowMs);
+  const liveRemainingSeconds = computeRemainingSeconds(
+    activeSessionMode,
+    studySession.targetDurationSeconds,
+    liveElapsedSeconds
+  );
+  const liveBreakRemainingSeconds = computeBreakRemainingSeconds(pomodoroState, liveNowMs);
 
   // Sync note/focus score cleanly when session changes or refreshes
   useEffect(() => {
@@ -134,7 +149,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
           100,
           Math.max(
             0,
-            (studySession.elapsedSeconds / studySession.targetDurationSeconds) * 100
+            (liveElapsedSeconds / studySession.targetDurationSeconds) * 100
           )
         )
       : 0;
@@ -145,7 +160,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
           100,
           Math.max(
             0,
-            ((pomodoroState.breakDurationSeconds - pomodoroState.breakRemainingSeconds) /
+            ((pomodoroState.breakDurationSeconds - liveBreakRemainingSeconds) /
               pomodoroState.breakDurationSeconds) *
               100
           )
@@ -485,8 +500,8 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
 
             <div className="font-mono tabular-nums text-4xl sm:text-5xl font-bold tracking-tight text-[var(--text-primary)]">
               {activeSessionMode === 'stopwatch'
-                ? formatDurationClock(studySession.elapsedSeconds)
-                : formatCountdownClock(studySession.remainingSeconds)}
+                ? formatDurationClock(liveElapsedSeconds)
+                : formatCountdownClock(liveRemainingSeconds)}
             </div>
 
             {activeSessionMode !== 'stopwatch' && (
@@ -498,7 +513,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
                   />
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] font-mono tabular-nums">
-                  已专注 {formatCountdownClock(studySession.elapsedSeconds)} / 目标{' '}
+                  已专注 {formatCountdownClock(liveElapsedSeconds)} / 目标{' '}
                   {formatCountdownClock(studySession.targetDurationSeconds)}
                 </div>
               </div>
@@ -679,7 +694,7 @@ export const PomodoroTimer: React.FC<PomodoroTimerProps> = ({
             </div>
 
             <div className="font-mono tabular-nums text-4xl sm:text-5xl font-bold tracking-tight text-emerald-800 dark:text-emerald-200">
-              {formatCountdownClock(pomodoroState.breakRemainingSeconds)}
+              {formatCountdownClock(liveBreakRemainingSeconds)}
             </div>
 
             <div className="max-w-[240px] mx-auto space-y-1.5">

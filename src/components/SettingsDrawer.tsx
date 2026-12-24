@@ -336,7 +336,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
   const handleCopySchemaSql = async () => {
     try {
-      const res = await fetch('/api/schema-sql');
+      const res = await fetch('/api/schema-sql', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
       const sql = await res.text();
       await navigator.clipboard.writeText(sql);
       setCopiedSchemaSql(true);
@@ -491,7 +496,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     >
       <aside className="w-full max-w-md h-full bg-[var(--bg-surface)] border-l border-[var(--border-subtle)] shadow-2xl flex flex-col overflow-hidden">
         {/* Drawer Header */}
-        <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 pt-[calc(1rem+env(safe-area-inset-top))] pb-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2">
             <Sliders className="w-4 h-4 text-[var(--accent-text)]" />
             <h2 className="text-base font-semibold text-[var(--text-primary)]">
@@ -1146,22 +1151,22 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
           </section>
 
-          {/* Section 4: Standalone App (Zero-PWABuilder) + Custom App Icon */}
+          {/* Section 4: Standalone PWA App Entry & Custom App Icon */}
           <section className="space-y-3 pt-4 border-t border-[var(--border-subtle)]">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
                 <Smartphone className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                免打包独立 App 入口 & 应用图标
+                桌面独立窗口（PWA）与应用图标
               </h3>
               <PWAInstallButton />
             </div>
 
             <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] space-y-2 text-xs text-[var(--text-secondary)] leading-[1.7]">
               <p className="font-semibold text-[var(--text-primary)]">
-                不占用浏览器标签 · 一键独立窗口运行（免 PWABuilder 繁琐表单）：
+                浏览器一键添加到桌面 · 独立全屏窗口运行：
               </p>
               <p>
-                · <strong>Android / 电脑 Chrome / Edge</strong>：点击地址栏右侧「安装应用」或浏览器菜单「将此站点作为应用安装」，桌面直接生成独立图标，全屏无地址栏运行。
+                · <strong>Android / 电脑 Chrome / Edge</strong>：点击地址栏右侧「安装应用」或浏览器菜单「将此站点作为应用安装」，即可在桌面生成独立图标并以无地址栏窗口打开。
               </p>
               <p>
                 · <strong>iPhone / iPad Safari</strong>：点击底部{' '}
@@ -1171,7 +1176,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 ，独立卡片窗口打开且不占用 Safari 标签页。
               </p>
               <p className="text-[11px] text-[var(--text-muted)]">
-                仅当需要将应用分发给他人或上架商店时，才建议在本地通过轻量 WebView 壳或 Bubblewrap 一行命令封装 APK，日常学习直接使用系统原生的独立 PWA 窗口即可即时同步更新。
+                若当前通过 Android 原生客户端打开，界面更新会自动随云端生效，无需重复安装。
               </p>
             </div>
 
@@ -1395,7 +1400,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
         </div>
 
         {/* Footer: Account & Sign Out */}
-        <div className="px-5 py-4 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <div className="text-[11px] text-[var(--text-muted)]">当前账号（云端同步中）</div>
             <div className="text-xs font-medium text-[var(--text-primary)] truncate">

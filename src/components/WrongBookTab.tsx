@@ -1027,7 +1027,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
 
       {/* Mobile Sticky Action Bar when questions are selected (compact, <= 12% viewport height) */}
       {selectedIds.length > 0 && (
-        <div className="sm:hidden fixed bottom-3 inset-x-3 z-30 academic-card rounded-2xl px-3.5 py-2.5 shadow-xl flex items-center justify-between gap-2.5 border border-[var(--accent)]/35">
+        <div className="sm:hidden fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-4 inset-x-3 z-30 academic-card rounded-2xl px-3.5 py-2.5 shadow-xl flex items-center justify-between gap-2.5 border border-[var(--accent)]/35">
           <div className="text-xs font-medium text-[var(--text-primary)] truncate">
             已选 <span className="font-mono font-bold">{selectedIds.length}</span> 题
           </div>
@@ -1064,12 +1064,12 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       {/* Manual Wrong Question Entry Modal */}
       {showManualModal && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center px-4 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-[calc(0.75rem+env(safe-area-inset-bottom))] overflow-y-auto"
           role="dialog"
           aria-modal="true"
           aria-label="手动录入错题"
         >
-          <div className="academic-card rounded-2xl max-w-2xl w-full p-6 space-y-5 my-auto max-h-[92vh] overflow-y-auto">
+          <div className="academic-card rounded-2xl max-w-2xl w-full p-6 space-y-5 my-auto max-h-full overflow-y-auto">
             <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
               <div>
                 <h3 className="text-base font-semibold text-[var(--text-primary)]">

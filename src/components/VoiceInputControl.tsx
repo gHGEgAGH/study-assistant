@@ -563,8 +563,8 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
             status === 'listening'
               ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600 shadow-sm'
               : status === 'transcribing'
-              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+              : 'bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] border-[var(--border-subtle)]'
           }`}
         >
           {status === 'transcribing' ? (
@@ -582,9 +582,9 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
           ) : (
             <>
               {hasSpeechRecognition || hasMediaRecorder ? (
-                <Mic className="w-3.5 h-3.5 text-emerald-600" />
+                <Mic className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               ) : (
-                <MicOff className="w-3.5 h-3.5 text-slate-400" />
+                <MicOff className="w-3.5 h-3.5 text-[var(--text-muted)]" />
               )}
               {engine === 'record' ? '录音语音转写' : '语音输入题目'}
             </>
@@ -593,14 +593,14 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
 
         {/* Engine Switcher when both SpeechRecognition and MediaRecorder are available */}
         {hasSpeechRecognition && hasMediaRecorder && status === 'idle' && (
-          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
             <button
               type="button"
               onClick={() => switchEngine('speech')}
               className={`px-2 py-1 rounded-md font-medium cursor-pointer whitespace-nowrap transition-colors ${
                 engine === 'speech'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               实时听写
@@ -610,8 +610,8 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
               onClick={() => switchEngine('record')}
               className={`px-2 py-1 rounded-md font-medium cursor-pointer whitespace-nowrap transition-colors ${
                 engine === 'record'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-500 hover:text-slate-800'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
               录音云转写
@@ -623,7 +623,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
           <button
             type="button"
             onClick={handleCancelRecording}
-            className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-100 cursor-pointer whitespace-nowrap"
+            className="min-h-[36px] px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer whitespace-nowrap"
           >
             取消
           </button>
@@ -632,15 +632,15 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
 
       {/* Live Waveform & Status Feedback */}
       {status === 'listening' && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2.5 space-y-2">
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
-              <span className="text-xs font-medium text-rose-800 truncate">
+              <span className="text-xs font-medium text-rose-700 dark:text-rose-300 truncate">
                 {statusNote || '正在收音中...'}
               </span>
             </div>
-            <span className="text-xs font-mono font-semibold text-rose-700 shrink-0">
+            <span className="text-xs font-mono font-semibold text-rose-700 dark:text-rose-300 shrink-0">
               {formatDuration(elapsedSec)}
             </span>
           </div>
@@ -657,8 +657,8 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
           </div>
 
           {livePreview && (
-            <div className="text-xs text-slate-700 bg-white/80 rounded-lg px-2.5 py-1.5 border border-rose-100">
-              <span className="text-[11px] text-slate-400 mr-1.5">实时识别:</span>
+            <div className="text-xs text-[var(--text-primary)] bg-[var(--bg-surface)] rounded-lg px-2.5 py-1.5 border border-[var(--border-subtle)]">
+              <span className="text-[11px] text-[var(--text-muted)] mr-1.5">实时识别:</span>
               {livePreview}
             </div>
           )}
@@ -666,22 +666,22 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
       )}
 
       {status === 'transcribing' && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 flex items-center gap-2 text-xs text-emerald-800">
-          <Volume2 className="w-4 h-4 text-emerald-600 animate-pulse shrink-0" />
+        <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 animate-pulse shrink-0" />
           <span>{statusNote || '正在识别语音内容...'}</span>
         </div>
       )}
 
       {status === 'idle' && statusNote && !errorMsg && (
-        <p className="text-[11px] text-emerald-700">{statusNote}</p>
+        <p className="text-[11px] text-emerald-700 dark:text-emerald-400">{statusNote}</p>
       )}
 
       {errorMsg && (
         <div
           className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-2 ${
             textModelUnsupported
-              ? 'border-sky-500/30 bg-sky-500/8 text-[var(--text-primary)]'
-              : 'border-amber-200 bg-amber-50/80 text-amber-900'
+              ? 'border-sky-500/30 bg-sky-500/10 text-[var(--text-primary)]'
+              : 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
           }`}
         >
           <p className="font-medium leading-relaxed">{errorMsg}</p>
@@ -720,7 +720,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
                   setTextModelUnsupported(false);
                   void startMediaRecording();
                 }}
-                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Mic className="w-3 h-3" />
                 改用录音转写
@@ -735,7 +735,7 @@ export const VoiceInputControl: React.FC<VoiceInputControlProps> = ({
                   setTextModelUnsupported(false);
                   startSpeechRecognition();
                 }}
-                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
                 <Mic className="w-3 h-3" />
                 切到浏览器实时听写

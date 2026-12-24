@@ -16,6 +16,254 @@ interface ExternalProblemAnalysis {
   pitfall_note: string;
 }
 
+function createAbortError(message = '任务已被取消。'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal, message?: string): void {
+  if (signal?.aborted) {
+    throw createAbortError(message);
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal, message?: string): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(createAbortError(message));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      promise.catch(() => {});
+      reject(createAbortError(message));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(createAbortError(message));
+        } else {
+          resolve(value);
+        }
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+const ADVISOR_RAG_PAGE_SIZE = 1000;
+const ADVISOR_RAG_MAX_FILTERED_PAGES = 2; // SQL 侧过滤最多分页取 2000 条候选
+const ADVISOR_RAG_MAX_FULL_SCAN_ROWS = 3000;
+const ADVISOR_RAG_FALLBACK_WINDOWS = 4;
+const ADVISOR_SQL_STOP_WORDS = new Set([
+  '已知',
+  '求解',
+  '证明',
+  '计算',
+  '下列',
+  '以下',
+  '关于',
+  '其中',
+  '如图',
+  '所示',
+  '问题',
+  '题目',
+  '选项',
+  '答案',
+  '解析',
+  '错误',
+  '正确',
+  '满足',
+  '条件',
+  '使得',
+]);
+
+function sanitizePostgrestLikeTerm(raw: string): string {
+  return raw
+    .replace(/[,()*%"'\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
+function extractAdvisorSqlKeywords(text: string, maxTokens = 24): string[] {
+  const tokens = new Set<string>();
+  const englishMatches = text.match(/[A-Za-z][A-Za-z0-9_+-]{1,24}/g) || [];
+  for (const w of englishMatches) {
+    const lower = w.toLowerCase();
+    if (!ADVISOR_SQL_STOP_WORDS.has(lower)) {
+      tokens.add(lower);
+    }
+  }
+  const cjkMatches = text.match(/[\u4e00-\u9fa5]{2,8}/g) || [];
+  for (const phrase of cjkMatches) {
+    if (!ADVISOR_SQL_STOP_WORDS.has(phrase)) {
+      tokens.add(phrase);
+    }
+    if (phrase.length > 3) {
+      for (let i = 0; i <= phrase.length - 2; i += 1) {
+        const bigram = phrase.slice(i, i + 2);
+        if (!ADVISOR_SQL_STOP_WORDS.has(bigram)) {
+          tokens.add(bigram);
+        }
+      }
+    }
+  }
+  return Array.from(tokens).slice(0, maxTokens);
+}
+
+async function fetchAdvisorCandidateChunks(params: {
+  admin: ReturnType<typeof getAdminSupabase>;
+  userId: string;
+  subject: string;
+  problemText: string;
+  signal?: AbortSignal;
+}): Promise<ChunkRow[]> {
+  const { admin, userId, subject, problemText, signal } = params;
+  const candidateMap = new Map<string, ChunkRow>();
+
+  const appendRows = (rows: ChunkRow[] | null | undefined) => {
+    for (const row of rows || []) {
+      if (row?.id && !candidateMap.has(row.id)) {
+        candidateMap.set(row.id, row);
+      }
+    }
+  };
+
+  const buildScopedSelect = () =>
+    admin
+      .from('material_chunks')
+      .select('id, filename, unit_tag, chapter, content, keywords')
+      .eq('user_id', userId)
+      .eq('subject', subject);
+
+  // 1. SQL 侧按 keywords[] 数组重叠过滤，并按 material_id + chunk_index 确定性排序分页
+  const sqlKeywords = extractAdvisorSqlKeywords(problemText, 24);
+  if (sqlKeywords.length > 0) {
+    for (let page = 0; page < ADVISOR_RAG_MAX_FILTERED_PAGES; page += 1) {
+      throwIfAborted(signal, '难题剖析任务已被取消。');
+      const from = page * ADVISOR_RAG_PAGE_SIZE;
+      const to = from + ADVISOR_RAG_PAGE_SIZE - 1;
+      const { data, error } = await buildScopedSelect()
+        .overlaps('keywords', sqlKeywords)
+        .order('material_id', { ascending: true })
+        .order('chunk_index', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to);
+
+      if (error) {
+        console.warn('[advisorAgent] keywords SQL filter fallback:', error.message);
+        break;
+      }
+      const rows = (data || []) as ChunkRow[];
+      appendRows(rows);
+      if (rows.length < ADVISOR_RAG_PAGE_SIZE) {
+        break;
+      }
+    }
+  }
+
+  // 2. 若关键词命中较少，补充 SQL 侧 chapter / unit_tag 模糊过滤
+  if (candidateMap.size < 30 && sqlKeywords.length > 0) {
+    const chapterTerms = Array.from(
+      new Set(sqlKeywords.map(sanitizePostgrestLikeTerm).filter((t) => t.length >= 2))
+    ).slice(0, 6);
+
+    if (chapterTerms.length > 0) {
+      throwIfAborted(signal, '难题剖析任务已被取消。');
+      const orExpr = chapterTerms
+        .flatMap((term) => [`chapter.ilike.*${term}*`, `unit_tag.ilike.*${term}*`])
+        .join(',');
+      const { data, error } = await buildScopedSelect()
+        .or(orExpr)
+        .order('material_id', { ascending: true })
+        .order('chunk_index', { ascending: true })
+        .order('id', { ascending: true })
+        .range(0, ADVISOR_RAG_PAGE_SIZE - 1);
+
+      if (!error) {
+        appendRows(data as ChunkRow[] | null);
+      } else {
+        console.warn('[advisorAgent] chapter SQL filter fallback:', error.message);
+      }
+    }
+  }
+
+  // 3. 兜底有序分页扫描（兼容旧数据 keywords 为空或纯公式题干）：超大书库均匀分窗覆盖前中后章节
+  if (candidateMap.size < 30) {
+    throwIfAborted(signal, '难题剖析任务已被取消。');
+    const { count: totalCountRaw, error: countErr } = await admin
+      .from('material_chunks')
+      .select('id', { count: 'exact', head: true })
+      .eq('user_id', userId)
+      .eq('subject', subject);
+
+    if (!countErr && totalCountRaw === 0) {
+      return Array.from(candidateMap.values());
+    }
+    const totalCount = !countErr && typeof totalCountRaw === 'number' ? totalCountRaw : 0;
+
+    if (totalCount > ADVISOR_RAG_MAX_FULL_SCAN_ROWS) {
+      const maxStart = Math.max(0, totalCount - ADVISOR_RAG_PAGE_SIZE);
+      const offsets = Array.from(
+        new Set(
+          Array.from({ length: ADVISOR_RAG_FALLBACK_WINDOWS }, (_, idx) =>
+            Math.round((idx * maxStart) / Math.max(1, ADVISOR_RAG_FALLBACK_WINDOWS - 1))
+          )
+        )
+      );
+      for (const from of offsets) {
+        throwIfAborted(signal, '难题剖析任务已被取消。');
+        const to = from + ADVISOR_RAG_PAGE_SIZE - 1;
+        const { data, error } = await buildScopedSelect()
+          .order('material_id', { ascending: true })
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (error) {
+          console.warn('[advisorAgent] windowed chunk scan error:', error.message);
+          break;
+        }
+        appendRows(data as ChunkRow[] | null);
+      }
+    } else {
+      const maxPages = Math.max(
+        1,
+        Math.ceil(ADVISOR_RAG_MAX_FULL_SCAN_ROWS / ADVISOR_RAG_PAGE_SIZE)
+      );
+      for (let page = 0; page < maxPages; page += 1) {
+        throwIfAborted(signal, '难题剖析任务已被取消。');
+        const from = page * ADVISOR_RAG_PAGE_SIZE;
+        const to = from + ADVISOR_RAG_PAGE_SIZE - 1;
+        const { data, error } = await buildScopedSelect()
+          .order('material_id', { ascending: true })
+          .order('chunk_index', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+
+        if (error) {
+          console.warn('[advisorAgent] paginated chunk scan error:', error.message);
+          break;
+        }
+        const rows = (data || []) as ChunkRow[];
+        appendRows(rows);
+        if (rows.length < ADVISOR_RAG_PAGE_SIZE) {
+          break;
+        }
+      }
+    }
+  }
+
+  return Array.from(candidateMap.values());
+}
+
 export async function analyzeExternalProblemWorkflow(params: {
   userId: string;
   subject: string;
@@ -25,21 +273,28 @@ export async function analyzeExternalProblemWorkflow(params: {
   mimeType?: string;
   usePastExams?: boolean;
   providerChoice?: ProviderChoice;
+  signal?: AbortSignal;
 }) {
+  throwIfAborted(params.signal, '难题剖析任务已被取消。');
   const admin = getAdminSupabase();
   const subjectCfg = resolveSubjectConfig(params.subject, params.subjectConfigs);
   let combinedProblemText = (params.problemText || '').trim();
 
   // 1. If image screenshot uploaded, transcribe via Vision first (or analyze directly)
   if (params.imageBase64 && params.mimeType) {
-    const ocr = await generateWithVision({
-      systemInstruction:
-        '你是考研习题截图识别助手。请精确转录图片中的题目文字、数学公式（使用 LaTeX $...$）与代码/图表条件。',
-      prompt: `请完整转录这张考研【${params.subject}】习题截图内容：${combinedProblemText ? `\n用户附注：${combinedProblemText}` : ''}`,
-      base64Data: params.imageBase64,
-      mimeType: params.mimeType,
-      provider: params.providerChoice,
-    });
+    const ocr = await raceWithAbort(
+      generateWithVision({
+        systemInstruction:
+          '你是考研习题截图识别助手。请精确转录图片中的题目文字、数学公式（使用 LaTeX $...$）与代码/图表条件。',
+        prompt: `请完整转录这张考研【${params.subject}】习题截图内容：${combinedProblemText ? `\n用户附注：${combinedProblemText}` : ''}`,
+        base64Data: params.imageBase64,
+        mimeType: params.mimeType,
+        provider: params.providerChoice,
+      }),
+      params.signal,
+      '难题剖析任务已被取消。'
+    );
+    throwIfAborted(params.signal, '难题剖析任务已被取消。');
     combinedProblemText = combinedProblemText
       ? `${combinedProblemText}\n\n[题目截图识别内容]\n${ocr.text}`
       : ocr.text;
@@ -50,26 +305,33 @@ export async function analyzeExternalProblemWorkflow(params: {
   }
 
   // 2. Local RAG retrieval + Web search (+ optional past real exams) in parallel
-  const [{ data: chunkRows }, webRes, pastExamRes] = await Promise.all([
-    admin
-      .from('material_chunks')
-      .select('id, filename, unit_tag, chapter, content, keywords')
-      .eq('user_id', params.userId)
-      .eq('subject', params.subject)
-      .limit(300),
-    searchKaoyanRefs(params.subject, combinedProblemText.slice(0, 90), 'problem_analysis'),
-    params.usePastExams
-      ? admin
-          .from('past_exam_papers')
-          .select('exam_year, title, paper_content, answer_content')
-          .eq('user_id', params.userId)
-          .eq('subject', params.subject)
-          .order('exam_year', { ascending: false })
-          .limit(3)
-      : Promise.resolve({ data: null, error: null }),
-  ]);
+  throwIfAborted(params.signal, '难题剖析任务已被取消。');
+  const [chunkRows, webRes, pastExamRes] = await raceWithAbort(
+    Promise.all([
+      fetchAdvisorCandidateChunks({
+        admin,
+        userId: params.userId,
+        subject: params.subject,
+        problemText: combinedProblemText,
+        signal: params.signal,
+      }),
+      searchKaoyanRefs(params.subject, combinedProblemText.slice(0, 90), 'problem_analysis'),
+      params.usePastExams
+        ? admin
+            .from('past_exam_papers')
+            .select('exam_year, title, paper_content, answer_content')
+            .eq('user_id', params.userId)
+            .eq('subject', params.subject)
+            .order('exam_year', { ascending: false })
+            .limit(3)
+        : Promise.resolve({ data: null, error: null }),
+    ]),
+    params.signal,
+    '难题剖析任务已被取消。'
+  );
+  throwIfAborted(params.signal, '难题剖析任务已被取消。');
 
-  const filteredChunks = ((chunkRows || []) as ChunkRow[]).filter(
+  const filteredChunks = chunkRows.filter(
     (c) => !isChunkOutOfSyllabus(c, subjectCfg.category, combinedProblemText)
   );
   const relevantChunks = rankRelevantChunks(
@@ -128,13 +390,19 @@ ${pastExamContext ? `\n【历年真题库考法对照】：\n${pastExamContext}\
 【联网检索参考】：
 ${webRes.summary || '（无额外联网摘要）'}`;
 
-  const analyzed = await generateJson<ExternalProblemAnalysis>({
-    systemInstruction,
-    prompt,
-    provider: params.providerChoice,
-  });
+  throwIfAborted(params.signal, '难题剖析任务已被取消。');
+  const analyzed = await raceWithAbort(
+    generateJson<ExternalProblemAnalysis>({
+      systemInstruction,
+      prompt,
+      provider: params.providerChoice,
+    }),
+    params.signal,
+    '难题剖析任务已被取消。'
+  );
 
   // 4. Automatically update long-term weak_points memory
+  throwIfAborted(params.signal, '难题剖析任务已被取消。');
   const savedWeakPoint = await upsertWeakPoint({
     userId: params.userId,
     subject: params.subject,
@@ -172,12 +440,18 @@ export async function generateTargetedReviewWorkflow(params: {
   subjectConfigs?: SubjectConfig[];
   weakPointIds: string[];
   providerChoice?: ProviderChoice;
+  signal?: AbortSignal;
   onProgress?: (info: { stepIndex: number; stageLabel: string; pct: number }) => void;
 }) {
   const admin = getAdminSupabase();
+  const reportProgress = (info: { stepIndex: number; stageLabel: string; pct: number }) => {
+    if (params.signal?.aborted) return;
+    params.onProgress?.(info);
+  };
+  throwIfAborted(params.signal, '串讲生成任务已被取消。');
   const subjectCfg = resolveSubjectConfig(params.subject, params.subjectConfigs);
 
-  params.onProgress?.({
+  reportProgress({
     stepIndex: 0,
     stageLabel: '读取薄弱知识点与历史避坑笔记...',
     pct: 15,
@@ -190,20 +464,26 @@ export async function generateTargetedReviewWorkflow(params: {
     .eq('subject', params.subject)
     .in('id', params.weakPointIds);
 
+  throwIfAborted(params.signal, '串讲生成任务已被取消。');
   if (error || !weakRows || weakRows.length === 0) {
     throw new Error('请先选择至少一个薄弱知识点。');
   }
 
-  params.onProgress?.({
+  reportProgress({
     stepIndex: 1,
     stageLabel: '联网检索同类真题与考纲考点...',
     pct: 40,
   });
 
   const topicsQuery = weakRows.map((w) => w.knowledge_point).join(' ');
-  const webRes = await searchKaoyanRefs(params.subject, topicsQuery, 'weak_point_review');
+  const webRes = await raceWithAbort(
+    searchKaoyanRefs(params.subject, topicsQuery, 'weak_point_review'),
+    params.signal,
+    '串讲生成任务已被取消。'
+  );
+  throwIfAborted(params.signal, '串讲生成任务已被取消。');
 
-  params.onProgress?.({
+  reportProgress({
     stepIndex: 2,
     stageLabel: 'AI 正在编排专属串讲笔记与定点微测验...',
     pct: 70,
@@ -243,11 +523,17 @@ ${weakContext}
 【联网同类题源与考纲提示】：
 ${webRes.summary || '（按最新大纲要求）'}`;
 
-  const generated = await generateJson<TargetedReviewPayload>({
-    systemInstruction,
-    prompt,
-    provider: params.providerChoice,
-  });
+  throwIfAborted(params.signal, '串讲生成任务已被取消。');
+  const generated = await raceWithAbort(
+    generateJson<TargetedReviewPayload>({
+      systemInstruction,
+      prompt,
+      provider: params.providerChoice,
+    }),
+    params.signal,
+    '串讲生成任务已被取消。'
+  );
+  throwIfAborted(params.signal, '串讲生成任务已被取消。');
 
   const normalizedQuiz = Array.isArray(generated.data.verification_quiz)
     ? generated.data.verification_quiz.map((q, idx) => ({
@@ -267,6 +553,7 @@ ${webRes.summary || '（按最新大纲要求）'}`;
   };
 
   // Persist into dedicated targeted_reviews archive table with status = 'pending' (mastery stays gated until verification passes!)
+  throwIfAborted(params.signal, '串讲生成任务已被取消。');
   let archiveRecord: Record<string, unknown> | null = null;
   const weakSnapshot = weakRows.map((w) => ({
     id: w.id,
@@ -300,7 +587,7 @@ ${webRes.summary || '（按最新大纲要求）'}`;
     console.warn('[targeted_reviews] insert warning:', archErr.message);
   }
 
-  params.onProgress?.({
+  reportProgress({
     stepIndex: 3,
     stageLabel: '串讲与微测验已归档至独立验收区',
     pct: 100,
