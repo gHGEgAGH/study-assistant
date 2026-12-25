@@ -11,6 +11,7 @@ import {
   Clock3,
   Compass,
   FileText,
+  Layers,
   LayoutDashboard,
   Library,
   Loader2,
@@ -124,6 +125,14 @@ const ReviewQueueTab = lazy(() =>
 const StudyAnalyticsTab = lazy(() =>
   import('./components/StudyAnalyticsTab').then((m) => ({ default: m.StudyAnalyticsTab }))
 );
+const KnowledgeReviewSession = lazy(() =>
+  import('./components/KnowledgeReviewSession').then((m) => ({
+    default: m.KnowledgeReviewSession,
+  }))
+);
+const KnowledgeDeckTab = lazy(() =>
+  import('./components/KnowledgeDeckTab').then((m) => ({ default: m.KnowledgeDeckTab }))
+);
 const StudyGoalConfigPanel = lazy(() =>
   import('./components/StudyGoalConfigPanel').then((m) => ({ default: m.StudyGoalConfigPanel }))
 );
@@ -146,7 +155,7 @@ function TabLoadingFallback() {
 type ActiveTab = 'exam' | 'wrong' | 'materials' | 'past_exams' | 'advisor' | 'study';
 type PrimaryWorkspace = 'study' | 'exam' | 'wrong_group' | 'library_group';
 type ExamSubView = 'preview' | 'grade' | 'essay';
-type StudySubView = 'dashboard' | 'daily_review' | 'today_review' | 'analytics';
+type StudySubView = 'dashboard' | 'daily_review' | 'today_review' | 'knowledge' | 'analytics';
 
 const VARIANT_JOBS_STORAGE_KEY = 'day_in_day_out_variant_jobs_v1';
 const TARGETED_REVIEW_STORAGE_KEY = 'day_in_day_out_targeted_review_v1';
@@ -187,7 +196,12 @@ interface QueuedTask {
 
 function getInitialNavState(): { tab: ActiveTab; view: ExamSubView; studyView: StudySubView } {
   const parseStudyView = (val: string | null): StudySubView =>
-    val === 'daily_review' || val === 'today_review' || val === 'analytics' ? val : 'dashboard';
+    val === 'daily_review' ||
+    val === 'today_review' ||
+    val === 'knowledge' ||
+    val === 'analytics'
+      ? val
+      : 'dashboard';
 
   try {
     const params = new URLSearchParams(window.location.search);
@@ -308,6 +322,7 @@ export default function App() {
   );
   const [examView, setExamView] = useState<ExamSubView>(initialNav.view);
   const [studyView, setStudyView] = useState<StudySubView>(initialNav.studyView);
+  const [knowledgeSubTab, setKnowledgeSubTab] = useState<'review' | 'deck'>('review');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [studyToast, setStudyToast] = useState<StudyToastMessage | null>(null);
   const studyToastTimerRef = useRef<number | null>(null);
@@ -563,6 +578,29 @@ export default function App() {
       );
     } finally {
       setCheckingStudySchema(false);
+    }
+  }, [token, pushStudyToast]);
+
+  const handleRecheckSrsSchema = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await fetch('/api/public-config?fresh=1', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const cfg = (await res.json()) as PublicConfig;
+        setConfig(cfg);
+        if (cfg.srsReady) {
+          pushStudyToast('success', '知识点记忆卡（SRS）数据表已就绪！');
+        } else {
+          pushStudyToast(
+            'error',
+            'SRS 数据表仍未就绪，请在 Supabase SQL Editor 执行 20261225_srs_phase1.sql。'
+          );
+        }
+      }
+    } catch (err) {
+      pushStudyToast('error', err instanceof Error ? err.message : '重新检测 SRS 数据表失败');
     }
   }, [token, pushStudyToast]);
 
@@ -2404,6 +2442,7 @@ export default function App() {
                     setActiveTab('exam');
                     setExamView('grade');
                   }}
+                  onNotify={pushStudyToast}
                 />
               ) : (
                 <ReviewAdvisorTab
@@ -2428,6 +2467,7 @@ export default function App() {
                   onVerificationSuccess={async () => {
                     await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
                   }}
+                  onNotify={pushStudyToast}
                 />
               )}
             </Suspense>
@@ -2589,6 +2629,18 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setStudyView('knowledge')}
+                      className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+                        studyView === 'knowledge'
+                          ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      知识点记忆
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setStudyView('analytics')}
                       className={`min-h-[38px] px-3.5 sm:px-4 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
                         studyView === 'analytics'
@@ -2693,6 +2745,63 @@ export default function App() {
                         setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
                       }}
                     />
+                  )}
+
+                  {studyView === 'knowledge' && (
+                    <div className="space-y-4">
+                      <div className="no-print flex items-center justify-between gap-3">
+                        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                          <button
+                            type="button"
+                            onClick={() => setKnowledgeSubTab('review')}
+                            className={`min-h-[34px] px-3.5 py-1 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                              knowledgeSubTab === 'review'
+                                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            今日翻卡
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setKnowledgeSubTab('deck')}
+                            className={`min-h-[34px] px-3.5 py-1 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                              knowledgeSubTab === 'deck'
+                                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                            }`}
+                          >
+                            卡库
+                          </button>
+                        </div>
+                      </div>
+
+                      {knowledgeSubTab === 'review' ? (
+                        <KnowledgeReviewSession
+                          token={token}
+                          subjects={subjects}
+                          srsReady={config?.srsReady ?? false}
+                          onNotify={pushStudyToast}
+                          onSchemaMissing={() => {
+                            setConfig((prev) => (prev ? { ...prev, srsReady: false } : prev));
+                          }}
+                          onGoDeck={() => setKnowledgeSubTab('deck')}
+                          onRecheckSrsReady={handleRecheckSrsSchema}
+                        />
+                      ) : (
+                        <KnowledgeDeckTab
+                          token={token}
+                          subjects={subjects}
+                          srsReady={config?.srsReady ?? false}
+                          onNotify={pushStudyToast}
+                          onSchemaMissing={() => {
+                            setConfig((prev) => (prev ? { ...prev, srsReady: false } : prev));
+                          }}
+                          onGoReview={() => setKnowledgeSubTab('review')}
+                          onRecheckSrsReady={handleRecheckSrsSchema}
+                        />
+                      )}
+                    </div>
                   )}
 
                   {studyView === 'analytics' && (

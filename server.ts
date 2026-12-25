@@ -45,6 +45,7 @@ import {
   safeEnqueueReviewSchedule,
   syncCompletedScheduleToWrongQuestion,
 } from './server/studyRoutes.ts';
+import { registerSrsRoutes } from './server/srsRoutes.ts';
 import { getChinaTodayDate } from './server/reviewScheduler.ts';
 
 function resolveServerPort(): number {
@@ -554,6 +555,7 @@ async function startServer() {
     pastExamsReady: boolean;
     subjectProfilesReady: boolean;
     studyCenterReady: boolean;
+    srsReady: boolean;
   };
   let cachedSchemaProbe: { flags: SchemaProbeFlags; expiresAt: number } | null = null;
 
@@ -587,6 +589,7 @@ async function startServer() {
       pastExamsReady: false,
       subjectProfilesReady: false,
       studyCenterReady: false,
+      srsReady: false,
     };
     let rawSchemaCheckError = '';
 
@@ -609,6 +612,7 @@ async function startServer() {
               pastCheck,
               subjCheck,
               studyStatus,
+              srsCheck,
             ] = await Promise.all([
               admin.from('materials').select('id, book_name, char_count').limit(1),
               admin.from('material_chunks').select('id, chapter').limit(1),
@@ -618,6 +622,7 @@ async function startServer() {
               admin.from('past_exam_papers').select('id').limit(1),
               admin.from('user_subject_profiles').select('user_id').limit(1),
               probeStudyCenterTables(),
+              admin.from('knowledge_cards').select('id').limit(1),
             ]);
             flags.materialColsReady = !matCheck.error && !chunkCheck.error;
             flags.gradingDraftsReady = !draftCheck.error;
@@ -626,6 +631,7 @@ async function startServer() {
             flags.pastExamsReady = !pastCheck.error;
             flags.subjectProfilesReady = !subjCheck.error;
             flags.studyCenterReady = studyStatus.ready;
+            flags.srsReady = !srsCheck.error;
 
             const allReady = Object.values(flags).every(Boolean);
             if (allReady) {
@@ -642,6 +648,7 @@ async function startServer() {
           }
         } catch (err) {
           cachedSchemaProbe = null;
+          flags.srsReady = false;
           rawSchemaCheckError = err instanceof Error ? err.message : '数据库连接检查失败';
         }
       }
@@ -5788,6 +5795,8 @@ ${conversationText}`;
 
   // Register Stepwise 2.0 Study Center Routes
   registerStudyRoutes(app, { heavyAiRateLimiter: heavyAiLimiter.middleware });
+  // Register Stepwise SRS Phase 1 Knowledge Card Routes
+  registerSrsRoutes(app);
 
   // JSON error handler for Express payload errors
   app.use(

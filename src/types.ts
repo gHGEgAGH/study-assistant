@@ -56,6 +56,7 @@ export interface PublicConfig {
   subjectProfilesReady?: boolean;
   flexibleSubjectsReady?: boolean;
   studyCenterReady?: boolean;
+  srsReady?: boolean;
   schemaCheckError: string;
   llm: {
     geminiReady: boolean;
@@ -1013,6 +1014,137 @@ export const STUDY_UI_LABELS = {
     skipped: '已跳过',
   } as Record<ReviewRating, string>,
 } as const;
+
+// =============================================================================
+// Stepwise SRS Phase 1: 知识点间隔重复记忆卡类型定义（与数据库列名 snake_case 对齐）
+// =============================================================================
+
+/** 知识点翻卡三档评分：忘了 / 模糊 / 记得 */
+export type SrsRating = 'again' | 'hard' | 'good';
+
+/** 知识点记忆卡调度状态机 */
+export type SrsState = 'new' | 'learning' | 'review' | 'relearning';
+
+/** 记忆卡题型分类 */
+export type KnowledgeCardType = 'qa' | 'cloze' | 'contrast' | 'formula';
+
+/** 记忆卡来源类型 */
+export type KnowledgeCardSourceType =
+  | 'manual'
+  | 'material_ai'
+  | 'wrong_question'
+  | 'weak_point'
+  | 'import';
+
+/** 记忆卡生命周期状态 */
+export type KnowledgeCardStatus = 'draft' | 'active' | 'suspended' | 'archived';
+
+/** 知识点记忆卡记录（对应 public.knowledge_cards） */
+export interface KnowledgeCard {
+  id: string;
+  user_id: string;
+  subject: Subject;
+  sub_module: string;
+  chapter: string;
+  card_type: KnowledgeCardType;
+  front: string;
+  back: string;
+  hint: string;
+  tags: string[];
+  content_hash: string;
+  source_type: KnowledgeCardSourceType;
+  source_material_id: string | null;
+  source_chunk_id: string | null;
+  source_wrong_question_id: string | null;
+  source_weak_point_id: string | null;
+  source_excerpt: string;
+  card_status: KnowledgeCardStatus;
+  srs_state: SrsState;
+  learning_step: number;
+  ease_factor: number;
+  interval_days: number;
+  reps: number;
+  lapses: number;
+  is_leech: boolean;
+  due_date: string;
+  due_at: string;
+  last_reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  /** 可选：前端/队列排序附带的实时记忆保持率估算 R(t) ∈ [0, 1] */
+  estimated_retention?: number;
+}
+
+/** 知识点翻卡复习日志记录（对应 public.knowledge_card_reviews） */
+export interface KnowledgeCardReview {
+  id: string;
+  user_id: string;
+  card_id: string;
+  subject: Subject;
+  rating: SrsRating;
+  prev_state: SrsState;
+  next_state: SrsState;
+  prev_interval_days: number;
+  next_interval_days: number;
+  elapsed_days: number;
+  prev_ease: number;
+  next_ease: number;
+  duration_ms: number;
+  study_date: string;
+  client_review_id: string;
+  reviewed_at: string;
+}
+
+/** 用户知识点 SRS 每日限额与偏好配置（存 user_metadata.knowledge_srs_prefs） */
+export interface SrsPrefs {
+  daily_new_limit: number;
+  daily_review_limit: number;
+  leech_threshold: number;
+  mix_mode?: 'interleaved' | 'sequential';
+}
+
+/** 今日复习队列计数汇总 */
+export interface SrsQueueCounts {
+  due_learning: number;
+  overdue_review: number;
+  due_review: number;
+  due_new: number;
+  reviewed_today: number;
+  new_introduced_today: number;
+  total_in_queue: number;
+  total_overdue: number;
+}
+
+/** GET /api/srs/queue 响应体 */
+export interface SrsQueueResponse {
+  today: string;
+  cards: KnowledgeCard[];
+  counts: SrsQueueCounts;
+  prefs: SrsPrefs;
+  has_more_review?: boolean;
+  has_more_new?: boolean;
+}
+
+/** POST /api/srs/reviews 单条提交请求体 */
+export interface SrsSubmitReviewPayload {
+  card_id: string;
+  rating: SrsRating;
+  duration_ms?: number;
+  client_review_id?: string;
+  reviewed_at?: string;
+}
+
+/** 卡库章节树聚合节点（GET /api/srs/cards 统计用） */
+export interface SrsChapterTreeNode {
+  subject: Subject;
+  sub_module: string;
+  chapter: string;
+  total: number;
+  due: number;
+  new_count: number;
+  leech_count: number;
+  mature_count: number;
+}
 
 
 

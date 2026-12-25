@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  Layers,
   Loader2,
   MessageSquare,
   MoreHorizontal,
@@ -30,6 +31,7 @@ import {
 } from '../types';
 import { apiFetch } from '../lib/api';
 import { fetchReviewSchedules, submitReviewAttempt } from '../lib/studyApi';
+import { srsCardFromWrong } from '../lib/srsApi';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import { extractDocumentInBrowser } from '../lib/docParser';
 import { getSubjectColorStyle } from '../lib/subjects';
@@ -50,6 +52,7 @@ interface WrongBookTabProps {
     providerChoice: ProviderChoice
   ) => Promise<boolean>;
   onGoToGradeTab?: () => void;
+  onNotify?: (type: 'success' | 'error', message: string) => void;
 }
 
 const STATUS_FILTERS: Array<'全部' | MasteryStatus> = ['全部', '待巩固', '已重练', '已掌握'];
@@ -142,6 +145,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   onRefreshWeakPoints,
   onStartBackgroundRepractice,
   onGoToGradeTab,
+  onNotify,
 }) => {
   const enabledSubjectNames = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -235,6 +239,9 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const [revealedCardIds, setRevealedCardIds] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  // 一键转为 SRS 记忆卡状态
+  const [convertingCardId, setConvertingCardId] = useState<string | null>(null);
+  const [convertedCardIds, setConvertedCardIds] = useState<Record<string, boolean>>({});
 
   // Thought-process AI diagnosis states (per card)
   const [openThoughtIds, setOpenThoughtIds] = useState<Record<string, boolean>>({});
@@ -476,6 +483,26 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       setError(err instanceof Error ? err.message : '删除错题失败');
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  // 将单条错题一键转为知识点记忆卡
+  const handleConvertToSrsCard = async (wrongId: string) => {
+    if (convertingCardId === wrongId) return;
+    setConvertingCardId(wrongId);
+    setError('');
+    try {
+      const res = await srsCardFromWrong(token, wrongId);
+      setConvertedCardIds((prev) => ({ ...prev, [wrongId]: true }));
+      const msg = res.existed ? '记忆卡已存在' : '已转为记忆卡';
+      setNotice(msg);
+      onNotify?.('success', msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '转为记忆卡失败';
+      setError(msg);
+      onNotify?.('error', msg);
+    } finally {
+      setConvertingCardId(null);
     }
   };
 
@@ -1180,6 +1207,24 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                         <option value="已重练">状态：已重练</option>
                         <option value="已掌握">状态：已掌握</option>
                       </select>
+                      <button
+                        type="button"
+                        disabled={convertingCardId === item.id}
+                        onClick={() => void handleConvertToSrsCard(item.id)}
+                        title="将该错题转为间隔重复记忆卡"
+                        className={`min-h-[32px] px-2.5 py-1 rounded-xl border text-[11px] font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors disabled:opacity-50 ${
+                          convertedCardIds[item.id]
+                            ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {convertingCardId === item.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Layers className="w-3 h-3 text-[var(--accent-text)]" />
+                        )}
+                        {convertedCardIds[item.id] ? '已转记忆卡' : '转记忆卡'}
+                      </button>
                       {confirmDeleteId === item.id ? (
                         <div className="inline-flex items-center gap-1">
                           <button
