@@ -8,10 +8,27 @@ import {
   computeSmartQuestionCounts,
   getFullBookScopeDesc,
   getQuestionSpecsForSubject,
+  resolveExamDurationMin,
   sumQuestionCounts,
 } from '../src/lib/examBlueprint.ts';
 import { isChunkOutOfSyllabus, resolveSubjectConfig } from '../src/lib/subjects.ts';
 import type { SubjectCategory, SubjectConfig } from '../src/types.ts';
+import {
+  KnowledgeChecklistItem,
+  auditExamQuestions,
+  buildBatchSlotPlan,
+  buildCompactCoveredSummary,
+  classify408Submodule,
+  classifyMath1Submodule,
+  ensureFillBlankPlaceholder,
+  formatBatchSlotPlanPrompt,
+  isChoiceQuestionType,
+  isFillQuestionType,
+  mergeKnowledgeChecklists,
+  reorderExamQuestions,
+  stripBatchMetaFromTitle,
+  validateQuestionQuality,
+} from './examPostProcess.ts';
 
 export interface GeneratedQuestionItem {
   q_num: number;
@@ -640,6 +657,14 @@ export async function generateExamWorkflow(params: {
     });
   }
 
+  const effectiveDurationMin = resolveExamDurationMin({
+    subject: params.subject,
+    mode: params.mode,
+    counts: effectiveCounts,
+    requestedDurationMin: params.durationMin,
+    subjectConfigs: params.subjectConfigs,
+  });
+
   // ---------------------------------------------------------------------------
   // Special path: 错题回顾 (Review & Re-do Historical Wrong Questions)
   // ---------------------------------------------------------------------------
@@ -946,16 +971,16 @@ export async function generateExamWorkflow(params: {
     .filter((t) => t.count > 0);
 
   const batches = buildGenerationBatches(subjectCfg.category, tasks);
-  const allQuestions: GeneratedQuestionItem[] = [];
+  let allQuestions: GeneratedQuestionItem[] = [];
   let examTitle = '';
-  let checklist: Array<{ topic: string; requirement: string }> = [];
+  const batchChecklists: Array<KnowledgeChecklistItem[] | undefined> = [];
   let usedProviderName = '';
 
   const systemInstruction = `你是中国研究生招生考试（考研）资深命题专家，擅长【${params.subject}】命题与阶段测评设计。
 要求：
 1. 严格遵循考研大纲，绝不超纲；严格按照用户指定的【各题型数量与分值】出题，一题不增、一题不减。
 2. ${subjectRules}
-3. 每道题必须给出明确考点标签（knowledge_point）、分值（score_points）、详细采分步骤（analysis）与易错点提示。
+3. 每道题必须给出明确考点标签（knowledge_point）、分值（score_points）、详细采分步骤（analysis）与易错点提示；试卷标题 title 中不要包含“(第1/5批)”等批次字样。
 4. 必须严格输出合法 JSON，格式如下：
 {
   "title": "试卷标题",
@@ -983,7 +1008,7 @@ export async function generateExamWorkflow(params: {
     const batch = batches[bIdx];
     const batchTotal = batch.reduce((s, item) => s + item.count, 0);
     const startNum = allQuestions.length + 1;
-    const batchBasePct = Math.round(30 + (bIdx / Math.max(1, batches.length)) * 52);
+    const batchBasePct = Math.round(30 + (bIdx / Math.max(1, batches.length)) * 50);
     reportProgress({
       stageIndex: 1,
       stageLabel:
@@ -999,24 +1024,35 @@ export async function generateExamWorkflow(params: {
       )
       .join('\n');
 
+    // Front-load exact submodule quota & per-question target points for full 408 / Math 1 papers
+    const batchSlots = buildBatchSlotPlan({
+      category: subjectCfg.category,
+      totalCounts: effectiveCounts,
+      batchStartQNum: startNum,
+      batchTasks: batch.map((b) => ({
+        key: b.spec.key,
+        label: b.spec.label,
+        count: b.count,
+        defaultPoints: b.spec.defaultPoints,
+      })),
+    });
+    const slotPlanPrompt = formatBatchSlotPlanPrompt(subjectCfg.category, batchSlots);
+
+    // Compact 1-line-per-question anti-duplication summary (low token footprint for DeepSeek)
     const coveredHint =
       allQuestions.length > 0
-        ? `\n- 避免重复提示：前序批次已考查考点 [${Array.from(
-            new Set(allQuestions.map((q) => q.knowledge_point))
-          )
-            .slice(0, 12)
-            .join('、')}]，本批请优先覆盖其他未重复的细节或题型切入点。`
+        ? `\n${buildCompactCoveredSummary(allQuestions, subjectCfg.category)}`
         : '';
 
     const prompt = `请命制考研【${params.subject}】阶段模拟试卷${
-      batches.length > 1 ? `（第 ${bIdx + 1}/${batches.length} 批，本批题号从第 ${startNum} 题开始）` : ''
+      batches.length > 1 ? `（第 ${bIdx + 1}/${batches.length} 批，本批题号从第 ${startNum} 题开始；注意 JSON 的 title 字段不要写批次编号）` : ''
     }：
 - 出卷模式：${params.mode}
 - 考查单元/范围：${resolvedUnits}
-- 建议时长：${params.durationMin} 分钟
+- 建议时长：${effectiveDurationMin} 分钟
 - 难度梯度：${effectiveDifficulty}
 - 本批题型与数量（共 ${batchTotal} 项，严格按数量输出 questions 数组）：
-${typeBreakdownDesc}${coveredHint}
+${typeBreakdownDesc}${slotPlanPrompt ? `\n${slotPlanPrompt}` : ''}${coveredHint}
 ${reviewGuidance ? `\n- 专项重点要求：\n${reviewGuidance}\n` : ''}
 【本地教辅检索片段】：
 ${ragContext}
@@ -1054,7 +1090,7 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
       batchPayload.questions.length > 0
     ) {
       throwIfAborted(params.signal);
-      const verifyPct = Math.min(86, batchBasePct + Math.round(26 / Math.max(1, batches.length)));
+      const verifyPct = Math.min(84, batchBasePct + Math.round(24 / Math.max(1, batches.length)));
       reportProgress({
         stageIndex: 2,
         stageLabel:
@@ -1065,12 +1101,14 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
       });
       try {
         const extraVerifyRule =
-          subjectCfg.category === 'math2'
+          subjectCfg.category === 'math1'
+            ? '特别核查（数学一）：① 所有 LaTeX 公式须保证 $、$$、\\left/\\right、\\begin{...}/\\end{...} 严格成对闭合；② 填空题必须含下划线占位且 options 为 null，答案给出明确最终表达式；③ 解答题各小问标注分值之和必须严格等于该题 score_points；④ 未附有效题图时严禁出现「如图所示」「见下图」「图略」。'
+            : subjectCfg.category === 'math2'
             ? '特别核查：本题不得涉及概率论/数理统计、三重积分、曲线曲面积分、无穷级数或空间向量代数；若误出超纲题，必须立刻替换为合法数二考点同题型题目！'
             : subjectCfg.category === 'math3'
             ? '特别核查：本题不得涉及曲面积分、傅里叶级数或空间向量代数。'
             : subjectCfg.category === 'cs408'
-            ? '特别核查（408 图文与表格一致性）：若题干或解析包含 ```mermaid 代码块，请逐一核验：① 仅使用 flowchart TD/LR、sequenceDiagram、stateDiagram-v2 且语法合法（节点 ID 纯英文、特殊字符用英文双引号包裹、无 HTML 标签）；② 二叉树单孩子边必须标注 -->|左| 或 -->|右| 无歧义；③ 图中所有结点、边权、方向、拓扑与状态信息与题干文字、选项及解析计算 100% 一致；④ 若存在硬画 CPU/硬件电路或无法修复的错误图示，请改写为清晰的 Markdown 表格与结构化文字说明并同步修正题干与解析，绝不保留误导性配图。'
+            ? '特别核查（408 图文、代码与分值一致性）：① 围栏代码块（```cpp 等）内严禁出现 $...$ LaTeX 定界符；② 选择题恰有 4 个互异且逻辑自洽的选项；③ 综合题各小问标注分值之和严格等于该题 score_points；④ 若题干或解析包含 ```mermaid 代码块，请核验仅使用 flowchart TD/LR、sequenceDiagram、stateDiagram-v2 且语法合法（节点 ID 纯英文、特殊字符用双引号、二叉树单孩子标 -->|左| / -->|右|），图文数值 100% 一致，硬件电路改用 Markdown 表格。'
             : '';
         const verified = await raceWithAbort(
           generateJson<GeneratedExamPayload>({
@@ -1099,11 +1137,11 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
       }
     }
 
-    if (bIdx === 0) {
-      examTitle = batchPayload.title || '';
-      checklist = Array.isArray(batchPayload.knowledge_checklist)
-        ? batchPayload.knowledge_checklist
-        : [];
+    if (bIdx === 0 && batchPayload.title) {
+      examTitle = batchPayload.title;
+    }
+    if (Array.isArray(batchPayload.knowledge_checklist)) {
+      batchChecklists.push(batchPayload.knowledge_checklist);
     }
 
     if (Array.isArray(batchPayload.questions)) {
@@ -1123,13 +1161,167 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
     throw new Error('AI 未能生成有效试题（返回 0 道题），已取消写入空试卷，请重试或切换模型。');
   }
 
+  // Deterministic normalization before audit (fill-blank placeholder, null options on non-choice)
+  allQuestions = allQuestions.map((q) => {
+    const isChoice = isChoiceQuestionType(q);
+    const isFill = isFillQuestionType(q);
+    return {
+      ...q,
+      stem:
+        subjectCfg.category === 'math1' && isFill
+          ? ensureFillBlankPlaceholder(q.stem || '')
+          : q.stem || '',
+      options: isChoice && Array.isArray(q.options) ? q.options : null,
+    };
+  });
+
+  // Initial subject-order sort & target score assignment (408 & Math 1; English 1 untouched)
+  allQuestions = reorderExamQuestions(allQuestions, subjectCfg.category);
+
+  // Controlled single-round local replacement for duplicate / quality-failing items (408 & Math 1)
+  const MAX_LOCAL_REPLACE_ITEMS = 6;
+  if (subjectCfg.category === 'cs408' || subjectCfg.category === 'math1') {
+    const audit = auditExamQuestions(allQuestions, subjectCfg.category);
+    if (audit.problematicIndices.length > 0) {
+      throwIfAborted(params.signal);
+      const targetIndices = audit.problematicIndices.slice(0, MAX_LOCAL_REPLACE_ITEMS);
+      reportProgress({
+        stageIndex: 2,
+        stageLabel: `检测到 ${targetIndices.length} 道重题或格式异常，正在局部替换校验...`,
+        pct: 88,
+      });
+
+      const reasonByIndex = new Map<number, string[]>();
+      for (const dup of audit.duplicates) {
+        const list = reasonByIndex.get(dup.duplicateIndex) || [];
+        list.push(dup.reason);
+        reasonByIndex.set(dup.duplicateIndex, list);
+      }
+      for (const qr of audit.qualityReports) {
+        const list = reasonByIndex.get(qr.index) || [];
+        list.push(...qr.issues.map((i) => i.message));
+        reasonByIndex.set(qr.index, list);
+      }
+
+      const targetIndexSet = new Set(targetIndices);
+      const keptQuestions = allQuestions.filter((_q, idx) => !targetIndexSet.has(idx));
+      const keptSummary = buildCompactCoveredSummary(keptQuestions, subjectCfg.category, 45);
+
+      const replaceSpecText = targetIndices
+        .map((idx) => {
+          const orig = allQuestions[idx];
+          const sub =
+            subjectCfg.category === 'cs408'
+              ? classify408Submodule(orig)
+              : classifyMath1Submodule(orig);
+          const reasons = (reasonByIndex.get(idx) || ['需重新命制以避免重复或修复格式']).join('；');
+          return `- replace_index=${idx} | 原题号=${orig.q_num} | 题型=${orig.q_type} | 必须所属子科目=${sub} | 严格目标分值=${orig.score_points}分 | 替换原因：${reasons}`;
+        })
+        .join('\n');
+
+      try {
+        const replaceRes = await raceWithAbort(
+          generateJson<{
+            replacements: Array<GeneratedQuestionItem & { replace_index: number }>;
+          }>({
+            systemInstruction: `你是考研【${params.subject}】命题质检与局部换题专家。请仅重新命制用户指定的冲突/异常题位，严禁照搬已出题目摘要中的模板、参数或表达式。
+要求：
+1. ${subjectRules}
+2. 必须严格输出合法 JSON：
+{
+  "replacements": [
+    {
+      "replace_index": 0,
+      "q_num": 1,
+      "q_type": "单选题",
+      "knowledge_point": "考点标签",
+      "difficulty": "${effectiveDifficulty}",
+      "score_points": 2,
+      "stem": "全新题干",
+      "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
+      "answer": "参考答案",
+      "analysis": "【采分步骤】...\n【易错点提示】..."
+    }
+  ]
+}
+3. 每道替换题必须严格匹配指定的 replace_index、题型、子科目与目标分值（大题各小问标注分值之和必须严格等于目标分值）；非选择题 options 设为 null；LaTeX 定界符严格成对且不进入围栏代码块；无有效图示时不得写「如图所示/见下图」。`,
+            prompt: `请仅重新命制以下 ${targetIndices.length} 道需要局部替换的题目（难度：${effectiveDifficulty}，范围：${resolvedUnits}）：
+${replaceSpecText}
+
+${keptSummary}`,
+            provider: params.providerChoice,
+          }),
+          params.signal
+        );
+        throwIfAborted(params.signal);
+
+        const candidates = Array.isArray(replaceRes.data?.replacements)
+          ? replaceRes.data.replacements
+          : [];
+        for (const cand of candidates) {
+          if (!cand || typeof cand !== 'object') continue;
+          const idx = Number(cand.replace_index);
+          if (!Number.isInteger(idx) || !targetIndexSet.has(idx)) continue;
+          if (!String(cand.stem || '').trim()) continue;
+
+          const orig = allQuestions[idx];
+          const isChoice = isChoiceQuestionType(orig);
+          const isFill = isFillQuestionType(orig);
+          const normalizedCand: GeneratedQuestionItem = {
+            q_num: orig.q_num,
+            q_type: orig.q_type,
+            knowledge_point: String(cand.knowledge_point || orig.knowledge_point || '').trim(),
+            difficulty: String(cand.difficulty || orig.difficulty || effectiveDifficulty),
+            score_points: orig.score_points,
+            stem:
+              subjectCfg.category === 'math1' && isFill
+                ? ensureFillBlankPlaceholder(String(cand.stem || ''))
+                : String(cand.stem || ''),
+            options: isChoice && Array.isArray(cand.options) ? cand.options : null,
+            answer: String(cand.answer || '').trim(),
+            analysis: String(cand.analysis || '').trim(),
+          };
+
+          const origIssues = validateQuestionQuality(orig, subjectCfg.category).length;
+          const candIssues = validateQuestionQuality(normalizedCand, subjectCfg.category).length;
+          const wasDuplicate = audit.duplicates.some((d) => d.duplicateIndex === idx);
+          // Accept replacement if it is clean, or strictly improves quality, or resolves a duplicate cleanly
+          if (candIssues === 0 || (wasDuplicate && candIssues <= origIssues) || candIssues < origIssues) {
+            allQuestions[idx] = normalizedCand;
+          }
+        }
+      } catch (replaceErr) {
+        if (
+          params.signal?.aborted ||
+          (replaceErr instanceof Error && replaceErr.name === 'AbortError')
+        ) {
+          throw replaceErr;
+        }
+        console.warn('[examAgent] single-round local replacement skipped:', replaceErr);
+      }
+
+      // Final re-sort & renumber after local replacements so 408/Math 1 order stays strictly canonical
+      allQuestions = reorderExamQuestions(allQuestions, subjectCfg.category);
+    }
+  }
+
+  // Merge all batches' knowledge_checklist + deduplicate + group by 408/Math1 submodule
+  const mergedChecklist = mergeKnowledgeChecklists({
+    batchChecklists,
+    questions: allQuestions,
+    category: subjectCfg.category,
+  });
+
+  // Clean internal batch suffixes like (第1/5批) from exam title
+  const cleanedTitle = stripBatchMetaFromTitle(examTitle);
+
   throwIfAborted(params.signal);
   reportProgress({ stageIndex: 3, stageLabel: '正在写入试卷库并整理考点清单...', pct: 92 });
 
   const examRow = await insertExamRowWithFallback(admin, {
     user_id: params.userId,
     title:
-      examTitle ||
+      cleanedTitle ||
       (params.mode === '全书考核'
         ? `【全书考核 · 真题对标】${params.subject} 全真模拟试卷`
         : `${params.subject} · ${resolvedUnits} ${params.mode}`),
@@ -1137,8 +1329,8 @@ ${webSummary ? `【联网考纲与真题风向参考】：\n${webSummary}` : ''}
     units: resolvedUnits,
     mode: params.mode,
     difficulty: effectiveDifficulty,
-    duration_min: params.durationMin,
-    knowledge_checklist: checklist,
+    duration_min: effectiveDurationMin,
+    knowledge_checklist: mergedChecklist,
     web_sources: webSources,
   });
 

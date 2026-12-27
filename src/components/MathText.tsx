@@ -9,6 +9,11 @@ interface MathTextProps {
 
 type TableAlign = 'left' | 'center' | 'right';
 
+type TopSegment =
+  | { type: 'code'; lang: string; body: string }
+  | { type: 'display-math'; expr: string }
+  | { type: 'text'; text: string };
+
 type TextBlock =
   | { type: 'spacer' }
   | { type: 'h3'; text: string }
@@ -17,8 +22,17 @@ type TextBlock =
   | { type: 'table'; headers: string[]; alignments: TableAlign[]; rows: string[][] }
   | { type: 'paragraph'; text: string };
 
+type InlineToken =
+  | { type: 'code'; text: string }
+  | { type: 'image'; alt: string; url: string }
+  | { type: 'display-math'; expr: string }
+  | { type: 'inline-math'; expr: string }
+  | { type: 'strong'; text: string }
+  | { type: 'text'; text: string };
+
 const STANDALONE_IMAGE_RE = /^!\[([^\]\n]*)\]\(([^\s)\n]+)(?:\s+"[^"\n]*")?\)$/;
-const INLINE_TOKEN_RE = /(!\[[^\]\n]*\]\([^\s)\n]+(?:\s+"[^"\n]*")?\)|\*\*[^*]+\*\*|`[^`]+`)/g;
+const UNICODE_MATH_SYMBOL_RE = /([∞μ→←↔≤≥≠×÷±∈∉⊂⊆∪∩∑∏√≈≡])/g;
+const SENTENCE_BREAK_CJK_RE = /[。？！；]/;
 
 function isSafeHttpsImageUrl(raw: string): boolean {
   const trimmed = raw.trim();
@@ -34,6 +48,91 @@ function isSafeHttpsImageUrl(raw: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Top-level block tokenizer:
+ * 1) Strictly extracts fenced code blocks (``` or ~~~) FIRST so math delimiters ($...$) inside code are never touched.
+ * 2) Extracts display math blocks ($$...$$ and \[...\]) SECOND.
+ * 3) Leaves everything else as text segments for table/heading/paragraph parsing.
+ */
+function splitTopLevelSegments(rawContent: string): TopSegment[] {
+  const content = rawContent.replace(/\r\n?/g, '\n');
+  const lines = content.split('\n');
+  const segments: TopSegment[] = [];
+  let textBuf: string[] = [];
+
+  const flushText = () => {
+    if (textBuf.length === 0) return;
+    const chunk = textBuf.join('\n');
+    textBuf = [];
+    // Within non-code text, extract display math blocks ($$...$$ or \[...\])
+    const displayRe = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])/g;
+    let lastIdx = 0;
+    let match: RegExpExecArray | null;
+    while ((match = displayRe.exec(chunk)) !== null) {
+      if (match.index > lastIdx) {
+        segments.push({ type: 'text', text: chunk.slice(lastIdx, match.index) });
+      }
+      const raw = match[0];
+      const expr = raw.startsWith('$$') ? raw.slice(2, -2) : raw.slice(2, -2);
+      if (expr.trim()) {
+        segments.push({ type: 'display-math', expr });
+      } else {
+        segments.push({ type: 'text', text: raw });
+      }
+      lastIdx = match.index + raw.length;
+    }
+    if (lastIdx < chunk.length) {
+      segments.push({ type: 'text', text: chunk.slice(lastIdx) });
+    }
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const openMatch = line.match(/^[ \t]*(`{3,}|~{3,})([^\n]*)$/);
+    if (openMatch) {
+      const fence = openMatch[1];
+      const fenceChar = fence[0];
+      const fenceLen = fence.length;
+      const rest = openMatch[2].trim();
+
+      // Handle single-line fenced block like ```cpp int x = 1; ```
+      if (rest.endsWith(fence) && rest.length > fenceLen) {
+        flushText();
+        const innerSingle = rest.slice(0, -fenceLen).trim();
+        const firstSpace = innerSingle.indexOf(' ');
+        const lang = firstSpace > 0 ? innerSingle.slice(0, firstSpace).trim() : '';
+        const body = firstSpace > 0 ? innerSingle.slice(firstSpace + 1).trim() : innerSingle;
+        segments.push({ type: 'code', lang, body });
+        continue;
+      }
+
+      // Scan forward for matching closing fence
+      const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (closeRe.test(lines[j])) {
+          closeIdx = j;
+          break;
+        }
+      }
+
+      if (closeIdx !== -1) {
+        flushText();
+        const lang = rest.split(/\s+/)[0] || '';
+        const body = lines.slice(i + 1, closeIdx).join('\n');
+        segments.push({ type: 'code', lang, body });
+        i = closeIdx;
+        continue;
+      }
+    }
+
+    textBuf.push(line);
+  }
+
+  flushText();
+  return segments;
 }
 
 function hasUnescapedCharAhead(str: string, startIndex: number, target: string): boolean {
@@ -117,11 +216,13 @@ function parseTableSeparator(rawLine: string): TableAlign[] | null {
   const cells = splitTableRow(trimmed);
   if (cells.length === 0) return null;
 
-  const cellRe = cells.length === 1 ? /^:?-{3,}:?$/ : /^:?-+:?$/;
+  // Tolerate Unicode dashes (— / –) and stray spaces inside separator cells
+  const cellRe = cells.length === 1 ? /^:?[-—–\s]{3,}:?$/ : /^:?[-—–\s]+:?$/;
   const alignments: TableAlign[] = [];
 
-  for (const cell of cells) {
-    if (!cellRe.test(cell)) return null;
+  for (const rawCell of cells) {
+    const cell = rawCell.trim();
+    if (!cell || !/[-—–]/.test(cell) || !cellRe.test(cell)) return null;
     const leftColon = cell.startsWith(':');
     const rightColon = cell.endsWith(':');
     if (leftColon && rightColon) {
@@ -136,16 +237,28 @@ function parseTableSeparator(rawLine: string): TableAlign[] | null {
   return alignments;
 }
 
-function isValidTableHeader(rawLine: string, expectedCols: number): string[] | null {
+function parseTableHeader(rawLine: string, sepAlignments: TableAlign[]): {
+  headers: string[];
+  alignments: TableAlign[];
+} | null {
   const trimmed = rawLine.trim();
   if (!trimmed.includes('|')) return null;
 
   const cells = splitTableRow(trimmed);
-  if (cells.length !== expectedCols) return null;
+  if (cells.length === 0) return null;
   if (cells.length === 1 && !(trimmed.startsWith('|') && trimmed.endsWith('|'))) {
     return null;
   }
-  return cells;
+
+  // Tolerate off-by-one separator columns from LLM output instead of degrading to raw `|` text
+  if (Math.abs(cells.length - sepAlignments.length) > 2) {
+    return null;
+  }
+
+  const colCount = Math.max(cells.length, sepAlignments.length);
+  const headers = Array.from({ length: colCount }, (_, idx) => cells[idx] ?? '');
+  const alignments = Array.from({ length: colCount }, (_, idx) => sepAlignments[idx] ?? 'left');
+  return { headers, alignments };
 }
 
 function parseTextBlocks(segment: string): TextBlock[] {
@@ -161,12 +274,13 @@ function parseTextBlocks(segment: string): TextBlock[] {
       continue;
     }
 
-    // Markdown pipe table: header row + separator row + 0..N body rows
+    // Markdown GFM pipe table: header row + separator row + 0..N body rows
     if (i + 1 < lines.length) {
-      const alignments = parseTableSeparator(lines[i + 1]);
-      if (alignments) {
-        const headers = isValidTableHeader(line, alignments.length);
-        if (headers) {
+      const sepAlignments = parseTableSeparator(lines[i + 1]);
+      if (sepAlignments) {
+        const parsedHeader = parseTableHeader(line, sepAlignments);
+        if (parsedHeader) {
+          const { headers, alignments } = parsedHeader;
           const rows: string[][] = [];
           let j = i + 2;
           while (j < lines.length) {
@@ -179,6 +293,11 @@ function parseTextBlocks(segment: string): TextBlock[] {
               bodyTrimmed.startsWith('### ')
             ) {
               break;
+            }
+            // Skip duplicate separator lines if model emitted them inside table body
+            if (parseTableSeparator(bodyLine)) {
+              j += 1;
+              continue;
             }
             const parsedRow = splitTableRow(bodyLine);
             const normalizedRow = Array.from(
@@ -263,7 +382,7 @@ const SafeMathImage: React.FC<SafeMathImageProps> = ({ src, alt, inline = false 
   }
 
   return (
-    <figure className="my-3 rounded-xl border border-[#d1d5db] bg-[#ffffff] p-2.5 sm:p-3 flex flex-col items-center gap-1.5 print-avoid-break">
+    <figure className="diagram-wrap my-3 rounded-xl border border-[#d1d5db] bg-[#ffffff] p-2.5 sm:p-3 flex flex-col items-center gap-1.5 print-avoid-break">
       <img
         src={src}
         alt={alt || '题目配图'}
@@ -280,10 +399,29 @@ const SafeMathImage: React.FC<SafeMathImageProps> = ({ src, alt, inline = false 
   );
 };
 
+function sanitizeLatexExpr(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\^\{\s*\\wedge\s*\}/g, '^')
+    .replace(/\\wedge\s*(?=\d)/g, '^')
+    .replace(/∞/g, '\\infty ')
+    .replace(/≤/g, '\\le ')
+    .replace(/≥/g, '\\ge ')
+    .replace(/≠/g, '\\ne ')
+    .replace(/→/g, '\\rightarrow ')
+    .replace(/×/g, '\\times ')
+    .replace(/μ/g, '\\mu ');
+}
+
 function renderLatexSpan(expr: string, displayMode: boolean, key: string) {
+  const cleaned = sanitizeLatexExpr(expr);
+  if (!cleaned) return null;
+
   try {
-    const html = katex.renderToString(expr.trim(), {
+    // Use `output: 'html'` to avoid hidden `.katex-mathml` duplicate glyphs in print/PDF extractors
+    const html = katex.renderToString(cleaned, {
       displayMode,
+      output: 'html',
       throwOnError: false,
       strict: false,
       trust: false,
@@ -300,7 +438,7 @@ function renderLatexSpan(expr: string, displayMode: boolean, key: string) {
     return (
       <span
         key={key}
-        className="inline-block align-middle mx-0.5 text-[var(--text-primary)]"
+        className="inline-block align-baseline mx-0.5 text-[var(--text-primary)]"
         dangerouslySetInnerHTML={{ __html: html }}
       />
     );
@@ -310,110 +448,251 @@ function renderLatexSpan(expr: string, displayMode: boolean, key: string) {
         key={key}
         className="font-mono text-xs bg-[var(--bg-subtle)] text-[var(--text-primary)] px-1.5 py-0.5 rounded"
       >
-        {expr}
+        {cleaned}
       </code>
     );
   }
 }
 
-function renderInlineMathAndEmphasis(line: string, lineKey: string): React.ReactNode[] {
-  const parts = line.split(/(\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g);
-  const nodes: React.ReactNode[] = [];
+function renderTextWithMathSymbols(text: string, baseKey: string): React.ReactNode {
+  if (!UNICODE_MATH_SYMBOL_RE.test(text)) {
+    return text;
+  }
+  UNICODE_MATH_SYMBOL_RE.lastIndex = 0;
+  const parts = text.split(UNICODE_MATH_SYMBOL_RE);
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (idx % 2 === 1) {
+      return (
+        <span key={`${baseKey}-sym-${idx}`} className="math-sym">
+          {part}
+        </span>
+      );
+    }
+    return <React.Fragment key={`${baseKey}-t-${idx}`}>{part}</React.Fragment>;
+  });
+}
 
-  parts.forEach((part, idx) => {
-    const key = `${lineKey}-${idx}`;
-    if (part.startsWith('$$') && part.endsWith('$$') && part.length > 4) {
-      nodes.push(renderLatexSpan(part.slice(2, -2), true, key));
-    } else if (part.startsWith('$') && part.endsWith('$') && part.length > 2) {
-      nodes.push(renderLatexSpan(part.slice(1, -1), false, key));
-    } else if (part) {
-      const subParts = part.split(INLINE_TOKEN_RE);
-      subParts.forEach((sub, subIdx) => {
-        const subKey = `${key}-${subIdx}`;
-        if (!sub) return;
-        const imgMatch = sub.match(STANDALONE_IMAGE_RE);
-        if (imgMatch && isSafeHttpsImageUrl(imgMatch[2])) {
-          nodes.push(
-            <SafeMathImage
-              key={subKey}
-              src={imgMatch[2].trim()}
-              alt={imgMatch[1].trim()}
-              inline
-            />
-          );
-        } else if (sub.startsWith('**') && sub.endsWith('**') && sub.length > 4) {
-          nodes.push(
-            <strong key={subKey} className="font-semibold text-[var(--text-primary)]">
-              {sub.slice(2, -2)}
-            </strong>
-          );
-        } else if (sub.startsWith('`') && sub.endsWith('`') && sub.length > 2) {
-          nodes.push(
-            <code
-              key={subKey}
-              className="font-mono text-[0.875em] bg-[var(--bg-subtle)] text-[var(--text-primary)] border border-[var(--border-subtle)] px-1.5 py-0.5 rounded"
-            >
-              {sub.slice(1, -1)}
-            </code>
-          );
-        } else {
-          nodes.push(<React.Fragment key={subKey}>{sub}</React.Fragment>);
+function isLikelyValidInlineMath(expr: string): boolean {
+  const trimmed = expr.trim();
+  if (!trimmed) return false;
+  // Guard against accidental pairing across full Chinese sentences
+  if (SENTENCE_BREAK_CJK_RE.test(trimmed)) return false;
+  // Unmatched trailing/leading stray bracket artifacts like "]cwnd=8KB" should not become raw garbage
+  return true;
+}
+
+/**
+ * Tokenizes a single line with strict precedence:
+ * 1) Inline code (`...`) FIRST — math inside inline code is never parsed.
+ * 2) Inline images (![...](...)) SECOND.
+ * 3) Display/inline math ($$...$$, \(...\), $...$) THIRD with escaped \$ and stray-$ tolerance.
+ * 4) Bold (**...**) FOURTH.
+ */
+function tokenizeInline(line: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  let i = 0;
+  let plainBuf = '';
+
+  const flushPlain = () => {
+    if (!plainBuf) return;
+    // Strip stray unpaired escaped/naked `$` before punctuation like `$=(3,3,2)` or `$]cwnd` only if clearly broken?
+    // Keep normal text untouched, unescape `\$` -> `$`
+    tokens.push({ type: 'text', text: plainBuf });
+    plainBuf = '';
+  };
+
+  while (i < line.length) {
+    const ch = line[i];
+
+    // Escaped dollar `\$` -> literal `$`
+    if (ch === '\\' && line[i + 1] === '$') {
+      plainBuf += '$';
+      i += 2;
+      continue;
+    }
+
+    // 1. Inline code: `...` (takes strict priority over math)
+    if (ch === '`') {
+      const endTick = line.indexOf('`', i + 1);
+      if (endTick > i + 1) {
+        flushPlain();
+        tokens.push({ type: 'code', text: line.slice(i + 1, endTick) });
+        i = endTick + 1;
+        continue;
+      }
+    }
+
+    // 2. Inline image: ![alt](https://...)
+    if (ch === '!' && line[i + 1] === '[') {
+      const sub = line.slice(i);
+      const imgMatch = sub.match(/^!\[([^\]\n]*)\]\(([^\s)\n]+)(?:\s+"[^"\n]*")?\)/);
+      if (imgMatch && isSafeHttpsImageUrl(imgMatch[2])) {
+        flushPlain();
+        tokens.push({ type: 'image', alt: imgMatch[1].trim(), url: imgMatch[2].trim() });
+        i += imgMatch[0].length;
+        continue;
+      }
+    }
+
+    // 3a. Inline display math: $$...$$
+    if (ch === '$' && line[i + 1] === '$') {
+      const closeIdx = line.indexOf('$$', i + 2);
+      if (closeIdx > i + 2) {
+        const expr = line.slice(i + 2, closeIdx);
+        if (expr.trim()) {
+          flushPlain();
+          tokens.push({ type: 'display-math', expr });
+          i = closeIdx + 2;
+          continue;
         }
-      });
+      }
+    }
+
+    // 3b. LaTeX \( ... \)
+    if (ch === '\\' && line[i + 1] === '(') {
+      const closeIdx = line.indexOf('\\)', i + 2);
+      if (closeIdx > i + 2) {
+        const expr = line.slice(i + 2, closeIdx);
+        if (isLikelyValidInlineMath(expr)) {
+          flushPlain();
+          tokens.push({ type: 'inline-math', expr });
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // 3c. Inline math: $...$
+    if (ch === '$') {
+      // Find matching unescaped closing `$` on the same line
+      let closeIdx = -1;
+      for (let j = i + 1; j < line.length; j += 1) {
+        if (line[j] === '\\') {
+          j += 1;
+          continue;
+        }
+        if (line[j] === '$') {
+          closeIdx = j;
+          break;
+        }
+      }
+
+      if (closeIdx > i + 1) {
+        const candidate = line.slice(i + 1, closeIdx);
+        if (isLikelyValidInlineMath(candidate)) {
+          flushPlain();
+          tokens.push({ type: 'inline-math', expr: candidate });
+          i = closeIdx + 1;
+          continue;
+        }
+      } else {
+        // Unpaired stray `$` (e.g. broken model output like `$=(3,3,2)` or `$=1801` or `$]cwnd`):
+        // If immediately followed by `=`, `(`, or digits/identifier without a closing `$`, drop the broken delimiter
+        // so raw `$` does not leak onto the exam paper.
+        const nextCh = line[i + 1] || '';
+        if (nextCh === '=' || nextCh === ']' || nextCh === '(') {
+          i += 1;
+          continue;
+        }
+      }
+    }
+
+    // 4. Bold: **...**
+    if (ch === '*' && line[i + 1] === '*') {
+      const closeIdx = line.indexOf('**', i + 2);
+      if (closeIdx > i + 2) {
+        flushPlain();
+        tokens.push({ type: 'strong', text: line.slice(i + 2, closeIdx) });
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    plainBuf += ch;
+    i += 1;
+  }
+
+  flushPlain();
+  return tokens;
+}
+
+function renderInlineMathAndEmphasis(line: string, lineKey: string): React.ReactNode[] {
+  const tokens = tokenizeInline(line);
+  return tokens.map((tok, idx) => {
+    const key = `${lineKey}-${idx}`;
+    switch (tok.type) {
+      case 'code':
+        return (
+          <code
+            key={key}
+            className="font-mono text-[0.875em] bg-[var(--bg-subtle)] text-[var(--text-primary)] border border-[var(--border-subtle)] px-1.5 py-0.5 rounded"
+          >
+            {tok.text}
+          </code>
+        );
+      case 'image':
+        return <SafeMathImage key={key} src={tok.url} alt={tok.alt} inline />;
+      case 'display-math':
+        return renderLatexSpan(tok.expr, true, key);
+      case 'inline-math':
+        return renderLatexSpan(tok.expr, false, key);
+      case 'strong':
+        return (
+          <strong key={key} className="font-semibold text-[var(--text-primary)]">
+            {renderInlineMathAndEmphasis(tok.text, `${key}-b`)}
+          </strong>
+        );
+      default:
+        return (
+          <React.Fragment key={key}>{renderTextWithMathSymbols(tok.text, key)}</React.Fragment>
+        );
     }
   });
-
-  return nodes;
 }
 
 const MathTextInner: React.FC<MathTextProps> = ({ content, className = '' }) => {
   if (!content) return null;
 
-  const segments = content.split(/(```[\s\S]*?```|\$\$[\s\S]+?\$\$)/g);
+  const segments = splitTopLevelSegments(content);
 
   return (
-    <div className={`space-y-3 leading-[1.75] text-[var(--text-primary)] ${className}`}>
+    <div className={`math-text-root space-y-3 leading-[1.75] text-[var(--text-primary)] ${className}`}>
       {segments.map((seg, segIdx) => {
-        if (seg.startsWith('```') && seg.endsWith('```') && seg.length >= 6) {
-          const inner = seg.slice(3, -3).replace(/\r\n?/g, '\n');
-          const firstNewline = inner.indexOf('\n');
-          const lang = firstNewline === -1 ? '' : inner.slice(0, firstNewline).trim();
-          const rawBody = firstNewline === -1 ? inner : inner.slice(firstNewline + 1);
-          const codeBody = rawBody.replace(/\n$/, '');
-
-          if (lang.toLowerCase() === 'mermaid' && codeBody.trim()) {
-            return <MermaidBlock key={`mermaid-${segIdx}`} code={codeBody} />;
+        if (seg.type === 'code') {
+          if (seg.lang.toLowerCase() === 'mermaid' && seg.body.trim()) {
+            return <MermaidBlock key={`mermaid-${segIdx}`} code={seg.body} />;
           }
 
           return (
             <div
               key={`code-${segIdx}`}
-              className="my-3 rounded-xl overflow-hidden border border-[var(--border-subtle)] bg-[var(--code-bg)]"
+              className="code-block print-avoid-break my-3 rounded-xl overflow-hidden border border-[var(--border-subtle)] bg-[var(--code-bg)]"
             >
-              {lang && (
-                <div className="px-4 py-1.5 text-[11px] font-mono text-slate-400 border-b border-white/10">
-                  {lang}
+              {seg.lang && (
+                <div className="code-block-lang px-4 py-1.5 text-[11px] font-mono text-slate-400 border-b border-white/10">
+                  {seg.lang}
                 </div>
               )}
               <pre className="overflow-x-auto p-4 text-[13px] leading-6 text-[var(--code-text)] font-mono">
-                <code>{codeBody}</code>
+                <code>{seg.body}</code>
               </pre>
             </div>
           );
         }
 
-        if (seg.startsWith('$$') && seg.endsWith('$$') && seg.length > 4) {
-          return renderLatexSpan(seg.slice(2, -2), true, `dm-${segIdx}`);
+        if (seg.type === 'display-math') {
+          return renderLatexSpan(seg.expr, true, `dm-${segIdx}`);
         }
 
-        const blocks = parseTextBlocks(seg);
+        const blocks = parseTextBlocks(seg.text);
         return (
-          <div key={`txt-${segIdx}`} className="space-y-2.5">
+          <div key={`txt-${segIdx}`} className="math-text-section space-y-2.5">
             {blocks.map((block, bIdx) => {
               const blockKey = `${segIdx}-${bIdx}`;
               switch (block.type) {
                 case 'spacer':
-                  return <div key={`sp-${blockKey}`} className="h-1.5" />;
+                  return <div key={`sp-${blockKey}`} className="math-spacer h-1.5" />;
                 case 'h4':
                   return (
                     <h4
@@ -444,7 +723,7 @@ const MathTextInner: React.FC<MathTextProps> = ({ content, className = '' }) => 
                   return (
                     <div
                       key={`tbl-${blockKey}`}
-                      className="math-table-wrap my-3 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] print-avoid-break"
+                      className="table-wrap math-table-wrap my-3 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] print-avoid-break"
                     >
                       <table className="w-full border-collapse text-[13px] leading-relaxed">
                         <thead>

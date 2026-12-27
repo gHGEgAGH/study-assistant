@@ -283,6 +283,35 @@ export function sumQuestionCounts(counts: Record<string, number>): number {
   return Object.values(counts).reduce((sum, n) => sum + (Number(n) || 0), 0);
 }
 
+export function isFullRealExamCounts(
+  subject: Subject,
+  counts: Record<string, number> | null | undefined,
+  subjectConfigs?: SubjectConfig[]
+): boolean {
+  if (!counts) return false;
+  const specs = getQuestionSpecsForSubject(subject, subjectConfigs);
+  if (specs.length === 0) return false;
+  return specs.every((spec) => (Number(counts[spec.key]) || 0) >= spec.max);
+}
+
+export function resolveExamDurationMin(params: {
+  subject: Subject;
+  mode: ExamMode | string;
+  counts?: Record<string, number> | null;
+  requestedDurationMin: number;
+  subjectConfigs?: SubjectConfig[];
+}): number {
+  const { subject, mode, counts, requestedDurationMin, subjectConfigs } = params;
+  const safeReq = Math.max(15, Math.min(240, Math.round(Number(requestedDurationMin) || 90)));
+  if (isFullRealExamCounts(subject, counts, subjectConfigs)) {
+    return safeReq < 150 ? 180 : safeReq;
+  }
+  if (mode === '全书考核' && safeReq < 150) {
+    return 180;
+  }
+  return safeReq;
+}
+
 export function computeSmartQuestionCounts(params: {
   subject: Subject;
   durationMin: number;

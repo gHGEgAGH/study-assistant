@@ -50,9 +50,15 @@ import {
   getFullBookScopeDesc,
   getQuestionSpecsForSubject,
   getRealExamFullCounts,
+  resolveExamDurationMin,
   sumQuestionCounts,
 } from '../lib/examBlueprint';
 import { MathText } from './MathText';
+import {
+  attachExamPrintContext,
+  isCapacitorNativeWebView,
+  printExamPaper,
+} from '../lib/pdfExport';
 
 interface ExamGeneratorTabProps {
   token: string;
@@ -72,7 +78,7 @@ interface ExamGeneratorTabProps {
   onRetryGenerateExam: () => void;
   onStartPdfExport: (
     element: HTMLElement,
-    options: { examId: string; filename: string }
+    options: { examId: string; filename: string; headerText?: string }
   ) => Promise<void>;
   onDismissPdfExport?: () => void;
   onRenameExam: (examId: string, title: string) => Promise<void>;
@@ -96,22 +102,156 @@ interface ExamSection {
   qType: string;
   questions: QuestionRecord[];
   totalPoints: number;
+  isUniformPoints: boolean;
   headerText: string;
   subNote?: string;
 }
+
+type AnswerSpaceMode = 'compact' | 'standard' | 'spacious';
+
+const ANSWER_SPACE_OPTIONS: Array<{
+  id: AnswerSpaceMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'compact',
+    label: '纯卷紧凑',
+    desc: '不留作答框，大题间保留清晰间距与淡分隔线，适合看屏或另配草稿纸',
+  },
+  {
+    id: 'standard',
+    label: '演草做题',
+    desc: '常用打印档：解答/综合题预留 48–54mm 演草区（含图表大题约 44mm，尽量 2 题/页），选择题增加轻留白',
+  },
+  {
+    id: 'spacious',
+    label: '宽裕答题',
+    desc: '综合题下方预留约 120mm 宽裕书写区（约 1 题/页），适合大段算法代码作答',
+  },
+];
 
 function stripOptionPrefix(opt: string): string {
   return opt.trim().replace(/^\(?[A-F]\)?[\.\s、:：)）]+\s*/i, '');
 }
 
-function getWorkbookSpaceClass(qType: string): string {
+function buildExamHeaderText(subject: string, title: string): string {
+  const cleanSubj = (subject || '').trim();
+  const cleanTitle = (title || '').trim();
+  if (!cleanSubj) return cleanTitle;
+  if (!cleanTitle) return cleanSubj;
+  if (cleanTitle.toLowerCase().includes(cleanSubj.toLowerCase())) {
+    return cleanTitle;
+  }
+  return `${cleanSubj} · ${cleanTitle}`;
+}
+
+function buildExamFilename(subject: string, title: string, suffix: string): string {
+  const cleanSubj = (subject || '').trim();
+  const cleanTitle = (title || '').trim();
+  if (!cleanSubj || cleanTitle.toLowerCase().includes(cleanSubj.toLowerCase())) {
+    return `${cleanTitle || cleanSubj || '模拟试卷'}${suffix}`;
+  }
+  return `${cleanSubj}_${cleanTitle}${suffix}`;
+}
+
+/**
+ * Normalizes choice-question answer placeholder brackets `()` / `( )` / `（ ）` into uniform
+ * full-width `（  ）` while strictly skipping fenced code blocks and inline math `$...$`.
+ */
+function normalizeChoiceStem(rawStem: string): string {
+  if (!rawStem) return rawStem;
+  const segments = rawStem.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|\$\$[\s\S]+?\$\$|\$[^$\n]+?\$)/g);
+  return segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      return seg.replace(/[（(][\s\u3000]*[）)](?=\s*[。？！，、；：.,?!]?(\s|$|\n))/g, '（  ）');
+    })
+    .join('');
+}
+
+/**
+ * Ensures fill-in-the-blank stems always render a visible blank underline `______`
+ * even for stems ending directly with `为` / `=` / `则 $a=$。`.
+ */
+function normalizeFillStem(rawStem: string): string {
+  const trimmed = String(rawStem || '').trim();
+  if (!trimmed) return trimmed;
+  if (/_{2,}/.test(trimmed) || /\\underline\b/.test(trimmed) || /[（(]\s{2,}[）)]/.test(trimmed)) {
+    return trimmed;
+  }
+  const punctMatch = trimmed.match(/([。．.?？])$/);
+  if (punctMatch) {
+    return `${trimmed.slice(0, -1).trimEnd()} ______${punctMatch[1]}`;
+  }
+  return `${trimmed} ______`;
+}
+
+function estimateVisualWidth(rawOpt: string): number {
+  const plain = rawOpt
+    .replace(/\$\$[\s\S]*?\$\$/g, 'MMMMMMMMMM')
+    .replace(/\$[^$\n]+\$/g, (m) => m.slice(1, -1).replace(/\\[a-zA-Z]+/g, 'x'))
+    .replace(/[`*_]/g, '')
+    .trim();
+  let width = 0;
+  for (const ch of plain) {
+    width += /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch) ? 1 : 0.58;
+  }
+  return width;
+}
+
+function computeOptionColumns(options: string[]): 1 | 2 | 4 {
+  if (!options || options.length === 0) return 2;
+  const cleaned = options.map(stripOptionPrefix);
+  const hasBlock = cleaned.some(
+    (opt) =>
+      opt.includes('\n') ||
+      opt.includes('```') ||
+      opt.includes('$$') ||
+      opt.includes('|')
+  );
+  if (hasBlock) return 1;
+
+  const maxWidth = cleaned.reduce((max, opt) => Math.max(max, estimateVisualWidth(opt)), 0);
+  if (maxWidth <= 11 && cleaned.length >= 4) return 4;
+  if (maxWidth <= 26) return 2;
+  return 1;
+}
+
+function hasEmbeddedVisualBlock(stem: string): boolean {
+  if (!stem) return false;
+  if (/(?:```|~~~)\s*mermaid\b/i.test(stem)) return true;
+  if (/!\[[^\]]*\]\([^)]+\)/.test(stem)) return true;
+  // Detect Markdown table (header row with pipes followed by separator row)
+  if (/\|[^\n]+\|\s*\n\s*\|?[\s:—–|-]{3,}\|/.test(stem)) return true;
+  return false;
+}
+
+function getScratchSpaceSpec(
+  qType: string,
+  mode: AnswerSpaceMode,
+  hasVisual: boolean
+): { className: string; heightMm: number } {
+  if (mode === 'spacious') {
+    if (/作文|写作/.test(qType)) {
+      return { className: 'min-h-[340px] print:min-h-[132mm]', heightMm: 132 };
+    }
+    return { className: 'min-h-[320px] print:min-h-[120mm]', heightMm: 120 };
+  }
+  // Default 'standard' (演草做题): Math 解答题 ~48mm, other text subjective ~54mm (2 per A4 page), table/Mermaid subjective ~44mm
   if (/小作文/.test(qType)) {
-    return 'min-h-[400px] print:min-h-[480px]';
+    return { className: 'min-h-[230px] print:min-h-[85mm]', heightMm: 85 };
   }
   if (/大作文|写作/.test(qType)) {
-    return 'min-h-[540px] print:min-h-[640px]';
+    return { className: 'min-h-[290px] print:min-h-[110mm]', heightMm: 110 };
   }
-  return 'min-h-[420px] print:min-h-[520px]';
+  if (hasVisual) {
+    return { className: 'min-h-[145px] print:min-h-[44mm]', heightMm: 44 };
+  }
+  if (/解答/.test(qType)) {
+    return { className: 'min-h-[155px] print:min-h-[48mm]', heightMm: 48 };
+  }
+  return { className: 'min-h-[170px] print:min-h-[54mm]', heightMm: 54 };
 }
 
 function getSectionSubNote(qType: string): string | undefined {
@@ -163,6 +303,7 @@ function groupQuestionsIntoSections(questions: QuestionRecord[]): ExamSection[] 
       qType,
       questions: list,
       totalPoints,
+      isUniformPoints,
       headerText,
       subNote: getSectionSubNote(qType),
     });
@@ -390,7 +531,10 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
   // Paper View, PDF Export & Bulk Wrong-Book Marking States
   const [showAnswers, setShowAnswers] = useState(false);
-  const [workbookSpacing, setWorkbookSpacing] = useState(true);
+  const [answerSpaceMode, setAnswerSpaceMode] = useState<AnswerSpaceMode>('standard');
+  const [preparingPrint, setPreparingPrint] = useState(false);
+  const [showPrintTip, setShowPrintTip] = useState(false);
+  const isNativeWebView = useMemo(() => isCapacitorNativeWebView(), []);
   const [selectedPracticeOptions, setSelectedPracticeOptions] = useState<Record<string, number>>(
     {}
   );
@@ -411,6 +555,31 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     setConfirmDeleteCurrent(false);
     setMcqChecked(false);
   }, [activeExam?.id, activeExam?.title]);
+
+  // Also scope native Ctrl+P / Cmd+P when viewing an exam paper
+  useEffect(() => {
+    if (!activeExam) return;
+    let detachNativePrint: (() => void) | null = null;
+    const onBeforePrint = () => {
+      if (document.body.classList.contains('printing-exam')) return;
+      const suffix = showAnswers ? '_含答案解析' : '_纯试卷';
+      detachNativePrint = attachExamPrintContext({
+        title: buildExamFilename(activeExam.subject, activeExam.title, suffix),
+        runningHeader: buildExamHeaderText(activeExam.subject, activeExam.title),
+      });
+    };
+    const onAfterPrint = () => {
+      detachNativePrint?.();
+      detachNativePrint = null;
+    };
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
+    return () => {
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
+      detachNativePrint?.();
+    };
+  }, [activeExam, showAnswers]);
 
   useEffect(() => {
     setBatchSelectedExamIds((prev) => prev.filter((id) => exams.some((e) => e.id === id)));
@@ -466,6 +635,15 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     () => activeQuestions.reduce((sum, q) => sum + (q.score_points || 0), 0),
     [activeQuestions]
   );
+  const displayDurationMin = useMemo(() => {
+    if (!activeExam) return 90;
+    const rawDur = Number(activeExam.duration_min) || 90;
+    if (rawDur >= 150) return rawDur;
+    if (totalPaperPoints >= 150 || activeExam.mode === '全书考核') {
+      return 180;
+    }
+    return rawDur;
+  }, [activeExam, totalPaperPoints]);
 
   const mcqEvalSummary = useMemo(() => {
     const objectiveQuestions = activeQuestions.filter(
@@ -618,11 +796,19 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
     const allowPastExamRef = !(mode === '错题回顾' && reviewStrategy === 'original') && usePastExams;
 
+    const effectiveDurationMin = resolveExamDurationMin({
+      subject,
+      mode,
+      counts: activeCounts,
+      requestedDurationMin: durationMin,
+      subjectConfigs: subjects,
+    });
+
     await onStartGenerateExam({
       subject,
       units: payloadUnits,
       materialIds: selectedMaterialIds.length > 0 ? selectedMaterialIds : undefined,
-      durationMin,
+      durationMin: effectiveDurationMin,
       difficulty: effectiveDifficulty,
       allocationMode,
       questionCounts: activeCounts,
@@ -719,10 +905,19 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     }
   };
 
-  const handlePrintPdf = () => {
-    setTimeout(() => {
-      window.print();
-    }, 60);
+  const handlePrintPdf = async () => {
+    if (!paperRef.current || !activeExam || preparingPrint) return;
+    setShowPrintTip(true);
+    setPreparingPrint(true);
+    try {
+      const suffix = showAnswers ? '_含答案解析' : '_纯试卷';
+      await printExamPaper(paperRef.current, {
+        title: buildExamFilename(activeExam.subject, activeExam.title, suffix),
+        runningHeader: buildExamHeaderText(activeExam.subject, activeExam.title),
+      });
+    } finally {
+      setPreparingPrint(false);
+    }
   };
 
   const handleClientPdfDownload = async () => {
@@ -730,7 +925,8 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
     const suffix = showAnswers ? '_含答案解析' : '_纯试卷';
     await onStartPdfExport(paperRef.current, {
       examId: activeExam.id,
-      filename: `${activeExam.subject}_${activeExam.title}${suffix}`,
+      filename: buildExamFilename(activeExam.subject, activeExam.title, suffix),
+      headerText: buildExamHeaderText(activeExam.subject, activeExam.title),
     });
   };
 
@@ -811,7 +1007,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
+    <div className="exam-print-layout grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
       {/* Left Column: Exam Parameters */}
       <div className="lg:col-span-5 space-y-6 no-print">
         <section className="academic-card rounded-2xl p-6 sm:p-7">
@@ -1189,7 +1385,10 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setCustomCounts(getRealExamFullCounts(subject, subjects))}
+                        onClick={() => {
+                          setCustomCounts(getRealExamFullCounts(subject, subjects));
+                          setDurationMin(180);
+                        }}
                         className="text-[11px] font-medium text-[var(--text-primary)] hover:underline"
                       >
                         真题全卷上限
@@ -1438,7 +1637,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       </div>
 
       {/* Right Column: Authentic Kaoyan Exam Paper Preview & Print Export */}
-      <div className="lg:col-span-7 space-y-5">
+      <div className="exam-print-root lg:col-span-7 space-y-5">
         {/* Paper Toolbar (Mobile-first responsive layout, touch targets >= 44px, zero clipping) */}
         <div className="academic-card rounded-2xl p-4 sm:px-5 space-y-3 no-print">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1647,19 +1846,30 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
 
           {activeExam && (
             <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-subtle)]">
-              <button
-                type="button"
-                onClick={() => setWorkbookSpacing((v) => !v)}
-                title="开启后在大题下方保留做题本式留白区，方便手写演算或导出刷题"
-                className={`min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap ${
-                  workbookSpacing
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
+              <div
+                role="group"
+                aria-label="作答留白档位"
+                className="col-span-2 sm:col-span-1 inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5 min-h-[42px]"
               >
-                <PenLine className="w-3.5 h-3.5 shrink-0" />
-                <span>{workbookSpacing ? '留白：开' : '留白：关'}</span>
-              </button>
+                {ANSWER_SPACE_OPTIONS.map((opt) => {
+                  const active = answerSpaceMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      title={opt.desc}
+                      onClick={() => setAnswerSpaceMode(opt.id)}
+                      className={`flex-1 sm:flex-none min-h-[36px] px-2.5 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-[var(--bg-surface)] text-[var(--accent-text)] shadow-xs border border-[var(--accent)]/35'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
 
               <button
                 type="button"
@@ -1692,33 +1902,86 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                 <span>加入错题本 ({selectedMarkQuestionIds.length})</span>
               </button>
 
-              <button
-                type="button"
-                disabled={exportingPdf}
-                onClick={handleClientPdfDownload}
-                className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white transition-colors whitespace-nowrap shadow-xs"
-              >
-                {exportingPdf ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    <span>生成 PDF 中...</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-3.5 h-3.5 shrink-0" />
-                    <span>{showAnswers ? '导出含答案 PDF' : '导出纯试卷 PDF'}</span>
-                  </>
-                )}
-              </button>
+              {isNativeWebView ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={exportingPdf}
+                    onClick={handleClientPdfDownload}
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white transition-colors whitespace-nowrap shadow-xs"
+                  >
+                    {exportingPdf ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>生成 PDF 中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>{showAnswers ? '导出含答案 PDF' : '导出纯试卷 PDF'}</span>
+                      </>
+                    )}
+                  </button>
 
-              <button
-                type="button"
-                onClick={handlePrintPdf}
-                className="hidden sm:inline-flex min-h-[42px] items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors whitespace-nowrap"
-              >
-                <Printer className="w-3.5 h-3.5 shrink-0" />
-                <span>桌面打印</span>
-              </button>
+                  <button
+                    type="button"
+                    disabled={preparingPrint}
+                    onClick={() => void handlePrintPdf()}
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60 transition-colors whitespace-nowrap"
+                  >
+                    {preparingPrint ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <Printer className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>系统打印</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={preparingPrint}
+                    onClick={() => void handlePrintPdf()}
+                    title="推荐：浏览器矢量打印导出，公式与文字高清可选中、无位图压缩"
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white transition-colors whitespace-nowrap shadow-xs"
+                  >
+                    {preparingPrint ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>准备矢量排版...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Printer className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {showAnswers ? '导出含答案矢量 PDF' : '导出矢量 PDF（推荐）'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={exportingPdf}
+                    onClick={handleClientPdfDownload}
+                    title="直接生成并下载 .pdf 文件（按题块分页，适合一键保存）"
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60 transition-colors whitespace-nowrap"
+                  >
+                    {exportingPdf ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>生成中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Download className="w-3.5 h-3.5 shrink-0" />
+                        <span>直接下载 .pdf</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              )}
 
               {onGoToGrader && (
                 <button
@@ -1736,7 +1999,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                 <MockExamTimer
                   token={token}
                   subject={activeExam.subject || subject}
-                  durationMin={activeExam.duration_min}
+                  durationMin={displayDurationMin}
                   resetKey={`${activeExam.id}::${activeExam.title}`}
                   pauseSignal={timerPauseSignal}
                 />
@@ -1819,6 +2082,22 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   将错选 {mcqEvalSummary.wrongIds.length} 题入错题本
                 </button>
               )}
+            </div>
+          )}
+
+          {activeExam && showPrintTip && !isNativeWebView && (
+            <div className="no-print text-xs text-[var(--text-secondary)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-xl px-3.5 py-2 flex items-start justify-between gap-2">
+              <span>
+                矢量导出提示：在打印弹窗中将目标打印机选为<strong>「另存为 PDF」</strong>，并在「更多设置」里<strong>取消勾选浏览器默认的「页眉和页脚」</strong>（试卷已自带页眉与页码）。
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowPrintTip(false)}
+                aria-label="关闭矢量导出提示"
+                className="shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)] p-0.5"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -1910,11 +2189,12 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
         {activeExam ? (
           <article
             ref={paperRef}
-            className="academic-card rounded-2xl p-6 sm:p-10 md:px-12 print:border-none print:p-0 print:shadow-none"
+            data-exam-spacing={answerSpaceMode}
+            className="exam-print-paper academic-card rounded-2xl p-6 sm:p-10 md:px-12 print:border-none print:p-0 print:shadow-none"
           >
-            <div className="max-w-3xl mx-auto space-y-7">
+            <div className="exam-print-body max-w-3xl mx-auto space-y-7">
               {/* Formal Kaoyan Exam Masthead (Zero spoilers / zero knowledge points on front paper) */}
-              <header className="space-y-4 pb-5 border-b-2 border-[var(--text-primary)] print:border-slate-900">
+              <header className="exam-masthead space-y-4 pb-5 border-b-2 border-[var(--text-primary)] print:border-slate-900">
                 <div className="text-center space-y-2">
                   <div className="text-xs tracking-[0.2em] text-[var(--text-muted)] font-medium">
                     全国硕士研究生招生考试 · 阶段模拟试题
@@ -1990,30 +2270,36 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-0.5">
                     <span>科目：{activeExam.subject}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">考试时间：{activeExam.duration_min} 分钟</span>
+                    <span className="tabular-nums">考试时间：{displayDurationMin} 分钟</span>
                     <span aria-hidden="true">·</span>
                     <span className="tabular-nums">满分：{totalPaperPoints} 分</span>
                   </div>
                 </div>
 
-                {/* Candidate Strip & Instructions */}
-                <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 font-serif">
-                    <span>考生姓名：______________</span>
-                    <span>准考证号：____________________</span>
+                {/* Candidate Strip & Exam Instructions */}
+                <div className="exam-candidate-strip pt-3 border-t border-[var(--border-subtle)] grid grid-cols-2 gap-x-6 gap-y-2 text-xs text-[var(--text-secondary)] font-serif">
+                  <div className="exam-candidate-field flex items-baseline gap-1.5 whitespace-nowrap">
+                    <span className="shrink-0">考生姓名：</span>
+                    <span className="exam-fill-line flex-1 border-b border-[var(--text-secondary)]/70 min-w-[80px] h-[0.95em] translate-y-[1px]" />
                   </div>
-                  <span className="text-[11px] text-[var(--text-muted)] print:text-slate-600">
-                    共 {activeQuestions.length} 题 · 请保持卷面整洁
-                  </span>
+                  <div className="exam-candidate-field flex items-baseline gap-1.5 whitespace-nowrap">
+                    <span className="shrink-0">准考证号：</span>
+                    <span className="exam-fill-line flex-1 border-b border-[var(--text-secondary)]/70 min-w-[90px] h-[0.95em] translate-y-[1px]" />
+                  </div>
+                </div>
+
+                <div className="exam-instructions-box rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                  <span className="font-semibold text-[var(--text-primary)]">考生注意事项：</span>
+                  1. 答题前请认真核对科目名称与试题数量，保持卷面整洁；2. 选择题请将正确选项字母填入题干括号内；3. 综合应用与解答题须写出必要的分析、推导、算法或演算步骤。
                 </div>
               </header>
 
               {/* Sectioned Real-Exam Questions (Grouped by Question Type, NO knowledge_point leaked) */}
-              <section className="space-y-8">
+              <section className="exam-sections space-y-8">
                 {examSections.map((sec) => (
-                  <div key={sec.qType} className="space-y-5">
+                  <div key={sec.qType} className="exam-section-block space-y-5">
                     {/* Formal Section Header */}
-                    <div className="print-avoid-break pb-2 border-b border-[var(--border-subtle)] space-y-0.5">
+                    <div className="section-header print-avoid-break pb-2 border-b border-[var(--border-subtle)] space-y-0.5">
                       <h2 className="text-[15px] font-bold text-[var(--text-primary)] font-serif tracking-wide">
                         {sec.headerText}
                       </h2>
@@ -2022,7 +2308,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                       )}
                     </div>
 
-                    <div className="space-y-6">
+                    <div className="exam-questions-list space-y-6">
                       {sec.questions.map((q) => {
                         const selectedIdx = selectedPracticeOptions[q.id];
                         const hasOptions =
@@ -2030,26 +2316,55 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                         const isChoiceQuestion =
                           hasOptions || /选择|单选|多选/.test(q.q_type || '');
                         const isFillBlank = /填空/.test(q.q_type || '');
+                        const isSubjective = !isChoiceQuestion && !isFillBlank;
+                        const displayStem = isChoiceQuestion
+                          ? normalizeChoiceStem(q.stem)
+                          : isFillBlank
+                          ? normalizeFillStem(q.stem)
+                          : q.stem;
+                        const optionCols = hasOptions
+                          ? computeOptionColumns(q.options_json!)
+                          : 2;
+                        const screenOptionGridClass =
+                          optionCols === 4
+                            ? 'grid-cols-2 sm:grid-cols-4'
+                            : optionCols === 1
+                            ? 'grid-cols-1'
+                            : 'grid-cols-1 sm:grid-cols-2';
+
+                        const scratchSpec = isSubjective
+                          ? getScratchSpaceSpec(
+                              q.q_type || '',
+                              answerSpaceMode,
+                              hasEmbeddedVisualBlock(q.stem || '')
+                            )
+                          : null;
 
                         const isMarked = selectedMarkQuestionIds.includes(q.id);
 
                         return (
                           <div
                             key={q.id}
-                            className="print-avoid-break space-y-3 pb-4 border-b border-[var(--border-subtle)]/50 last:border-b-0 print:border-b-0 print:pb-2"
+                            className={`question-item print-avoid-break space-y-3 pb-4 border-b border-[var(--border-subtle)]/50 last:border-b-0 print:border-b-0 print:pb-2 ${
+                              isSubjective
+                                ? 'question-item--subjective'
+                                : 'question-item--objective'
+                            }`}
                           >
-                            {/* Question Number + Stem + Screen-Only Wrong-Book Checkbox */}
-                            <div className="flex items-start gap-2.5">
-                              <div className="shrink-0 pt-[2px] flex items-baseline gap-1 font-serif">
+                            {/* Strict DOM Block 1: Question Number + Stem (+ embedded code/table/diagram in natural order) */}
+                            <div className="question-stem flex items-start gap-2.5">
+                              <div className="question-num shrink-0 pt-[2px] flex items-baseline gap-1 font-serif">
                                 <span className="text-[15px] font-bold text-[var(--text-primary)] tabular-nums">
                                   {q.q_num}.
                                 </span>
-                                <span className="text-[11px] text-[var(--text-muted)] font-sans tabular-nums">
-                                  ({q.score_points}分)
-                                </span>
+                                {!isChoiceQuestion && !(isFillBlank && sec.isUniformPoints) && (
+                                  <span className="question-score text-[11px] text-[var(--text-muted)] font-sans tabular-nums">
+                                    ({q.score_points}分)
+                                  </span>
+                                )}
                               </div>
-                              <div className="flex-1 min-w-0">
-                                <MathText content={q.stem} className="text-[15px]" />
+                              <div className="question-stem-body flex-1 min-w-0">
+                                <MathText content={displayStem} className="text-[15px]" />
                               </div>
                               <div className="no-print pdf-exclude shrink-0 flex items-center gap-1.5">
                                 <label
@@ -2085,9 +2400,12 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               </div>
                             </div>
 
-                            {/* Options: Clickable cards on screen, clean plain choices on print/PDF */}
+                            {/* Strict DOM Block 2: Row-major CSS Grid Options (4 / 2 / 1 cols adaptive, zero column-count) */}
                             {hasOptions && (
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pl-6 print:gap-y-1.5 print:gap-x-6 print:pt-0.5">
+                              <div
+                                data-cols={optionCols}
+                                className={`question-options grid ${screenOptionGridClass} gap-2.5 pl-6 print:gap-y-1.5 print:gap-x-5 print:pt-0.5`}
+                              >
                                 {q.options_json!.map((opt, idx) => {
                                   const isSelected = selectedIdx === idx;
                                   const letter = OPTION_LETTERS[idx] || String(idx + 1);
@@ -2145,25 +2463,17 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                               </div>
                             )}
 
-                            {/* Workbook-style Blank Answer Area (big/essay questions only; choice & fill-in-the-blank have no scratch box) */}
-                            {!isChoiceQuestion &&
-                              !isFillBlank &&
-                              (workbookSpacing ? (
-                                <div
-                                  className={`pdf-workbook-box ml-6 mt-3 rounded-xl border border-dashed border-[var(--border-subtle)]/90 bg-[var(--bg-canvas)]/45 p-3 flex flex-col justify-between print:border-0 print:bg-transparent print:p-0 print:rounded-none ${getWorkbookSpaceClass(
-                                    q.q_type || ''
-                                  )}`}
-                                >
-                                  <span
-                                    aria-hidden="true"
-                                    className="print:hidden no-print text-[11px] text-[var(--text-muted)]/60 select-none"
-                                  >
-                                    解答与演算留白区
-                                  </span>
-                                </div>
-                              ) : (
-                                <div className="hidden print:block pdf-only h-24" />
-                              ))}
+                            {/* Strict DOM Block 3: Print-friendly lined scratch / answer area (shown in 演草做题 / 宽裕答题) */}
+                            {isSubjective && answerSpaceMode !== 'compact' && scratchSpec && (
+                              <div
+                                data-scratch-mm={scratchSpec.heightMm}
+                                className={`pdf-workbook-box exam-scratch-box print-avoid-break relative ml-6 mt-3 rounded-lg border border-dashed border-[#bbbbbb] p-2.5 flex flex-col justify-between ${scratchSpec.className}`}
+                              >
+                                <span className="exam-scratch-label self-end text-[10px] tracking-wider text-[#9ca3af] select-none font-serif">
+                                  作答 / 演算区
+                                </span>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -2173,24 +2483,27 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               </section>
 
               {/* Formal Paper End Marker */}
-              <div className="pt-4 text-center text-xs tracking-[0.25em] text-[var(--text-muted)] font-serif">
+              <div className="exam-end-marker clear-both pt-4 text-center text-xs tracking-[0.25em] text-[var(--text-muted)] font-serif">
                 — 试题部分到此结束 —
               </div>
 
               {/* Answer, Knowledge Focus & Rubric Section (Completely hidden & excluded from print when showAnswers is false) */}
               {showAnswers && activeQuestions.length > 0 && (
-                <section className="print-page-break pt-7 border-t-2 border-[var(--border-subtle)] space-y-6">
-                  <div className="space-y-1.5">
+                <section className="exam-answers-section print-page-break pt-7 border-t-2 border-[var(--border-subtle)] space-y-6">
+                  <div className="exam-answers-header space-y-1.5">
                     <h2 className="text-lg font-bold text-[var(--text-primary)] font-serif">
                       参考答案、考查重点与采分点解析
                     </h2>
-                    <p className="text-xs text-[var(--text-muted)]">
-                      {activeExam.title} · {activeExam.subject} · {activeExam.difficulty}难度（点击顶部「隐藏答案与考点」后打印将不包含本页）
+                    <p className="exam-answers-subtitle text-xs text-[var(--text-muted)]">
+                      {buildExamHeaderText(activeExam.subject, activeExam.title)} · {activeExam.difficulty}难度
+                      <span className="no-print pdf-exclude print:hidden">
+                        （点击顶部「隐藏答案与考点」后打印将不包含本页）
+                      </span>
                     </p>
                   </div>
 
                   {/* Moved Here: Exam Scope & Knowledge Self-Assessment Checklist */}
-                  <div className="print-avoid-break academic-subtle rounded-xl p-4 sm:p-5 space-y-3.5">
+                  <div className="exam-scope-box print-avoid-break academic-subtle rounded-xl p-4 sm:p-5 space-y-3.5">
                     <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
                       <span className="font-semibold text-[var(--text-primary)]">考查重点范围：</span>
                       {activeExam.units}
@@ -2233,36 +2546,46 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                   </div>
 
                   {/* Per-question Answers, Knowledge Point & Rubric */}
-                  <div className="space-y-6">
-                    {activeQuestions.map((q) => (
-                      <div
-                        key={`ans-${q.id}`}
-                        className="print-avoid-break pb-5 border-b border-[var(--border-subtle)] last:border-b-0 space-y-3"
-                      >
-                        <div className="text-xs font-semibold text-[var(--text-primary)] flex flex-wrap items-center gap-2">
-                          <span className="font-mono tabular-nums">第 {q.q_num} 题</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-[var(--text-secondary)] font-normal">{q.q_type}</span>
-                          {q.knowledge_point && (
-                            <span className="px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium">
-                              考查重点：{q.knowledge_point}
-                            </span>
-                          )}
-                        </div>
-                        <div className="academic-subtle rounded-xl p-4 space-y-1.5 text-sm">
-                          <div className="text-xs font-semibold text-[var(--accent-text)]">
-                            参考答案
+                  <div className="exam-answers-list space-y-6">
+                    {activeQuestions.map((q) => {
+                      const hasAnsOptions =
+                        Array.isArray(q.options_json) && q.options_json.length > 0;
+                      const isSubjectiveAns =
+                        !hasAnsOptions && !/选择|单选|多选|填空/.test(q.q_type || '');
+                      return (
+                        <div
+                          key={`ans-${q.id}`}
+                          className={`exam-answer-item pb-5 border-b border-[var(--border-subtle)] last:border-b-0 space-y-3 ${
+                            isSubjectiveAns
+                              ? 'exam-answer-item--subjective'
+                              : 'exam-answer-item--objective print-avoid-break'
+                          }`}
+                        >
+                          <div className="exam-answer-head text-xs font-semibold text-[var(--text-primary)] flex flex-wrap items-center gap-2">
+                            <span className="font-mono tabular-nums">第 {q.q_num} 题</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[var(--text-secondary)] font-normal">{q.q_type}</span>
+                            {q.knowledge_point && (
+                              <span className="exam-answer-kp-badge px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium">
+                                考查重点：{q.knowledge_point}
+                              </span>
+                            )}
                           </div>
-                          <MathText content={q.answer} className="text-sm" />
-                        </div>
-                        <div className="text-sm text-[var(--text-secondary)] pl-1 space-y-1.5">
-                          <div className="text-xs font-semibold text-[var(--text-secondary)]">
-                            详细解析与采分点
+                          <div className="exam-answer-box academic-subtle rounded-xl p-4 space-y-1.5 text-sm">
+                            <div className="exam-answer-subheading text-xs font-semibold text-[var(--accent-text)]">
+                              参考答案
+                            </div>
+                            <MathText content={q.answer} className="text-sm" />
                           </div>
-                          <MathText content={q.analysis} className="text-sm" />
+                          <div className="exam-analysis-box text-sm text-[var(--text-secondary)] pl-1 space-y-1.5">
+                            <div className="exam-answer-subheading text-xs font-semibold text-[var(--text-secondary)]">
+                              详细解析与采分点
+                            </div>
+                            <MathText content={q.analysis} className="text-sm" />
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   {Array.isArray(activeExam.web_sources) && activeExam.web_sources.length > 0 && (

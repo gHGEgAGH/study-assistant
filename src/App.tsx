@@ -89,52 +89,107 @@ import {
   setCountdownExamYear,
 } from './lib/examCountdown';
 
-const ExamGeneratorTab = lazy(() =>
-  import('./components/ExamGeneratorTab').then((m) => ({ default: m.ExamGeneratorTab }))
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>,
+  chunkKey: string
+) {
+  return lazy(async () => {
+    try {
+      const mod = await factory();
+      try {
+        sessionStorage.removeItem(`stepwise_chunk_retry_${chunkKey}`);
+      } catch {
+        // ignore storage errors
+      }
+      return mod;
+    } catch (firstErr) {
+      // Retry once after a brief pause (handles transient Vite dep re-optimization / network blips)
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        return await factory();
+      } catch {
+        const storageKey = `stepwise_chunk_retry_${chunkKey}`;
+        let alreadyReloaded = false;
+        try {
+          alreadyReloaded = sessionStorage.getItem(storageKey) === '1';
+          if (!alreadyReloaded) {
+            sessionStorage.setItem(storageKey, '1');
+          }
+        } catch {
+          alreadyReloaded = true;
+        }
+        if (!alreadyReloaded && typeof window !== 'undefined') {
+          window.location.reload();
+          return new Promise<{ default: T }>(() => {});
+        }
+        throw firstErr;
+      }
+    }
+  });
+}
+
+const ExamGeneratorTab = lazyWithRetry(
+  () => import('./components/ExamGeneratorTab').then((m) => ({ default: m.ExamGeneratorTab })),
+  'ExamGeneratorTab'
 );
-const MaterialsLibraryTab = lazy(() =>
-  import('./components/MaterialsLibraryTab').then((m) => ({ default: m.MaterialsLibraryTab }))
+const MaterialsLibraryTab = lazyWithRetry(
+  () => import('./components/MaterialsLibraryTab').then((m) => ({ default: m.MaterialsLibraryTab })),
+  'MaterialsLibraryTab'
 );
-const VisionGraderTab = lazy(() =>
-  import('./components/VisionGraderTab').then((m) => ({ default: m.VisionGraderTab }))
+const VisionGraderTab = lazyWithRetry(
+  () => import('./components/VisionGraderTab').then((m) => ({ default: m.VisionGraderTab })),
+  'VisionGraderTab'
 );
-const EssayGraderTab = lazy(() =>
-  import('./components/EssayGraderTab').then((m) => ({ default: m.EssayGraderTab }))
+const EssayGraderTab = lazyWithRetry(
+  () => import('./components/EssayGraderTab').then((m) => ({ default: m.EssayGraderTab })),
+  'EssayGraderTab'
 );
-const PastExamsTab = lazy(() =>
-  import('./components/PastExamsTab').then((m) => ({ default: m.PastExamsTab }))
+const PastExamsTab = lazyWithRetry(
+  () => import('./components/PastExamsTab').then((m) => ({ default: m.PastExamsTab })),
+  'PastExamsTab'
 );
-const WrongBookTab = lazy(() =>
-  import('./components/WrongBookTab').then((m) => ({ default: m.WrongBookTab }))
+const WrongBookTab = lazyWithRetry(
+  () => import('./components/WrongBookTab').then((m) => ({ default: m.WrongBookTab })),
+  'WrongBookTab'
 );
-const ReviewAdvisorTab = lazy(() =>
-  import('./components/ReviewAdvisorTab').then((m) => ({ default: m.ReviewAdvisorTab }))
+const ReviewAdvisorTab = lazyWithRetry(
+  () => import('./components/ReviewAdvisorTab').then((m) => ({ default: m.ReviewAdvisorTab })),
+  'ReviewAdvisorTab'
 );
-const SettingsDrawer = lazy(() =>
-  import('./components/SettingsDrawer').then((m) => ({ default: m.SettingsDrawer }))
+const SettingsDrawer = lazyWithRetry(
+  () => import('./components/SettingsDrawer').then((m) => ({ default: m.SettingsDrawer })),
+  'SettingsDrawer'
 );
-const StudyDashboardTab = lazy(() =>
-  import('./components/StudyDashboardTab').then((m) => ({ default: m.StudyDashboardTab }))
+const StudyDashboardTab = lazyWithRetry(
+  () => import('./components/StudyDashboardTab').then((m) => ({ default: m.StudyDashboardTab })),
+  'StudyDashboardTab'
 );
-const DailyReviewTab = lazy(() =>
-  import('./components/DailyReviewTab').then((m) => ({ default: m.DailyReviewTab }))
+const DailyReviewTab = lazyWithRetry(
+  () => import('./components/DailyReviewTab').then((m) => ({ default: m.DailyReviewTab })),
+  'DailyReviewTab'
 );
-const ReviewQueueTab = lazy(() =>
-  import('./components/ReviewQueueTab').then((m) => ({ default: m.ReviewQueueTab }))
+const ReviewQueueTab = lazyWithRetry(
+  () => import('./components/ReviewQueueTab').then((m) => ({ default: m.ReviewQueueTab })),
+  'ReviewQueueTab'
 );
-const StudyAnalyticsTab = lazy(() =>
-  import('./components/StudyAnalyticsTab').then((m) => ({ default: m.StudyAnalyticsTab }))
+const StudyAnalyticsTab = lazyWithRetry(
+  () => import('./components/StudyAnalyticsTab').then((m) => ({ default: m.StudyAnalyticsTab })),
+  'StudyAnalyticsTab'
 );
-const KnowledgeReviewSession = lazy(() =>
-  import('./components/KnowledgeReviewSession').then((m) => ({
-    default: m.KnowledgeReviewSession,
-  }))
+const KnowledgeReviewSession = lazyWithRetry(
+  () =>
+    import('./components/KnowledgeReviewSession').then((m) => ({
+      default: m.KnowledgeReviewSession,
+    })),
+  'KnowledgeReviewSession'
 );
-const KnowledgeDeckTab = lazy(() =>
-  import('./components/KnowledgeDeckTab').then((m) => ({ default: m.KnowledgeDeckTab }))
+const KnowledgeDeckTab = lazyWithRetry(
+  () => import('./components/KnowledgeDeckTab').then((m) => ({ default: m.KnowledgeDeckTab })),
+  'KnowledgeDeckTab'
 );
-const StudyGoalConfigPanel = lazy(() =>
-  import('./components/StudyGoalConfigPanel').then((m) => ({ default: m.StudyGoalConfigPanel }))
+const StudyGoalConfigPanel = lazyWithRetry(
+  () => import('./components/StudyGoalConfigPanel').then((m) => ({ default: m.StudyGoalConfigPanel })),
+  'StudyGoalConfigPanel'
 );
 
 declare global {
@@ -1197,7 +1252,10 @@ export default function App() {
   }, [examGenTask, startExamGeneration]);
 
   const startPdfExport = useCallback(
-    async (element: HTMLElement, options: { examId: string; filename: string }) => {
+    async (
+      element: HTMLElement,
+      options: { examId: string; filename: string; headerText?: string }
+    ) => {
       if (pdfBlobUrlRef.current) {
         URL.revokeObjectURL(pdfBlobUrlRef.current);
         pdfBlobUrlRef.current = null;
@@ -1217,6 +1275,7 @@ export default function App() {
         const { exportExamElementToPdf } = await import('./lib/pdfExport');
         const result = await exportExamElementToPdf(element, {
           filename: options.filename,
+          headerText: options.headerText,
           onProgressDetail: (detail) => {
             setPdfExportTask((prev) =>
               prev && prev.id === taskId && prev.status === 'running'

@@ -24,11 +24,25 @@ function loadMermaid(): Promise<MermaidApi> {
             startOnLoad: false,
             securityLevel: 'strict',
             theme: 'neutral',
+            htmlLabels: false,
             fontFamily:
-              '-apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif',
+              'SimSun, "Noto Serif SC", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif',
+            themeVariables: {
+              background: '#ffffff',
+              primaryColor: '#ffffff',
+              primaryBorderColor: '#111827',
+              primaryTextColor: '#111827',
+              secondaryColor: '#f8fafc',
+              tertiaryColor: '#ffffff',
+              lineColor: '#111827',
+              edgeLabelBackground: '#ffffff',
+            },
             flowchart: {
               htmlLabels: false,
               useMaxWidth: true,
+              nodeSpacing: 26,
+              rankSpacing: 32,
+              padding: 8,
             },
             sequence: {
               useMaxWidth: true,
@@ -48,6 +62,39 @@ function loadMermaid(): Promise<MermaidApi> {
       });
   }
   return mermaidLoadPromise;
+}
+
+/**
+ * Cleans rendered Mermaid SVG to ensure pure SVG output without stray hidden accessibility/
+ * foreignObject fragments that some PDF/print pipelines dump as scattered plain text below the figure.
+ */
+function cleanMermaidSvg(rawSvg: string): string {
+  if (typeof DOMParser === 'undefined') return rawSvg;
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawSvg, 'image/svg+xml');
+    const svgEl = doc.querySelector('svg');
+    if (!svgEl || doc.querySelector('parsererror')) return rawSvg;
+
+    // Remove stray <desc> / <title> metadata nodes that print extractors sometimes dump as text
+    svgEl.querySelectorAll('desc, title').forEach((n) => n.remove());
+
+    // Normalize width/height to allow proportional scaling inside max-height constraints in print
+    const viewBox = svgEl.getAttribute('viewBox');
+    if (viewBox) {
+      const parts = viewBox.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        svgEl.setAttribute('width', `${Math.ceil(parts[2])}`);
+        svgEl.setAttribute('height', `${Math.ceil(parts[3])}`);
+      }
+    }
+    svgEl.style.maxWidth = '100%';
+    svgEl.style.height = 'auto';
+
+    return new XMLSerializer().serializeToString(svgEl);
+  } catch {
+    return rawSvg;
+  }
 }
 
 function enqueueRender<T>(task: () => Promise<T>): Promise<T> {
@@ -109,10 +156,11 @@ const MermaidBlockInner: React.FC<MermaidBlockProps> = ({ code }) => {
         const mermaid = await loadMermaid();
         if (cancelled) return;
         const result = await mermaid.render(renderId, normalizedCode);
-        const renderedSvg = result?.svg?.trim() || '';
-        if (!renderedSvg) {
+        const rawSvg = result?.svg?.trim() || '';
+        if (!rawSvg) {
           throw new Error('渲染结果为空');
         }
+        const renderedSvg = cleanMermaidSvg(rawSvg);
         cacheSvg(normalizedCode, renderedSvg);
         if (!cancelled) {
           setSvg(renderedSvg);
@@ -137,7 +185,7 @@ const MermaidBlockInner: React.FC<MermaidBlockProps> = ({ code }) => {
 
   if (errorMsg) {
     return (
-      <div className="my-3 rounded-xl border border-amber-500/35 bg-[var(--bg-subtle)] overflow-hidden print-avoid-break">
+      <div className="diagram-wrap my-3 rounded-xl border border-amber-500/35 bg-[var(--bg-subtle)] overflow-hidden print-avoid-break">
         <div className="px-3.5 py-2 text-xs text-amber-700 dark:text-amber-300 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
           <span>结构图渲染失败，已降级展示原始结构文本</span>
           <span className="font-mono text-[10px] opacity-75">mermaid</span>
@@ -151,7 +199,7 @@ const MermaidBlockInner: React.FC<MermaidBlockProps> = ({ code }) => {
 
   if (!svg) {
     return (
-      <div className="mermaid-diagram-frame my-3 rounded-xl border p-4 text-center text-xs text-[#6b7280] print-avoid-break">
+      <div className="diagram-wrap mermaid-diagram-frame my-3 rounded-xl border p-4 text-center text-xs text-[#6b7280] print-avoid-break">
         正在渲染结构示意图...
       </div>
     );
@@ -159,7 +207,7 @@ const MermaidBlockInner: React.FC<MermaidBlockProps> = ({ code }) => {
 
   return (
     <div
-      className="mermaid-diagram-frame my-3 rounded-xl border overflow-x-auto p-3 sm:p-4 print-avoid-break"
+      className="diagram-wrap mermaid-diagram-frame my-3 rounded-xl border overflow-x-auto p-3 sm:p-4 print-avoid-break"
       role="img"
       aria-label="结构示意图"
     >
@@ -173,3 +221,4 @@ const MermaidBlockInner: React.FC<MermaidBlockProps> = ({ code }) => {
 
 export const MermaidBlock = React.memo(MermaidBlockInner);
 MermaidBlock.displayName = 'MermaidBlock';
+
