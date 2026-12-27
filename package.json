@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "docs:sync": "node scripts/sync_project_docs.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.8.0",

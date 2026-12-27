@@ -1,0 +1,44 @@
+name: Sync project docs
+
+# 每次 main 收到 push（不管是 Google AI Studio、Gemini、agy、AstrBot 还是人手改）
+# 自动重算 README.md / PROJECT_MEMORY.md 里的 <!-- AUTO:xxx --> 区块并提交回去。
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-project-docs
+  cancel-in-progress: false
+
+jobs:
+  sync-docs:
+    # 自动回写的那次提交带 [skip ci]，不要再触发自己
+    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '[skip docs]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+          persist-credentials: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Regenerate AUTO blocks
+        run: node scripts/sync_project_docs.mjs
+
+      - name: Commit & push if changed
+        run: |
+          if git diff --quiet -- README.md PROJECT_MEMORY.md; then
+            echo "docs already in sync, nothing to commit"
+            exit 0
+          fi
+          git config user.name "docs-sync-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md PROJECT_MEMORY.md
+          git commit -m "docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]"
+          git push
