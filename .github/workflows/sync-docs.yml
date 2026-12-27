@@ -5,6 +5,7 @@ name: Sync project docs
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,7 +17,7 @@ concurrency:
 jobs:
   sync-docs:
     # 自动回写的那次提交带 [skip ci]，不要再触发自己
-    if: ${{ !contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '[skip docs]') }}
+    if: ${{ github.event_name != 'push' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '[skip docs]')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
