@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`50cc19f` · 2026-12-29 · chore: 删除误提交的 408 模拟卷导出 PDF（测试产物，未引用）
-- **代码规模**：`src/` + `server/` 业务代码 64 个文件 / 62,613 行；单测 4 个文件 / 32 个 `test()` 块
+- **最新提交**：`cb0ac48` · 2026-12-29 · feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
+- **代码规模**：`src/` + `server/` 业务代码 65 个文件 / 63,428 行；单测 5 个文件 / 37 个 `test()` 块
 - **后端路由**：92 条（`server.ts` + `server/*.ts`）
 - **前端组件**：27 个（`src/components/*.tsx`）
-- **数据迁移**：`supabase_migrations/` 共 3 个文件
+- **数据迁移**：`supabase_migrations/` 共 4 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `cb0ac48` 2026-12-29 feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
+  - `a89b08c` 2026-12-29 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `50cc19f` 2026-12-29 chore: 删除误提交的 408 模拟卷导出 PDF（测试产物，未引用）
   - `17d2170` 2026-12-27 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `73bd076` 2026-12-27 chore(ci): sync-docs 加 workflow_dispatch 方便手动触发
   - `9ddddcc` 2026-12-27 chore(docs): 加自动同步脚本 + GitHub Actions + 本地 hook
-  - `9acc82d` 2026-12-28 feat: enhance exam generation, PDF export, and lazy loading resilience
-  - `54a7b37` 2026-12-25 feat(srs): 知识点间隔重复记忆 Phase 1 MVP（knowledge_cards 表/RPC + 改良 SM-2 调度 + 翻卡复习 + 卡库管理 + 错题/薄弱点转卡）
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
@@ -107,12 +107,13 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
 ```
 
 <!-- AUTO:README-TESTS:START -->
-- **当前单测**：4 个文件 / 32 个 `test()` 块
+- **当前单测**：5 个文件 / 37 个 `test()` 块
   - `server/examPostProcess.test.ts`：9 个
   - `server/reviewScheduler.test.ts`：6 个
   - `server/srsScheduler.test.ts`：11 个
   - `server/studyAgent.test.ts`：6 个
-- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts`
+  - `server/variantWriteback.test.ts`：5 个
+- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
 <!-- AUTO:README-TESTS:END -->
 
 > 不要用 `node --test` 直接跑 `studyAgent.test.ts`（supabase-js 类型导入会报 SyntaxError），要用 `tsx --test`。
