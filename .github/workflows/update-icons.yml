@@ -61,4 +61,5 @@ jobs:
           git add public native-shell/capacitor/icons native-shell/capacitor/assets native-shell/capacitor/android/app/src/main/res
           if git diff --cached --quiet; then echo 'No icon changes'; exit 0; fi
           git commit -m 'chore: regenerate app icon sizes from icon.svg'
+          git pull --rebase origin main
           git push
