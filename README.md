@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`f4c43db` · 2026-12-31 · feat(stepwise): Batch 4 — SRS Phase 3（督学站/每日复盘/学习分析联动）
+- **最新提交**：`09338bc` · 2026-12-31 · feat(stepwise): 顶栏用户头像+用户名 / 个人资料（user_profiles + 头像上传裁剪）
 - **代码规模**：`src/` + `server/` 业务代码 77 个文件 / 74,770 行；单测 9 个文件 / 58 个 `test()` 块
 - **后端路由**：106 条（`server.ts` + `server/*.ts`）
 - **前端组件**：31 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 6 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `09338bc` 2026-12-31 feat(stepwise): 顶栏用户头像+用户名 / 个人资料（user_profiles + 头像上传裁剪）
+  - `cf2ca2a` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `f4c43db` 2026-12-31 feat(stepwise): Batch 4 — SRS Phase 3（督学站/每日复盘/学习分析联动）
   - `cac5923` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `1f01a68` 2026-12-29 chore(android): bump versionCode 4 / versionName 1.3
   - `424f33f` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `7b3f3a9` 2026-12-29 feat(stepwise): Batch 3 — SRS Phase 2（AI 教辅提炼/导出4格式/IndexedDB 离线翻卡）
-  - `a2f490d` 2026-12-30 chore: regenerate app icon sizes from icon.svg
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
