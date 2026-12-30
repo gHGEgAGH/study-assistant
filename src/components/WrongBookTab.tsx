@@ -53,6 +53,7 @@ interface WrongBookTabProps {
   ) => Promise<boolean>;
   onGoToGradeTab?: () => void;
   onNotify?: (type: 'success' | 'error', message: string) => void;
+  focusWrongRequest?: { wrongQuestionId: string; query?: string; seq: number } | null;
 }
 
 const STATUS_FILTERS: Array<'全部' | MasteryStatus> = ['全部', '待巩固', '已重练', '已掌握'];
@@ -146,6 +147,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   onStartBackgroundRepractice,
   onGoToGradeTab,
   onNotify,
+  focusWrongRequest,
 }) => {
   const enabledSubjectNames = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -165,6 +167,34 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   // 错题关键词搜索与知识点筛选
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [knowledgePointFilter, setKnowledgePointFilter] = useState<string>('全部');
+  const [highlightedWrongId, setHighlightedWrongId] = useState<string | null>(null);
+  const lastFocusWrongSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!focusWrongRequest || focusWrongRequest.seq === lastFocusWrongSeqRef.current) return;
+    lastFocusWrongSeqRef.current = focusWrongRequest.seq;
+    setSubjectFilter('全部');
+    setStatusFilter('全部');
+    setCategoryFilter('全部');
+    setKnowledgePointFilter('全部');
+    setSearchQuery('');
+    setHighlightedWrongId(focusWrongRequest.wrongQuestionId);
+    const scrollTimer = window.setTimeout(() => {
+      const el = document.getElementById(`wrong-card-${focusWrongRequest.wrongQuestionId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 120);
+    const clearTimer = window.setTimeout(() => {
+      setHighlightedWrongId((prev) =>
+        prev === focusWrongRequest.wrongQuestionId ? null : prev
+      );
+    }, 3600);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusWrongRequest]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [startingRepractice, setStartingRepractice] = useState(false);
   const [updatingItemId, setUpdatingItemId] = useState<string | null>(null);
@@ -1170,8 +1200,13 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
             return (
               <div
                 key={item.id}
+                id={`wrong-card-${item.id}`}
                 className={`academic-card rounded-2xl p-5 sm:p-6 space-y-5 transition-all ${
-                  checked ? 'ring-1 ring-[var(--accent)]/40 border-[var(--accent)]' : ''
+                  highlightedWrongId === item.id
+                    ? 'ring-2 ring-[var(--accent)] border-[var(--accent)] bg-[var(--accent-soft)]/30'
+                    : checked
+                    ? 'ring-1 ring-[var(--accent)]/40 border-[var(--accent)]'
+                    : ''
                 }`}
               >
                 <div className="border-b border-[var(--border-subtle)] pb-4 space-y-2">

@@ -78,6 +78,7 @@ interface MaterialsLibraryTabProps {
   onRefreshConfig: () => Promise<void>;
   onGoToExamTab?: () => void;
   onOpenSettings?: () => void;
+  focusMaterialRequest?: { materialId: string; chapter?: string; seq: number } | null;
 }
 
 interface StagedFileDraft {
@@ -224,6 +225,7 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   onRefreshConfig,
   onGoToExamTab,
   onOpenSettings,
+  focusMaterialRequest,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
@@ -477,6 +479,24 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
       await loadMaterialChapters(materialId);
     }
   };
+
+  // GAP-12：从全局检索跳入指定教辅并自动展开对应章节预览
+  const lastFocusMaterialSeqRef = useRef<number>(0);
+  useEffect(() => {
+    if (!focusMaterialRequest || focusMaterialRequest.seq === lastFocusMaterialSeqRef.current) {
+      return;
+    }
+    lastFocusMaterialSeqRef.current = focusMaterialRequest.seq;
+    const { materialId, chapter } = focusMaterialRequest;
+    if (!materialId) return;
+    setExpandedMaterialIds((prev) => ({ ...prev, [materialId]: true }));
+    if (chapter) {
+      setPreviewChapterKey(`${materialId}::${chapter}`);
+    }
+    if (!chaptersByMaterial[materialId]) {
+      void loadMaterialChapters(materialId);
+    }
+  }, [focusMaterialRequest]);
 
   const toggleChapterCheckbox = (materialId: string, chapter: string) => {
     setSelectedChaptersByMaterial((prev) => {

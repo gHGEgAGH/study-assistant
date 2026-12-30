@@ -58,6 +58,7 @@ interface PastExamsTabProps {
   onSendToAdvisor?: (payload: { subject: Subject; problemText: string }) => void;
   onWrongQuestionAdded?: () => Promise<void>;
   onNotify?: (type: 'success' | 'error', message: string) => void;
+  focusPaperRequest?: { paperId: string; subject: Subject; seq: number } | null;
 }
 
 const RECENT_YEARS = Array.from({ length: 22 }, (_, idx) => 2026 - idx);
@@ -106,6 +107,7 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
   onSendToAdvisor,
   onWrongQuestionAdded,
   onNotify,
+  focusPaperRequest,
 }) => {
   const enabledSubjectNames = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -127,6 +129,20 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
   const [tableMissing, setTableMissing] = useState(false);
   const [activePaperId, setActivePaperId] = useState<string | null>(null);
   const [readerTab, setReaderTab] = useState<'both' | 'paper' | 'answer'>('both');
+  const pendingFocusPaperIdRef = useRef<string | null>(null);
+  const lastFocusPaperSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!focusPaperRequest || focusPaperRequest.seq === lastFocusPaperSeqRef.current) return;
+    lastFocusPaperSeqRef.current = focusPaperRequest.seq;
+    pendingFocusPaperIdRef.current = focusPaperRequest.paperId;
+    if (focusPaperRequest.subject) {
+      setSubject(focusPaperRequest.subject);
+    }
+    setFilterYear('');
+    setSearchQuery('');
+    setActivePaperId(focusPaperRequest.paperId);
+  }, [focusPaperRequest]);
 
   // Import panel states
   const [showImportPanel, setShowImportPanel] = useState(false);
@@ -209,6 +225,11 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
       const list = Array.isArray(res?.papers) ? res.papers : [];
       setPapers(list);
       setActivePaperId((prev) => {
+        const pendingId = pendingFocusPaperIdRef.current;
+        if (pendingId && list.some((p) => p.id === pendingId)) {
+          pendingFocusPaperIdRef.current = null;
+          return pendingId;
+        }
         if (prev && list.some((p) => p.id === prev)) return prev;
         return list[0]?.id ?? null;
       });

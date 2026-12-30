@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   ScrollText,
+  Search,
   Sliders,
   Sparkles,
   Target,
@@ -82,6 +83,10 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { UserMenu } from './components/UserMenu';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { GlobalAsyncToast, StudyToastMessage } from './components/GlobalAsyncToast';
+import {
+  GlobalSearchModal,
+  type GlobalSearchResultItem,
+} from './components/GlobalSearchModal';
 import {
   clearCachedUserProfile,
   loadCachedUserProfile,
@@ -398,6 +403,37 @@ export default function App() {
   const [knowledgeSubTab, setKnowledgeSubTab] = useState<'review' | 'deck'>('review');
   const [knowledgeDeckOnlyLeech, setKnowledgeDeckOnlyLeech] = useState<boolean>(false);
   const [knowledgeDeckLeechSeq, setKnowledgeDeckLeechSeq] = useState<number>(0);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [focusWrongRequest, setFocusWrongRequest] = useState<{
+    wrongQuestionId: string;
+    query?: string;
+    seq: number;
+  } | null>(null);
+  const [focusPaperRequest, setFocusPaperRequest] = useState<{
+    paperId: string;
+    subject: Subject;
+    seq: number;
+  } | null>(null);
+  const [knowledgeSearchJumpRequest, setKnowledgeSearchJumpRequest] = useState<{
+    query: string;
+    subject?: string;
+    seq: number;
+  } | null>(null);
+  const [focusWeakPointRequest, setFocusWeakPointRequest] = useState<{
+    weakPointId: string;
+    subject: Subject;
+    seq: number;
+  } | null>(null);
+  const [focusArchiveRequest, setFocusArchiveRequest] = useState<{
+    archiveId: string;
+    subject?: Subject;
+    seq: number;
+  } | null>(null);
+  const [focusMaterialRequest, setFocusMaterialRequest] = useState<{
+    materialId: string;
+    chapter?: string;
+    seq: number;
+  } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [profileTableMissing, setProfileTableMissing] = useState(false);
@@ -691,6 +727,78 @@ export default function App() {
       studyToastTimerRef.current = null;
     }, 4500);
   }, []);
+
+  // GAP-12：全局 Ctrl/Cmd + K 快捷键呼出跨模块知识检索弹窗
+  useEffect(() => {
+    if (!token) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setGlobalSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [token]);
+
+  // GAP-12：全局搜索命中项直达对应工作区与子视图
+  const handleGlobalSearchNavigate = useCallback(
+    (item: GlobalSearchResultItem, query: string) => {
+      const seq = Date.now();
+      switch (item.type) {
+        case 'wrong_question':
+          setActiveTab('wrong');
+          setFocusWrongRequest({ wrongQuestionId: item.id, query, seq });
+          break;
+        case 'past_exam':
+          setActiveTab('past_exams');
+          setFocusPaperRequest({
+            paperId: String(item.meta?.paperId || item.id),
+            subject: item.subject || subjects[0]?.name || '数学一',
+            seq,
+          });
+          break;
+        case 'knowledge_card':
+          setActiveTab('study');
+          setStudyView('knowledge');
+          setKnowledgeSubTab('deck');
+          setKnowledgeDeckOnlyLeech(false);
+          setKnowledgeSearchJumpRequest({
+            query,
+            subject: item.subject || undefined,
+            seq,
+          });
+          break;
+        case 'weak_point':
+          setActiveTab('advisor');
+          setFocusWeakPointRequest({
+            weakPointId: String(item.meta?.weakPointId || item.id),
+            subject: item.subject || subjects[0]?.name || '数学一',
+            seq,
+          });
+          break;
+        case 'targeted_review':
+          setActiveTab('advisor');
+          setFocusArchiveRequest({
+            archiveId: String(item.meta?.archiveId || item.id),
+            subject: item.subject || undefined,
+            seq,
+          });
+          break;
+        case 'material_chunk':
+          setActiveTab('materials');
+          setFocusMaterialRequest({
+            materialId: String(item.meta?.materialId || ''),
+            chapter: item.meta?.chapter ? String(item.meta.chapter) : undefined,
+            seq,
+          });
+          break;
+        default:
+          break;
+      }
+    },
+    [subjects]
+  );
 
   const studySession = useStudySession(
     token,
@@ -2289,6 +2397,20 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setGlobalSearchOpen(true)}
+              title="全局知识检索（快捷键 Ctrl+K / ⌘K）"
+              aria-label="全局知识检索"
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+              <span className="hidden sm:inline">检索</span>
+              <kbd className="hidden lg:inline-flex items-center px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-muted)]">
+                Ctrl K
+              </kbd>
+            </button>
+
             <PWAInstallButton />
 
             <button
@@ -2597,7 +2719,12 @@ export default function App() {
                   }}
                 />
               ) : (
-                <EssayGraderTab token={token} config={config} subjects={subjects} />
+                <EssayGraderTab
+                  token={token}
+                  config={config}
+                  subjects={subjects}
+                  onNotify={pushStudyToast}
+                />
               )}
             </Suspense>
           </div>
@@ -2654,6 +2781,7 @@ export default function App() {
                     setExamView('grade');
                   }}
                   onNotify={pushStudyToast}
+                  focusWrongRequest={focusWrongRequest}
                 />
               ) : (
                 <ReviewAdvisorTab
@@ -2680,6 +2808,8 @@ export default function App() {
                   }}
                   onNotify={pushStudyToast}
                   prefillRequest={advisorPrefillRequest}
+                  focusWeakPointRequest={focusWeakPointRequest}
+                  focusArchiveRequest={focusArchiveRequest}
                 />
               )}
             </Suspense>
@@ -2740,6 +2870,7 @@ export default function App() {
                     setExamView('preview');
                   }}
                   onOpenSettings={() => setSettingsOpen(true)}
+                  focusMaterialRequest={focusMaterialRequest}
                 />
               ) : (
                 <PastExamsTab
@@ -2764,6 +2895,7 @@ export default function App() {
                     await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
                   }}
                   onNotify={pushStudyToast}
+                  focusPaperRequest={focusPaperRequest}
                 />
               )}
             </Suspense>
@@ -2939,6 +3071,7 @@ export default function App() {
                       token={token}
                       subjects={subjects}
                       studySession={studySession}
+                      weeklyTargetMinutes={studyGoalConfig.weekly_target_minutes}
                       onOpenTodayReviewPlaceholder={() => setStudyView('today_review')}
                       onOpenKnowledgeReview={() => {
                         setStudyView('knowledge');
@@ -3031,6 +3164,7 @@ export default function App() {
                           srsReady={config?.srsReady ?? false}
                           initialOnlyLeech={knowledgeDeckOnlyLeech}
                           leechJumpSeq={knowledgeDeckLeechSeq}
+                          searchJumpRequest={knowledgeSearchJumpRequest}
                           onNotify={pushStudyToast}
                           onSchemaMissing={() => {
                             setConfig((prev) => (prev ? { ...prev, srsReady: false } : prev));
@@ -3088,6 +3222,14 @@ export default function App() {
           </div>
         )}
       </main>
+
+      <GlobalSearchModal
+        open={globalSearchOpen}
+        onClose={() => setGlobalSearchOpen(false)}
+        token={token}
+        subjects={subjects}
+        onNavigateResult={handleGlobalSearchNavigate}
+      />
 
       {settingsOpen && (
         <Suspense fallback={null}>

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { evaluateStudyGoalGap, saveStudyGoalConfig } from '../lib/studyApi';
 import {
+  addPoliticsSubject,
   inferDefaultSubModules,
   inferSubjectCategory,
   normalizeSubjectName,
@@ -498,16 +499,13 @@ export const StudyGoalConfigPanel: React.FC<StudyGoalConfigPanelProps> = ({
             {!hasPolitics && (
               <button
                 type="button"
-                onClick={() =>
-                  addQuickSubject(
-                    '考研政治',
-                    '包含马克思主义基本原理、毛中特与习近平新时代中国特色社会主义思想、中国近现代史纲要、思修与法基、形势与政策'
-                  )
-                }
+                onClick={() => {
+                  setDraftSubjects((prev) => addPoliticsSubject(prev).subjects);
+                }}
                 className="min-h-[32px] px-2.5 py-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--accent-text)] inline-flex items-center gap-1 whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                快速加入「考研政治」
+                一键添加「政治」
               </button>
             )}
           </div>

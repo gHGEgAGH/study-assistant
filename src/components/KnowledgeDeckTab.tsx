@@ -77,6 +77,7 @@ export interface KnowledgeDeckTabProps {
   srsReady: boolean;
   initialOnlyLeech?: boolean;
   leechJumpSeq?: number;
+  searchJumpRequest?: { query: string; subject?: string; seq: number } | null;
   onNotify?: (type: 'success' | 'error', message: string) => void;
   onSchemaMissing?: () => void;
   onGoReview?: () => void;
@@ -276,6 +277,7 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
   srsReady,
   initialOnlyLeech = false,
   leechJumpSeq = 0,
+  searchJumpRequest,
   onNotify,
   onSchemaMissing,
   onGoReview,
@@ -314,6 +316,21 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
       setPage(1);
     }
   }, [leechJumpSeq, initialOnlyLeech]);
+
+  // GAP-12：从全局检索跳入卡库时自动填入检索词
+  const lastSearchJumpSeqRef = React.useRef<number>(0);
+  useEffect(() => {
+    if (!searchJumpRequest || searchJumpRequest.seq === lastSearchJumpSeqRef.current) return;
+    lastSearchJumpSeqRef.current = searchJumpRequest.seq;
+    setOnlyLeech(false);
+    setSelectedSubject(searchJumpRequest.subject || '');
+    setSelectedSubModule('');
+    setSelectedChapter('');
+    setStatusFilter('all');
+    setSearchInput(searchJumpRequest.query || '');
+    setDebouncedQuery(searchJumpRequest.query || '');
+    setPage(1);
+  }, [searchJumpRequest]);
 
   // 数据状态
   const [loadingList, setLoadingList] = useState<boolean>(true);

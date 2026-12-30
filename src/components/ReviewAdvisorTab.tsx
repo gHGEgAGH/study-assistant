@@ -74,6 +74,16 @@ interface ReviewAdvisorTabProps {
     problemText: string;
     seq: number;
   } | null;
+  focusWeakPointRequest?: {
+    weakPointId: string;
+    subject: Subject;
+    seq: number;
+  } | null;
+  focusArchiveRequest?: {
+    archiveId: string;
+    subject?: Subject;
+    seq: number;
+  } | null;
 }
 
 const ADVISOR_DRAFT_KEY = 'day_in_day_out_advisor_draft_v1';
@@ -275,6 +285,8 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   onVerificationSuccess,
   onNotify,
   prefillRequest,
+  focusWeakPointRequest,
+  focusArchiveRequest,
 }) => {
   const enabledSubjectNames = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -339,6 +351,8 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const lectureResultRef = useRef<HTMLDivElement>(null);
   const lastCompletedAtRef = useRef<number | undefined>(undefined);
   const lastLectureCompletedAtRef = useRef<number | undefined>(undefined);
+  const lastFocusWeakSeqRef = useRef<number>(0);
+  const lastFocusArchiveSeqRef = useRef<number>(0);
 
   // Right: Weak points selection + Dedicated Archive states
   const [selectedWeakIds, setSelectedWeakIds] = useState<string[]>(
@@ -560,6 +574,37 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     reviewLectureJumpSeq,
     onRefreshTargetedReviews,
   ]);
+
+  useEffect(() => {
+    if (!focusWeakPointRequest || focusWeakPointRequest.seq === lastFocusWeakSeqRef.current) return;
+    lastFocusWeakSeqRef.current = focusWeakPointRequest.seq;
+    if (focusWeakPointRequest.subject) {
+      setSubject(focusWeakPointRequest.subject);
+    }
+    setSelectedWeakIds((prev) =>
+      prev.includes(focusWeakPointRequest.weakPointId)
+        ? prev
+        : [...prev, focusWeakPointRequest.weakPointId]
+    );
+  }, [focusWeakPointRequest]);
+
+  useEffect(() => {
+    if (!focusArchiveRequest || focusArchiveRequest.seq === lastFocusArchiveSeqRef.current) return;
+    lastFocusArchiveSeqRef.current = focusArchiveRequest.seq;
+    setArchiveSubjectFilter('全部');
+    setArchiveStatusFilter('all');
+    setArchiveKeyword('');
+    setActiveArchiveId(focusArchiveRequest.archiveId);
+    setHighlightLecture(true);
+    const scrollTimer = window.setTimeout(() => {
+      lectureResultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 120);
+    const clearTimer = window.setTimeout(() => setHighlightLecture(false), 3200);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusArchiveRequest]);
 
   const handleAppendTranscript = (spokenText: string) => {
     const cleaned = spokenText.trim();

@@ -14,10 +14,10 @@
 
 <!-- AUTO:PROJECT_MEMORY:START -->
 - **当前 HEAD**：`78a372d`（2026-12-31）feat(stepwise): Batch 5 — GAP-08 考纲热力图 + GAP-06 真题打卡 + GAP-10 Streak/180天热力图/报告持久化
-- **代码规模**：81 个文件 / 78,135 行（`src/`+`server/`，不含测试）；单测 10 个文件 / 65 个 `test()` 块
-- **后端路由**：111 条；**前端组件**：34 个
+- **代码规模**：84 个文件 / 80,756 行（`src/`+`server/`，不含测试）；单测 11 个文件 / 72 个 `test()` 块
+- **后端路由**：112 条；**前端组件**：35 个
 - **迁移文件**：`20261225_f05_recompute_schedule_state.sql`、`20261225_gap01_exam_submissions.sql`、`20261225_srs_phase1.sql`、`20261230_batch1_gap03_variant_writeback.sql`、`20261230_batch2_sheet_grader_source.sql`、`20261230_batch5_past_exam_logs_and_reports.sql`、`20261231_user_profiles.sql`
-- **单测命令**：`npx tsx --test server/batch5.test.ts server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts`
+- **单测命令**：`npx tsx --test server/batch5.test.ts server/batch6.test.ts server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts`
 - **最近提交**：
   - `78a372d` 2026-12-31 feat(stepwise): Batch 5 — GAP-08 考纲热力图 + GAP-06 真题打卡 + GAP-10 Streak/180天热力图/报告持久化
   - `d752db5` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]

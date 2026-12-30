@@ -247,6 +247,83 @@ export const SUBJECT_PRESETS: SubjectPreset[] = [
 
 export const DEFAULT_PRESET_ID = 'kaoyan_cs';
 
+/**
+ * GAP-11（D1 收敛项）：考研思想政治理论标准 SubjectConfig 构造器
+ */
+export function createPoliticsSubjectConfig(): SubjectConfig {
+  return {
+    id: '政治',
+    name: '政治',
+    category: 'custom_major',
+    enabled: true,
+    subModules: [
+      '全书综合',
+      '马原',
+      '毛中特与新思想',
+      '史纲',
+      '思修法基',
+      '时政与分析题',
+    ],
+    colorTheme: 'rose',
+    syllabusNotes:
+      '考研思想政治理论（100分）：单选16题（16分）+ 多选17题（34分）+ 材料分析题5题（50分），涵盖马原、毛中特与习近平新时代中国特色社会主义思想、中国近现代史纲要、思想道德与法治及形势与政策。',
+    customQuestionSpecs: [
+      {
+        key: 'choice',
+        label: '单项选择题',
+        unit: '题',
+        max: 20,
+        defaultPoints: 1,
+        realExamNote: '单选 · 真题 16 题共 16 分',
+        promptHint: '单项选择题（4选1，options 包含 A/B/C/D，q_type 写“单选题”）',
+      },
+      {
+        key: 'multi_choice',
+        label: '多项选择题',
+        unit: '题',
+        max: 20,
+        defaultPoints: 2,
+        realExamNote: '多选 · 真题 17 题共 34 分（多选少选均不得分）',
+        promptHint:
+          '多项选择题（4选2~4，options 包含 A/B/C/D，answer 写明全部正确字母如 ABD，q_type 写“多选题”）',
+      },
+      {
+        key: 'essay',
+        label: '材料分析题',
+        unit: '题',
+        max: 6,
+        defaultPoints: 10,
+        realExamNote: '材料分析大题 · 真题 5 题共 50 分',
+        promptHint:
+          '考研政治材料分析大题（options 为 null，结合材料分点作答并标明核心原理与采分点，q_type 写“材料分析题”）',
+      },
+    ],
+  };
+}
+
+/**
+ * 一键添加（或重新启用）考研政治科目（纯函数，幂等防重）
+ */
+export function addPoliticsSubject(subjects: SubjectConfig[]): {
+  subjects: SubjectConfig[];
+  status: 'added' | 'reactivated' | 'already_enabled';
+} {
+  const existingIdx = subjects.findIndex((s) => s.name.includes('政治') || s.id === '政治');
+  if (existingIdx >= 0) {
+    if (subjects[existingIdx].enabled) {
+      return { subjects, status: 'already_enabled' };
+    }
+    const next = subjects.map((s, idx) =>
+      idx === existingIdx ? { ...s, enabled: true } : s
+    );
+    return { subjects: next, status: 'reactivated' };
+  }
+  return {
+    subjects: [...subjects, createPoliticsSubjectConfig()],
+    status: 'added',
+  };
+}
+
 export function clonePresetSubjects(presetId: string): SubjectConfig[] {
   const found =
     SUBJECT_PRESETS.find((p) => p.id === presetId) || SUBJECT_PRESETS[0];
@@ -305,6 +382,9 @@ export function inferDefaultSubModules(
   }
   if (/机械原理|机原/.test(name)) {
     return clonePresetSubjects('kaoyan_mech_eng2')[2].subModules;
+  }
+  if (/政治/.test(name)) {
+    return [...createPoliticsSubjectConfig().subModules];
   }
   return ['全书综合', '核心概念与原理', '计算与推导', '综合应用大题'];
 }

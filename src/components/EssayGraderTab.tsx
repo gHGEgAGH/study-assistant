@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
+  BookmarkPlus,
   BookOpenCheck,
   Camera,
   Check,
@@ -15,6 +16,7 @@ import {
   Loader2,
   Sparkles,
   Trash2,
+  TrendingUp,
   Upload,
   X,
 } from 'lucide-react';
@@ -27,6 +29,14 @@ import {
   SubjectConfig,
 } from '../types';
 import { apiFetch } from '../lib/api';
+import { createSrsCard, type CreateSrsCardPayload } from '../lib/srsApi';
+import {
+  buildClicheCorpusCardPayload,
+  buildGrammarCorpusCardPayload,
+  buildRewriteCorpusCardPayload,
+  computeEssayTrendStats,
+  type EssayTrendPoint,
+} from '../lib/essayAnalytics';
 import { extractDocumentInBrowser } from '../lib/docParser';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import { ImageCropperModal } from './ImageCropperModal';
@@ -35,7 +45,158 @@ interface EssayGraderTabProps {
   token: string;
   config: PublicConfig;
   subjects: SubjectConfig[];
+  onNotify?: (type: 'success' | 'error', message: string) => void;
 }
+
+const EssayScoreSparkChart: React.FC<{
+  title: string;
+  points: EssayTrendPoint[];
+  accentColor: string;
+}> = ({ title, points, accentColor }) => {
+  const width = 320;
+  const height = 112;
+  const padL = 28;
+  const padR = 14;
+  const padT = 14;
+  const padB = 22;
+  const innerW = width - padL - padR;
+  const innerH = height - padT - padB;
+
+  const latest = points[points.length - 1];
+  const first = points[0];
+  const delta = latest && first && points.length >= 2 ? Math.round((latest.score - first.score) * 10) / 10 : null;
+
+  const coords = points.map((pt, idx) => {
+    const x =
+      points.length <= 1
+        ? padL + innerW / 2
+        : padL + (idx / (points.length - 1)) * innerW;
+    const ratio = pt.maxScore > 0 ? Math.min(1, Math.max(0, pt.score / pt.maxScore)) : 0;
+    const y = padT + innerH * (1 - ratio);
+    return { x, y, pt };
+  });
+
+  const polylinePoints = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+
+  return (
+    <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/65 space-y-2">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="font-semibold text-[var(--text-primary)]">{title}</span>
+        {latest ? (
+          <span className="font-mono tabular-nums text-[11px] text-[var(--text-secondary)]">
+            最近 {latest.score}/{latest.maxScore}
+            {delta !== null && (
+              <span
+                className={`ml-1.5 font-semibold ${
+                  delta > 0
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : delta < 0
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-[var(--text-muted)]'
+                }`}
+              >
+                ({delta > 0 ? `+${delta}` : delta})
+              </span>
+            )}
+          </span>
+        ) : (
+          <span className="text-[11px] text-[var(--text-muted)]">暂无样本</span>
+        )}
+      </div>
+
+      {points.length === 0 ? (
+        <div className="h-[112px] flex items-center justify-center text-[11px] text-[var(--text-muted)]">
+          完成该题型批改后将自动绘制提分折线
+        </div>
+      ) : (
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full h-[112px] overflow-visible"
+          role="img"
+          aria-label={`${title}得分折线图`}
+        >
+          {[0, 0.5, 1].map((tick) => {
+            const y = padT + innerH * (1 - tick);
+            const label = `${Math.round(tick * 100)}%`;
+            return (
+              <g key={tick}>
+                <line
+                  x1={padL}
+                  y1={y}
+                  x2={width - padR}
+                  y2={y}
+                  stroke="currentColor"
+                  strokeOpacity={0.12}
+                  strokeDasharray={tick === 0 ? undefined : '3 3'}
+                />
+                <text
+                  x={padL - 4}
+                  y={y + 3}
+                  textAnchor="end"
+                  fontSize="9"
+                  fill="currentColor"
+                  opacity={0.55}
+                >
+                  {label}
+                </text>
+              </g>
+            );
+          })}
+
+          {coords.length >= 2 && (
+            <polyline
+              fill="none"
+              stroke={accentColor}
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              points={polylinePoints}
+            />
+          )}
+
+          {coords.map((c, idx) => (
+            <g key={c.pt.id}>
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r="3.5"
+                fill={accentColor}
+                stroke="var(--bg-surface)"
+                strokeWidth="1.5"
+              >
+                <title>
+                  {`${c.pt.dateLabel} · ${c.pt.score}/${c.pt.maxScore}分 (${c.pt.pct}%) · ${c.pt.title}`}
+                </title>
+              </circle>
+              <text
+                x={c.x}
+                y={Math.max(9, c.y - 6)}
+                textAnchor="middle"
+                fontSize="9"
+                fontWeight="600"
+                fill={accentColor}
+              >
+                {c.pt.score}
+              </text>
+              {(idx === 0 || idx === coords.length - 1 || coords.length <= 6) && (
+                <text
+                  x={c.x}
+                  y={height - 4}
+                  textAnchor="middle"
+                  fontSize="9"
+                  fill="currentColor"
+                  opacity={0.6}
+                >
+                  {c.pt.dateLabel}
+                </text>
+              )}
+            </g>
+          ))}
+        </svg>
+      )}
+    </div>
+  );
+};
 
 const SUB_SCORE_LABELS: Array<{
   key: 'content' | 'language' | 'coherence' | 'format_and_prompt';
@@ -56,6 +217,7 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
   token,
   config,
   subjects,
+  onNotify,
 }) => {
   const preferredVariant: EnglishVariant = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -102,6 +264,42 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
   const activeRecordIdRef = useRef<string | null>(null);
   const [copiedRewrite, setCopiedRewrite] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  // GAP-13：语料收藏至 SRS 记忆卡状态（按条目键记录加载/已收入）
+  const [savingCorpusKey, setSavingCorpusKey] = useState<string | null>(null);
+  const [savedCorpusKeys, setSavedCorpusKeys] = useState<Record<string, 'created' | 'duplicate'>>(
+    {}
+  );
+  const [corpusFeedback, setCorpusFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const trendStats = useMemo(() => computeEssayTrendStats(history), [history]);
+
+  const handleSaveCorpusToSrs = async (corpusKey: string, payload: CreateSrsCardPayload) => {
+    if (!token) return;
+    setSavingCorpusKey(corpusKey);
+    setCorpusFeedback(null);
+    try {
+      const res = await createSrsCard(token, payload);
+      const isDup = res.created === 0 && res.skipped > 0;
+      setSavedCorpusKeys((prev) => ({
+        ...prev,
+        [corpusKey]: isDup ? 'duplicate' : 'created',
+      }));
+      const msg = isDup
+        ? '该写作语料已在记忆卡库中（已自动去重），无需重复收入。'
+        : `已收入「${payload.subject} · ${payload.sub_module || '考研写作'}」记忆卡，可在学习中心翻卡背诵！`;
+      setCorpusFeedback({ type: 'success', message: msg });
+      onNotify?.('success', msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '收入记忆卡失败，请稍后重试';
+      setCorpusFeedback({ type: 'error', message: msg });
+      onNotify?.('error', msg);
+    } finally {
+      setSavingCorpusKey(null);
+    }
+  };
 
   useEffect(() => {
     activeRecordIdRef.current = activeRecord?.id ?? null;
@@ -344,6 +542,147 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* GAP-13：纯前端历史作文提分趋势、四维均分与高频病灶 Top 5 */}
+      {trendStats.totalCount > 0 && (
+        <section className="academic-card rounded-2xl p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3.5">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                英语作文提分趋势与高频病灶诊断
+              </h3>
+            </div>
+            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+              已统计 {trendStats.totalCount} 篇历史精批（小作文 {trendStats.smallSeries.length} 篇 · 大作文{' '}
+              {trendStats.largeSeries.length} 篇）
+            </span>
+          </div>
+
+          {/* 大小作文得分折线图 */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <EssayScoreSparkChart
+              title="小作文（应用文 · 10分制）提分曲线"
+              points={trendStats.smallSeries}
+              accentColor="#10b981"
+            />
+            <EssayScoreSparkChart
+              title="大作文（图画/图表）提分曲线"
+              points={trendStats.largeSeries}
+              accentColor="#6366f1"
+            />
+          </div>
+
+          {/* 四维均分 */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {trendStats.dimensionAverages.map((dim) => (
+              <div
+                key={dim.key}
+                className="p-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-1 text-[11px]">
+                  <span className="font-medium text-[var(--text-secondary)] truncate">
+                    {dim.label}
+                  </span>
+                  <span className="font-mono tabular-nums font-bold text-[var(--accent-text)] shrink-0">
+                    {dim.sampleCount > 0 ? `${dim.avgPct}%` : '--'}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-[var(--accent)] transition-all"
+                    style={{ width: `${Math.min(100, Math.max(0, dim.avgPct))}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-[var(--text-muted)] font-mono tabular-nums">
+                  {dim.sampleCount > 0
+                    ? `均分 ${dim.avgScore}/${dim.avgMax}（${dim.sampleCount} 篇）`
+                    : '暂无维度分'}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* 高频套话 Top 5 + 高频语法病灶 Top 5 */}
+          {(trendStats.topCliches.length > 0 || trendStats.topGrammarIssues.length > 0) && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+                  <span>高频滥用套话 Top 5</span>
+                  <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                    按累计命中频次排序
+                  </span>
+                </div>
+                {trendStats.topCliches.length === 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    历史作文暂未检出重复套话，继续保持自然表达！
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {trendStats.topCliches.map((item, idx) => (
+                      <div
+                        key={item.phrase}
+                        className="flex items-start justify-between gap-2 text-xs p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-mono font-medium text-[var(--text-primary)] truncate">
+                            {idx + 1}. “{item.phrase}”
+                          </div>
+                          {item.latestUpgrade && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 truncate">
+                              升格：{item.latestUpgrade}
+                            </div>
+                          )}
+                        </div>
+                        <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 text-[10px] font-semibold tabular-nums shrink-0">
+                          {item.count} 次
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 space-y-2.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-[var(--text-primary)]">
+                  <span>高频语法与扣分病灶 Top 5</span>
+                  <span className="text-[10px] font-normal text-[var(--text-muted)]">
+                    来自语法纠错与逐句扣分
+                  </span>
+                </div>
+                {trendStats.topGrammarIssues.length === 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    暂未聚合出重复语法病灶。
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {trendStats.topGrammarIssues.map((item, idx) => (
+                      <div
+                        key={item.label}
+                        className="flex items-start justify-between gap-2 text-xs p-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)]"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-semibold text-[var(--text-primary)] truncate">
+                            {idx + 1}. {item.label}
+                          </div>
+                          {item.sampleCorrected && (
+                            <div className="text-[11px] text-[var(--text-muted)] truncate">
+                              示例修正：{item.sampleCorrected}
+                            </div>
+                          )}
+                        </div>
+                        <span className="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-700 dark:text-rose-300 text-[10px] font-semibold tabular-nums shrink-0">
+                          {item.count} 次
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
@@ -779,6 +1118,33 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
             </div>
           )}
 
+          {corpusFeedback && (
+            <div
+              className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-2 ${
+                corpusFeedback.type === 'success'
+                  ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-500/10 border-red-500/25 text-red-600 dark:text-red-400'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {corpusFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{corpusFeedback.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCorpusFeedback(null)}
+                aria-label="关闭语料收藏提示"
+                className="p-1 opacity-70 hover:opacity-100 shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {!activeRecord ? (
             <div className="academic-card rounded-2xl p-10 text-center space-y-4">
               <div className="w-12 h-12 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-text)] mx-auto flex items-center justify-center">
@@ -931,9 +1297,53 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
                         <p className="text-[var(--text-secondary)] leading-relaxed">
                           风险原因：{cw.reason}
                         </p>
-                        <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-emerald-700 dark:text-emerald-300">
-                          <span className="font-semibold">地道替换建议：</span>
-                          {cw.upgrade_suggestion}
+                        <div className="p-2.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-emerald-700 dark:text-emerald-300 flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-semibold">地道替换建议：</span>
+                            {cw.upgrade_suggestion}
+                          </div>
+                          {(() => {
+                            const cKey = `cliche_${activeRecord.id}_${idx}`;
+                            const status = savedCorpusKeys[cKey];
+                            const busy = savingCorpusKey === cKey;
+                            const recordSubject =
+                              activeRecord.english_variant ||
+                              (activeRecord.essay_type === 'large' && activeRecord.max_score === 15
+                                ? '英语二'
+                                : '英语一');
+                            return (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleSaveCorpusToSrs(
+                                    cKey,
+                                    buildClicheCorpusCardPayload(cw, recordSubject)
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-medium shrink-0 transition-colors ${
+                                  status
+                                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {busy ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : status ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <BookmarkPlus className="w-3 h-3 text-[var(--accent-text)]" />
+                                )}
+                                <span>
+                                  {status === 'duplicate'
+                                    ? '已在卡库'
+                                    : status === 'created'
+                                    ? '已收入卡库'
+                                    : '收入记忆卡'}
+                                </span>
+                              </button>
+                            );
+                          })()}
                         </div>
                       </div>
                     ))}
@@ -999,25 +1409,67 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
                       语法纠错与高分词汇替换清单（{activeRecord.grammar_fixes_json.length}）
                     </h4>
                     <div className="divide-y divide-[var(--border-subtle)] border border-[var(--border-subtle)] rounded-xl overflow-hidden">
-                      {activeRecord.grammar_fixes_json.map((gf, idx) => (
-                        <div key={idx} className="p-3.5 bg-[var(--bg-surface)] space-y-1 text-xs">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)]">
-                              {gf.category}
-                            </span>
-                            <span className="line-through text-rose-600 dark:text-rose-400">
-                              {gf.original}
-                            </span>
-                            <span aria-hidden="true">→</span>
-                            <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                              {gf.corrected}
-                            </span>
+                      {activeRecord.grammar_fixes_json.map((gf, idx) => {
+                        const gKey = `grammar_${activeRecord.id}_${idx}`;
+                        const gStatus = savedCorpusKeys[gKey];
+                        const gBusy = savingCorpusKey === gKey;
+                        const recordSubject =
+                          activeRecord.english_variant ||
+                          (activeRecord.essay_type === 'large' && activeRecord.max_score === 15
+                            ? '英语二'
+                            : '英语一');
+                        return (
+                          <div key={idx} className="p-3.5 bg-[var(--bg-surface)] space-y-1 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)]">
+                                  {gf.category}
+                                </span>
+                                <span className="line-through text-rose-600 dark:text-rose-400">
+                                  {gf.original}
+                                </span>
+                                <span aria-hidden="true">→</span>
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                  {gf.corrected}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={gBusy}
+                                onClick={() =>
+                                  void handleSaveCorpusToSrs(
+                                    gKey,
+                                    buildGrammarCorpusCardPayload(gf, recordSubject)
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-medium shrink-0 transition-colors ${
+                                  gStatus
+                                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                    : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]'
+                                }`}
+                              >
+                                {gBusy ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : gStatus ? (
+                                  <Check className="w-3 h-3" />
+                                ) : (
+                                  <BookmarkPlus className="w-3 h-3 text-[var(--accent-text)]" />
+                                )}
+                                <span>
+                                  {gStatus === 'duplicate'
+                                    ? '已在卡库'
+                                    : gStatus === 'created'
+                                    ? '已收入'
+                                    : '收入记忆卡'}
+                                </span>
+                              </button>
+                            </div>
+                            {gf.note && (
+                              <p className="text-[11px] text-[var(--text-muted)]">{gf.note}</p>
+                            )}
                           </div>
-                          {gf.note && (
-                            <p className="text-[11px] text-[var(--text-muted)]">{gf.note}</p>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </section>
                 )}
@@ -1025,27 +1477,66 @@ export const EssayGraderTab: React.FC<EssayGraderTabProps> = ({
               {/* Polished High-Score Rewrite */}
               {activeRecord.polished_rewrite && (
                 <section className="academic-card rounded-2xl p-6 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-sm font-semibold text-[var(--text-primary)]">
                       第一档高分升格改写范文
                     </h4>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyRewrite(activeRecord.polished_rewrite)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)]"
-                    >
-                      {copiedRewrite ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          已复制
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          复制范文
-                        </>
-                      )}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {(() => {
+                        const rKey = `rewrite_${activeRecord.id}`;
+                        const rStatus = savedCorpusKeys[rKey];
+                        const rBusy = savingCorpusKey === rKey;
+                        return (
+                          <button
+                            type="button"
+                            disabled={rBusy}
+                            onClick={() =>
+                              void handleSaveCorpusToSrs(
+                                rKey,
+                                buildRewriteCorpusCardPayload(activeRecord)
+                              )
+                            }
+                            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+                              rStatus
+                                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+                            }`}
+                          >
+                            {rBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : rStatus ? (
+                              <Check className="w-3.5 h-3.5" />
+                            ) : (
+                              <BookmarkPlus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                            )}
+                            <span>
+                              {rStatus === 'duplicate'
+                                ? '已在卡库'
+                                : rStatus === 'created'
+                                ? '已收入记忆卡'
+                                : '收入记忆卡'}
+                            </span>
+                          </button>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        onClick={() => handleCopyRewrite(activeRecord.polished_rewrite)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)]"
+                      >
+                        {copiedRewrite ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            已复制
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            复制范文
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                   <div className="p-4 rounded-xl academic-subtle text-sm text-[var(--text-primary)] whitespace-pre-line leading-[1.8]">
                     {activeRecord.polished_rewrite}

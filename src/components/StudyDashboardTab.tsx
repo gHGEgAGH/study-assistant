@@ -62,6 +62,7 @@ interface StudyDashboardTabProps {
   token: string;
   subjects: SubjectConfig[];
   studySession: ReturnType<typeof useStudySession>;
+  weeklyTargetMinutes?: number;
   onOpenTodayReviewPlaceholder?: () => void;
   onOpenKnowledgeReview?: () => void;
   onNotify?: (type: 'success' | 'error', message: string) => void;
@@ -175,6 +176,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   token,
   subjects,
   studySession,
+  weeklyTargetMinutes,
   onOpenTodayReviewPlaceholder,
   onOpenKnowledgeReview,
   onNotify,
@@ -213,6 +215,9 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   const [dueSchedules, setDueSchedules] = useState<ReviewScheduleRecord[]>([]);
   const [analytics, setAnalytics] = useState<StudyAnalyticsResponse | null>(null);
   const [defaultTargetMinutes, setDefaultTargetMinutes] = useState<number>(240);
+  const [loadedWeeklyTargetMinutes, setLoadedWeeklyTargetMinutes] = useState<number | undefined>(
+    weeklyTargetMinutes
+  );
   const [overdueTasks, setOverdueTasks] = useState<OverdueTaskEntry[]>([]);
   const [overdueExpanded, setOverdueExpanded] = useState<boolean>(true);
   const [overdueBusyIds, setOverdueBusyIds] = useState<Record<string, boolean>>({});
@@ -318,6 +323,12 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
         : defaultTargetMinutesRef.current;
       defaultTargetMinutesRef.current = resolvedTargetMin;
       setDefaultTargetMinutes(resolvedTargetMin);
+      if (
+        typeof goalRes?.goal?.weekly_target_minutes === 'number' &&
+        goalRes.goal.weekly_target_minutes > 0
+      ) {
+        setLoadedWeeklyTargetMinutes(goalRes.goal.weekly_target_minutes);
+      }
 
       const plan = plansRes.plans?.[0] || null;
       setSelectedPlan(plan);
@@ -1123,7 +1134,9 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
         <div className="lg:col-span-5 space-y-5">
           {/* Focus Study Timer & Manual Duration Log Card */}
           <section className="academic-card rounded-2xl p-5 space-y-4">
-            <ExamCountdown />
+            <ExamCountdown
+              weeklyTargetMinutes={weeklyTargetMinutes ?? loadedWeeklyTargetMinutes}
+            />
 
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div>

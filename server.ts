@@ -48,6 +48,7 @@ import {
 import { registerSrsRoutes } from './server/srsRoutes.ts';
 import { registerSheetGraderRoutes } from './server/sheetGraderRoutes.ts';
 import { registerProfileRoutes } from './server/profileRoutes.ts';
+import { registerSearchRoutes } from './server/searchRoutes.ts';
 import {
   removePracticeLogById,
   validateAndAppendPracticeLog,
@@ -6014,6 +6015,7 @@ ${conversationText}`;
   registerProfileRoutes(app, {
     validateImagePayload,
   });
+  registerSearchRoutes(app);
 
   // JSON error handler for Express payload errors
   app.use(
