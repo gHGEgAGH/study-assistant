@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isCapacitorNativeWebView } from '../lib/pdfExport';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -7,10 +8,16 @@ interface BeforeInstallPromptEvent extends Event {
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
+  const [isInstalled, setIsInstalled] = useState(() => isCapacitorNativeWebView());
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
+    if (isCapacitorNativeWebView()) {
+      setIsInstalled(true);
+      setDeferredPrompt(null);
+      return;
+    }
+
     const isStandalone =
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;

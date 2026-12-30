@@ -79,8 +79,15 @@ import type {
   UploadQueueItem,
 } from './components/MaterialsLibraryTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { UserMenu } from './components/UserMenu';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { GlobalAsyncToast, StudyToastMessage } from './components/GlobalAsyncToast';
+import {
+  clearCachedUserProfile,
+  loadCachedUserProfile,
+  saveCachedUserProfile,
+  type UserProfile,
+} from './lib/userProfile';
 import { useStudySession } from './hooks/useStudySession';
 import { fetchStudyGoalConfig, fetchStudyStatus, saveStudyGoalConfig } from './lib/studyApi';
 import {
@@ -392,6 +399,9 @@ export default function App() {
   const [knowledgeDeckOnlyLeech, setKnowledgeDeckOnlyLeech] = useState<boolean>(false);
   const [knowledgeDeckLeechSeq, setKnowledgeDeckLeechSeq] = useState<number>(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileTableMissing, setProfileTableMissing] = useState(false);
+  const [profileEditOpen, setProfileEditOpen] = useState(false);
   const [studyToast, setStudyToast] = useState<StudyToastMessage | null>(null);
   const studyToastTimerRef = useRef<number | null>(null);
   const [checkingStudySchema, setCheckingStudySchema] = useState(false);
@@ -833,6 +843,52 @@ export default function App() {
 
   const userId = session?.user?.id || offlineFallbackUser?.id || '';
 
+  // Hydrate cached user profile by userId for instant display across reloads
+  useEffect(() => {
+    if (!userId) {
+      setUserProfile(null);
+      return;
+    }
+    const cached = loadCachedUserProfile(userId);
+    setUserProfile(cached);
+  }, [userId]);
+
+  const refreshUserProfile = useCallback(async () => {
+    if (!token || !userId) return;
+    try {
+      const res = await apiFetch<{
+        profile: UserProfile | null;
+        tableMissing?: boolean;
+      }>('/api/profile', token);
+      setProfileTableMissing(Boolean(res?.tableMissing));
+      if (res?.profile) {
+        setUserProfile(res.profile);
+        saveCachedUserProfile(userId, res.profile);
+      } else if (!res?.tableMissing) {
+        const emptyProfile: UserProfile = {
+          display_name: '',
+          avatar_path: null,
+          avatar_version: 0,
+        };
+        setUserProfile(emptyProfile);
+        saveCachedUserProfile(userId, emptyProfile);
+      }
+    } catch {
+      // 静默降级：/api/profile 404 或异常时使用默认首字头像 + 邮箱前缀，不报错
+    }
+  }, [token, userId]);
+
+  const handleUserProfileChange = useCallback(
+    (next: UserProfile) => {
+      setUserProfile(next);
+      setProfileTableMissing(false);
+      if (userId) {
+        saveCachedUserProfile(userId, next);
+      }
+    },
+    [userId]
+  );
+
   const refreshSubjectsProfile = useCallback(async () => {
     if (!token || !userId) return;
     const localKey = `stepwise_subjects_${userId}`;
@@ -943,6 +999,10 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleNativeBack = (): boolean => {
+      if (profileEditOpen) {
+        setProfileEditOpen(false);
+        return true;
+      }
       if (settingsOpen) {
         setSettingsOpen(false);
         return true;
@@ -963,10 +1023,11 @@ export default function App() {
         delete window.__stepwiseOnBack;
       }
     };
-  }, [settingsOpen, activeTab, studyGoalOpen, showOnboardingBanner, dismissOnboardingBanner]);
+  }, [profileEditOpen, settingsOpen, activeTab, studyGoalOpen, showOnboardingBanner, dismissOnboardingBanner]);
 
   const initFetchersRef = useRef({
     refreshSubjectsProfile,
+    refreshUserProfile,
     refreshMaterials,
     refreshExams,
     refreshWrongBook,
@@ -979,6 +1040,7 @@ export default function App() {
   useEffect(() => {
     initFetchersRef.current = {
       refreshSubjectsProfile,
+      refreshUserProfile,
       refreshMaterials,
       refreshExams,
       refreshWrongBook,
@@ -994,6 +1056,7 @@ export default function App() {
     const fetchers = initFetchersRef.current;
     Promise.all([
       fetchers.refreshSubjectsProfile(),
+      fetchers.refreshUserProfile(),
       fetchers.refreshMaterials(),
       fetchers.refreshExams(),
       fetchers.refreshWrongBook(),
@@ -1979,6 +2042,11 @@ export default function App() {
 
   const handleSignOut = async () => {
     clearOfflineAuthHint();
+    clearCachedUserProfile(userId);
+    clearCachedUserProfile();
+    setUserProfile(null);
+    setProfileTableMissing(false);
+    setProfileEditOpen(false);
     setOfflineFallbackUser(null);
     if (!supabase) return;
     await supabase.auth.signOut();
@@ -2147,18 +2215,19 @@ export default function App() {
         }}
       >
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-15 flex items-center justify-between gap-3 sm:gap-6">
-          <button
-            type="button"
-            onClick={() => handleSelectWorkspace('study')}
-            className="inline-flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
-          >
-            <img
-              src={pwaIconState.hasCustomIcon ? pwaIconState.icons.icon192 : '/icon.svg'}
-              alt=""
-              className="w-6 h-6 rounded-md object-cover border border-[var(--border-subtle)] shrink-0"
-            />
-            <span>Stepwise</span>
-          </button>
+          <UserMenu
+            userId={userId}
+            userEmail={session?.user?.email || offlineFallbackUser?.email || ''}
+            token={token}
+            profile={userProfile}
+            tableMissing={profileTableMissing}
+            editModalOpen={profileEditOpen}
+            onEditModalOpenChange={setProfileEditOpen}
+            onProfileChange={handleUserProfileChange}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onSignOut={handleSignOut}
+            onNotify={pushStudyToast}
+          />
 
           <nav className="hidden md:flex items-center gap-2 lg:gap-4 h-full" aria-label="主导航">
             {PRIMARY_WORKSPACES.map(({ id, label, Icon }) => {
@@ -2985,7 +3054,13 @@ export default function App() {
             open={settingsOpen}
             onClose={() => setSettingsOpen(false)}
             token={token}
+            userId={userId}
             userEmail={session?.user?.email || offlineFallbackUser?.email || ''}
+            userProfile={userProfile}
+            onOpenProfileEdit={() => {
+              setSettingsOpen(false);
+              setProfileEditOpen(true);
+            }}
             theme={theme}
             onThemeChange={setTheme}
             wallpaper={wallpaper}

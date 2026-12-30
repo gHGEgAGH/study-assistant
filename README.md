@@ -9,10 +9,10 @@
 
 <!-- AUTO:README:START -->
 - **最新提交**：`f4c43db` · 2026-12-31 · feat(stepwise): Batch 4 — SRS Phase 3（督学站/每日复盘/学习分析联动）
-- **代码规模**：`src/` + `server/` 业务代码 73 个文件 / 73,144 行；单测 8 个文件 / 53 个 `test()` 块
-- **后端路由**：103 条（`server.ts` + `server/*.ts`）
-- **前端组件**：29 个（`src/components/*.tsx`）
-- **数据迁移**：`supabase_migrations/` 共 5 个文件
+- **代码规模**：`src/` + `server/` 业务代码 77 个文件 / 74,770 行；单测 9 个文件 / 58 个 `test()` 块
+- **后端路由**：106 条（`server.ts` + `server/*.ts`）
+- **前端组件**：31 个（`src/components/*.tsx`）
+- **数据迁移**：`supabase_migrations/` 共 6 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
   - `f4c43db` 2026-12-31 feat(stepwise): Batch 4 — SRS Phase 3（督学站/每日复盘/学习分析联动）
@@ -107,7 +107,7 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
 ```
 
 <!-- AUTO:README-TESTS:START -->
-- **当前单测**：8 个文件 / 53 个 `test()` 块
+- **当前单测**：9 个文件 / 58 个 `test()` 块
   - `server/examPostProcess.test.ts`：9 个
   - `server/reviewScheduler.test.ts`：6 个
   - `server/sheetGrader.test.ts`：4 个
@@ -115,8 +115,9 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
   - `server/srsPhase3.test.ts`：7 个
   - `server/srsScheduler.test.ts`：11 个
   - `server/studyAgent.test.ts`：6 个
+  - `server/userProfile.test.ts`：5 个
   - `server/variantWriteback.test.ts`：5 个
-- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
+- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts`
 <!-- AUTO:README-TESTS:END -->
 
 > 不要用 `node --test` 直接跑 `studyAgent.test.ts`（supabase-js 类型导入会报 SyntaxError），要用 `tsx --test`。

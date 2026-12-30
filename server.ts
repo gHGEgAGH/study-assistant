@@ -47,6 +47,7 @@ import {
 } from './server/studyRoutes.ts';
 import { registerSrsRoutes } from './server/srsRoutes.ts';
 import { registerSheetGraderRoutes } from './server/sheetGraderRoutes.ts';
+import { registerProfileRoutes } from './server/profileRoutes.ts';
 import { getChinaTodayDate } from './server/reviewScheduler.ts';
 
 function resolveServerPort(): number {
@@ -5831,6 +5832,9 @@ ${conversationText}`;
   registerSheetGraderRoutes(app, {
     heavyAiRateLimiter: heavyAiLimiter.middleware,
     loadUserSubjectProfile,
+  });
+  registerProfileRoutes(app, {
+    validateImagePayload,
   });
 
   // JSON error handler for Express payload errors

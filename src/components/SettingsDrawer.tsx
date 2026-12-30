@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookmarkCheck,
@@ -16,6 +16,7 @@ import {
   Loader2,
   LogOut,
   Moon,
+  Pencil,
   Plus,
   RotateCcw,
   Server,
@@ -29,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { isCapacitorNativeWebView } from '../lib/pdfExport';
 import {
   applyPwaIconToDocument,
   GeneratedIconBundle,
@@ -36,6 +38,11 @@ import {
   PwaIconState,
   saveCachedPwaIconState,
 } from '../lib/pwaIconManager';
+import {
+  resolveAvatarUrl,
+  resolveDisplayName,
+  type UserProfile,
+} from '../lib/userProfile';
 import { ThemeMode } from '../lib/theme';
 import {
   getUploadPreferences,
@@ -58,12 +65,16 @@ import {
 } from '../lib/subjects';
 import type { SubjectCategory, SubjectColorTheme, SubjectConfig } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
+import { UserAvatar } from './UserAvatar';
 
 interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   token: string;
+  userId?: string;
   userEmail?: string;
+  userProfile?: UserProfile | null;
+  onOpenProfileEdit?: () => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
   wallpaper: WallpaperConfig;
@@ -94,7 +105,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   open,
   onClose,
   token,
+  userId,
   userEmail,
+  userProfile,
+  onOpenProfileEdit,
   theme,
   onThemeChange,
   wallpaper,
@@ -107,6 +121,15 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onSaveSubjects,
   onSignOut,
 }) => {
+  const isNativeWebView = useMemo(() => isCapacitorNativeWebView(), []);
+  const displayName = useMemo(
+    () => resolveDisplayName(userProfile, userEmail),
+    [userProfile, userEmail]
+  );
+  const avatarUrl = useMemo(
+    () => resolveAvatarUrl(userId, userProfile),
+    [userId, userProfile]
+  );
   const [uploadPrefs, setUploadPrefs] = useState<UploadPreferences>(() => getUploadPreferences());
   const [wallpaperError, setWallpaperError] = useState('');
   const [processingWallpaper, setProcessingWallpaper] = useState(false);
@@ -1151,7 +1174,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
           </section>
 
-          {/* Section 4: Standalone PWA App Entry & Custom App Icon */}
+          {/* Section 4: Standalone PWA App Entry & Custom App Icon (Hidden inside Capacitor APK) */}
+          {!isNativeWebView && (
           <section className="space-y-3 pt-4 border-t border-[var(--border-subtle)]">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
@@ -1291,6 +1315,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               </div>
             </div>
           </section>
+          )}
 
           {/* Section 5: Supabase 500MB Storage Audit & Safe Cleanup */}
           <section className="space-y-3 pt-4 border-t border-[var(--border-subtle)]">
@@ -1400,24 +1425,46 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
         </div>
 
         {/* Footer: Account & Sign Out */}
-        <div className="px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-3 shrink-0">
-          <div className="min-w-0">
-            <div className="text-[11px] text-[var(--text-muted)]">当前账号（云端同步中）</div>
-            <div className="text-xs font-medium text-[var(--text-primary)] truncate">
-              {userEmail || '已登录用户'}
+        <div className="px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <UserAvatar
+              userId={userId || ''}
+              displayName={displayName}
+              avatarUrl={avatarUrl}
+              size={32}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                {displayName}
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] truncate">
+                {userEmail || '已登录用户'}
+              </div>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={async () => {
-              onClose();
-              await onSignOut();
-            }}
-            className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-2 text-xs font-medium text-red-600 dark:text-red-400 border border-red-500/30 bg-[var(--bg-surface)] rounded-xl hover:bg-red-500/10 transition-colors shrink-0"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            退出登录
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenProfileEdit && (
+              <button
+                type="button"
+                onClick={() => onOpenProfileEdit()}
+                className="inline-flex items-center gap-1 min-h-[38px] px-3 py-2 text-xs font-medium text-[var(--text-primary)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] rounded-xl hover:bg-[var(--bg-hover)] transition-colors shrink-0"
+              >
+                <Pencil className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                编辑
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={async () => {
+                onClose();
+                await onSignOut();
+              }}
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 border border-red-500/30 bg-[var(--bg-surface)] rounded-xl hover:bg-red-500/10 transition-colors shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              退出登录
+            </button>
+          </div>
         </div>
       </aside>
     </div>

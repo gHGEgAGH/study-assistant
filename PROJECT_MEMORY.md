@@ -14,10 +14,10 @@
 
 <!-- AUTO:PROJECT_MEMORY:START -->
 - **当前 HEAD**：`f4c43db`（2026-12-31）feat(stepwise): Batch 4 — SRS Phase 3（督学站/每日复盘/学习分析联动）
-- **代码规模**：73 个文件 / 73,144 行（`src/`+`server/`，不含测试）；单测 8 个文件 / 53 个 `test()` 块
-- **后端路由**：103 条；**前端组件**：29 个
-- **迁移文件**：`20261225_f05_recompute_schedule_state.sql`、`20261225_gap01_exam_submissions.sql`、`20261225_srs_phase1.sql`、`20261230_batch1_gap03_variant_writeback.sql`、`20261230_batch2_sheet_grader_source.sql`
-- **单测命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
+- **代码规模**：77 个文件 / 74,770 行（`src/`+`server/`，不含测试）；单测 9 个文件 / 58 个 `test()` 块
+- **后端路由**：106 条；**前端组件**：31 个
+- **迁移文件**：`20261225_f05_recompute_schedule_state.sql`、`20261225_gap01_exam_submissions.sql`、`20261225_srs_phase1.sql`、`20261230_batch1_gap03_variant_writeback.sql`、`20261230_batch2_sheet_grader_source.sql`、`20261231_user_profiles.sql`
+- **单测命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts`
 - **最近提交**：
   - `f4c43db` 2026-12-31 feat(stepwise): Batch 4 — SRS Phase 3（督学站/每日复盘/学习分析联动）
   - `cac5923` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]

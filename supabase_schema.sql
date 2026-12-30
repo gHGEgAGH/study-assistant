@@ -2113,3 +2113,21 @@ GRANT EXECUTE ON FUNCTION public.srs_submit_review(
 
 
 
+-- ============================================================================
+-- 16. 用户个人资料表 (user_profiles)
+-- 存储用户自定义昵称与自定义头像路径/版本号，严格按 user_id 隔离
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.user_profiles (
+  user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  display_name TEXT NOT NULL DEFAULT '' CHECK (char_length(display_name) <= 32),
+  avatar_path TEXT,
+  avatar_version BIGINT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.user_profiles ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "user_profiles_user_isolation" ON public.user_profiles;
+CREATE POLICY "user_profiles_user_isolation" ON public.user_profiles
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
