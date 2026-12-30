@@ -13,18 +13,18 @@
 - **用户**：陆贞亮（个人项目：自用 + 作品集；他本人考研 11408）
 
 <!-- AUTO:PROJECT_MEMORY:START -->
-- **当前 HEAD**：`7b3f3a9`（2026-12-29）feat(stepwise): Batch 3 — SRS Phase 2（AI 教辅提炼/导出4格式/IndexedDB 离线翻卡）
+- **当前 HEAD**：`1f01a68`（2026-12-29）chore(android): bump versionCode 4 / versionName 1.3
 - **代码规模**：72 个文件 / 71,713 行（`src/`+`server/`，不含测试）；单测 7 个文件 / 46 个 `test()` 块
 - **后端路由**：102 条；**前端组件**：29 个
 - **迁移文件**：`20261225_f05_recompute_schedule_state.sql`、`20261225_gap01_exam_submissions.sql`、`20261225_srs_phase1.sql`、`20261230_batch1_gap03_variant_writeback.sql`、`20261230_batch2_sheet_grader_source.sql`
 - **单测命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
 - **最近提交**：
+  - `1f01a68` 2026-12-29 chore(android): bump versionCode 4 / versionName 1.3
+  - `424f33f` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `7b3f3a9` 2026-12-29 feat(stepwise): Batch 3 — SRS Phase 2（AI 教辅提炼/导出4格式/IndexedDB 离线翻卡）
   - `a2f490d` 2026-12-30 chore: regenerate app icon sizes from icon.svg
   - `c437bc8` 2026-12-30 更新 update-icons.yml
   - `9be3369` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `2896ae2` 2026-12-30 chore: trigger icon regeneration
-  - `c04c553` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成，请勿手改。
 <!-- AUTO:PROJECT_MEMORY:END -->
