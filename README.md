@@ -9,10 +9,10 @@
 
 <!-- AUTO:README:START -->
 - **最新提交**：`cb0ac48` · 2026-12-29 · feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
-- **代码规模**：`src/` + `server/` 业务代码 65 个文件 / 63,428 行；单测 5 个文件 / 37 个 `test()` 块
-- **后端路由**：92 条（`server.ts` + `server/*.ts`）
-- **前端组件**：27 个（`src/components/*.tsx`）
-- **数据迁移**：`supabase_migrations/` 共 4 个文件
+- **代码规模**：`src/` + `server/` 业务代码 68 个文件 / 67,706 行；单测 6 个文件 / 41 个 `test()` 块
+- **后端路由**：97 条（`server.ts` + `server/*.ts`）
+- **前端组件**：28 个（`src/components/*.tsx`）
+- **数据迁移**：`supabase_migrations/` 共 5 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
   - `cb0ac48` 2026-12-29 feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
@@ -107,13 +107,14 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
 ```
 
 <!-- AUTO:README-TESTS:START -->
-- **当前单测**：5 个文件 / 37 个 `test()` 块
+- **当前单测**：6 个文件 / 41 个 `test()` 块
   - `server/examPostProcess.test.ts`：9 个
   - `server/reviewScheduler.test.ts`：6 个
+  - `server/sheetGrader.test.ts`：4 个
   - `server/srsScheduler.test.ts`：11 个
   - `server/studyAgent.test.ts`：6 个
   - `server/variantWriteback.test.ts`：5 个
-- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
+- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
 <!-- AUTO:README-TESTS:END -->
 
 > 不要用 `node --test` 直接跑 `studyAgent.test.ts`（supabase-js 类型导入会报 SyntaxError），要用 `tsx --test`。

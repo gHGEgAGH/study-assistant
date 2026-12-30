@@ -46,6 +46,7 @@ import {
   syncCompletedScheduleToWrongQuestion,
 } from './server/studyRoutes.ts';
 import { registerSrsRoutes } from './server/srsRoutes.ts';
+import { registerSheetGraderRoutes } from './server/sheetGraderRoutes.ts';
 import { getChinaTodayDate } from './server/reviewScheduler.ts';
 
 function resolveServerPort(): number {
@@ -2117,8 +2118,11 @@ async function startServer() {
       }
 
       const cleanPerQuestion = Array.isArray(perQuestion) ? perQuestion.slice(0, 500) : [];
-      const validSource: 'vision_grader' | 'exam_generator' | 'manual' =
-        source === 'vision_grader' || source === 'exam_generator' || source === 'manual'
+      const validSource: 'vision_grader' | 'exam_generator' | 'sheet_grader' | 'manual' =
+        source === 'vision_grader' ||
+        source === 'exam_generator' ||
+        source === 'sheet_grader' ||
+        source === 'manual'
           ? source
           : 'manual';
 
@@ -2138,23 +2142,39 @@ async function startServer() {
         }
       }
 
-      const { data: submission, error } = await admin
+      const insertPayload = {
+        user_id: req.authUser!.id,
+        exam_id: cleanExamId,
+        subject: subj,
+        source: validSource,
+        total_questions: totalQuestionsCheck.value,
+        correct_count: correctCountCheck.value,
+        total_score: totalScoreCheck.value,
+        max_score: maxScoreCheck.value,
+        accuracy_pct: cleanAccuracyPct,
+        duration_seconds: cleanDurationSeconds,
+        per_question_json: cleanPerQuestion,
+      };
+
+      let { data: submission, error } = await admin
         .from('exam_submissions')
-        .insert({
-          user_id: req.authUser!.id,
-          exam_id: cleanExamId,
-          subject: subj,
-          source: validSource,
-          total_questions: totalQuestionsCheck.value,
-          correct_count: correctCountCheck.value,
-          total_score: totalScoreCheck.value,
-          max_score: maxScoreCheck.value,
-          accuracy_pct: cleanAccuracyPct,
-          duration_seconds: cleanDurationSeconds,
-          per_question_json: cleanPerQuestion,
-        })
+        .insert(insertPayload)
         .select('*')
         .single();
+
+      if (
+        error &&
+        validSource === 'sheet_grader' &&
+        (error.code === '23514' || /source/i.test(error.message))
+      ) {
+        const retry = await admin
+          .from('exam_submissions')
+          .insert({ ...insertPayload, source: 'vision_grader' })
+          .select('*')
+          .single();
+        submission = retry.data;
+        error = retry.error;
+      }
 
       if (error) {
         if (isMissingTableErr(error, 'exam_submissions')) {
@@ -5808,6 +5828,10 @@ ${conversationText}`;
   registerStudyRoutes(app, { heavyAiRateLimiter: heavyAiLimiter.middleware });
   // Register Stepwise SRS Phase 1 Knowledge Card Routes
   registerSrsRoutes(app);
+  registerSheetGraderRoutes(app, {
+    heavyAiRateLimiter: heavyAiLimiter.middleware,
+    loadUserSubjectProfile,
+  });
 
   // JSON error handler for Express payload errors
   app.use(

@@ -129,6 +129,138 @@ export interface VariantScheduleSyncResult {
   idempotent: boolean;
 }
 
+// Batch 2：整张答题卡识别批改类型契约
+export type SheetPageQuality = 'good' | 'blurry' | 'skewed' | 'low_light';
+export type SheetRegionHint = 'top' | 'middle' | 'bottom' | 'full';
+export type SheetAlignmentStatus = 'ok' | 'low_confidence' | 'duplicate' | 'missing';
+
+export interface AlignedSheetItem {
+  questionId: string;
+  qNum: number;
+  qType: string;
+  scorePoints: number;
+  knowledgePoint: string;
+  isObjective: boolean;
+  options: string[] | null;
+  alignmentStatus: SheetAlignmentStatus;
+  recognizedAnswer: string;
+  normalizedObjective: string;
+  confidence: number;
+  hasStrikethrough: boolean;
+  pageIndices: number[];
+  regionHint: SheetRegionHint;
+  warnings: string[];
+  alternatives: Array<{
+    recognizedAnswer: string;
+    pageIndex: number;
+    confidence: number;
+    rawLabel: string;
+  }>;
+  selected: boolean;
+}
+
+export interface UnmatchedSheetItem {
+  id: string;
+  rawLabel: string;
+  recognizedAnswer: string;
+  pageIndex: number;
+  confidence: number;
+  hasStrikethrough: boolean;
+  regionHint: SheetRegionHint;
+  uncertainNote: string;
+}
+
+export interface SheetParseMergedResult {
+  alignedItems: AlignedSheetItem[];
+  unmatchedItems: UnmatchedSheetItem[];
+  pageSummaries: Array<{
+    pageIndex: number;
+    ok: boolean;
+    pageQuality: SheetPageQuality;
+    pageWarning: string;
+    itemCount: number;
+    error?: string;
+    usedProvider?: string;
+  }>;
+  summary: {
+    totalQuestions: number;
+    alignedCount: number;
+    okCount: number;
+    needReviewCount: number;
+    missingCount: number;
+    unmatchedCount: number;
+    failedPageCount: number;
+  };
+}
+
+export interface SheetParseJob {
+  id: string;
+  examId: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  totalPages: number;
+  completedPages: number;
+  pageStatuses: Record<number, 'pending' | 'running' | 'done' | 'error'>;
+  stageLabel: string;
+  exam?: { id: string; title: string; subject: string; mode: string };
+  merged?: SheetParseMergedResult;
+  usedProviders?: string[];
+  error?: string;
+  createdAt: string;
+}
+
+export interface SheetGradeItemResult {
+  questionId: string;
+  qNum: number;
+  score: number;
+  maxScore: number;
+  isFullScore: boolean;
+  gradingMode: 'objective_rule' | 'subjective_vision' | 'subjective_text';
+  recognizedWork: string;
+  stepFeedback: string;
+  errorReason: string;
+  knowledgePoint: string;
+  pitfallNote: string;
+  usedProvider: string;
+  archivedWrongQuestion: unknown;
+  variantScheduleSync?: VariantScheduleSyncResult | null;
+}
+
+export interface SheetGradeBatchSummary {
+  examId: string;
+  subject: string;
+  totalSubmitted: number;
+  gradedCount: number;
+  failedCount: number;
+  objectiveCount: number;
+  subjectiveCount: number;
+  earnedScore: number;
+  maxScore: number;
+  correctCount: number;
+  wrongCount: number;
+  variantSyncedCount: number;
+  results: Record<string, SheetGradeItemResult>;
+  errors: Record<string, string>;
+  archivedSubmission: {
+    id: string;
+    totalScore: number;
+    maxScore: number;
+    source: string;
+  } | null;
+  archiveError?: string;
+}
+
+export interface SheetGradeJob {
+  id: string;
+  examId: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  totalCount: number;
+  gradedCount: number;
+  stageLabel: string;
+  summary?: SheetGradeBatchSummary;
+  error?: string;
+  createdAt: string;
+}
+
 // 模考交卷成绩单单题明细项
 export interface ExamSubmissionPerQuestionItem {
   index: number;

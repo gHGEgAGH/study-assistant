@@ -1785,7 +1785,7 @@ CREATE TABLE IF NOT EXISTS public.exam_submissions (
   user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   exam_id UUID REFERENCES public.exams(id) ON DELETE SET NULL,
   subject TEXT NOT NULL DEFAULT '',
-  source TEXT NOT NULL DEFAULT 'vision_grader' CHECK (source IN ('vision_grader', 'exam_generator', 'manual')),
+  source TEXT NOT NULL DEFAULT 'vision_grader' CHECK (source IN ('vision_grader', 'exam_generator', 'sheet_grader', 'manual')),
   total_questions INTEGER NOT NULL DEFAULT 0 CHECK (total_questions >= 0),
   correct_count INTEGER NOT NULL DEFAULT 0 CHECK (correct_count >= 0),
   total_score NUMERIC(8,2) NOT NULL DEFAULT 0,

@@ -10,6 +10,7 @@ import {
   Loader2,
   MessageSquare,
   RotateCcw,
+  ScanLine,
   Sparkles,
   Upload,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import {
   ProviderChoice,
   PublicConfig,
   QuestionRecord,
+  SheetGradeItemResult,
   VariantScheduleSyncResult,
 } from '../types';
 import { apiFetch } from '../lib/api';
@@ -25,6 +27,7 @@ import { saveExamSubmission } from '../lib/studyApi';
 import { mergeImagesToBase64 } from '../lib/imageUtils';
 import { MathText } from './MathText';
 import { QuestionTutorDrawer } from './QuestionTutorDrawer';
+import { SheetGraderPanel } from './SheetGraderPanel';
 
 interface VisionGraderTabProps {
   token: string;
@@ -139,6 +142,7 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [entriesByQ, setEntriesByQ] = useState<Record<string, QuestionDraftEntry>>({});
   const [resultsByQ, setResultsByQ] = useState<Record<string, GradeResult>>({});
+  const [graderMode, setGraderMode] = useState<'sheet' | 'manual'>('sheet');
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto');
 
   const [compressingImage, setCompressingImage] = useState(false);
@@ -320,18 +324,24 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
   const currentResult = currentQuestion ? resultsByQ[currentQuestion.id] || null : null;
 
   // 打开当前聚焦题的 AI 助教追问抽屉
-  const handleOpenQuestionTutor = () => {
-    if (!currentQuestion || !focusedQuestionId) return;
-    const topic = currentQuestion.knowledge_point ? ` · ${currentQuestion.knowledge_point}` : '';
-    setTutorTitle(`第 ${currentQuestion.q_num} 题${topic}`);
-    if (currentResult) {
+  const openTutorForQuestionAndResult = (
+    q: QuestionRecord,
+    res: Pick<
+      GradeResult,
+      'score' | 'maxScore' | 'isFullScore' | 'errorReason' | 'recognizedWork' | 'stepFeedback' | 'pitfallNote'
+    > | null
+  ) => {
+    setFocusedQuestionId(q.id);
+    const topic = q.knowledge_point ? ` · ${q.knowledge_point}` : '';
+    setTutorTitle(`第 ${q.q_num} 题${topic}`);
+    if (res) {
       const extraParts = [
-        `【本次批改得分】${currentResult.score} / ${currentResult.maxScore} 分（${
-          currentResult.isFullScore ? '满分' : `归因：${currentResult.errorReason}`
+        `【本次批改得分】${res.score} / ${res.maxScore} 分（${
+          res.isFullScore ? '满分' : `归因：${res.errorReason}`
         }）`,
-        currentResult.recognizedWork ? `【学生作答摘要】\n${currentResult.recognizedWork}` : '',
-        currentResult.stepFeedback ? `【逐步骤批改反馈】\n${currentResult.stepFeedback}` : '',
-        currentResult.pitfallNote ? `【避坑笔记】\n${currentResult.pitfallNote}` : '',
+        res.recognizedWork ? `【学生作答摘要】\n${res.recognizedWork}` : '',
+        res.stepFeedback ? `【逐步骤批改反馈】\n${res.stepFeedback}` : '',
+        res.pitfallNote ? `【避坑笔记】\n${res.pitfallNote}` : '',
       ].filter(Boolean);
       setTutorContextText(extraParts.join('\n\n'));
     } else {
@@ -339,6 +349,58 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
     }
     setTutorOpen(true);
   };
+
+  const handleOpenQuestionTutor = () => {
+    if (!currentQuestion || !focusedQuestionId) return;
+    openTutorForQuestionAndResult(currentQuestion, currentResult);
+  };
+
+  const handleSyncSheetResultsToParent = useCallback(
+    (
+      entriesPatch: Record<string, { selectedOptionIdx: number | null; answerText: string }>,
+      resultsPatch: Record<string, SheetGradeItemResult>
+    ) => {
+      if (Object.keys(entriesPatch).length > 0) {
+        setEntriesByQ((prev) => {
+          const next = { ...prev };
+          for (const [qId, patch] of Object.entries(entriesPatch)) {
+            next[qId] = {
+              ...(prev[qId] || { selectedOptionIdx: null, answerText: '' }),
+              selectedOptionIdx: patch.selectedOptionIdx,
+              answerText: patch.answerText,
+            };
+          }
+          return next;
+        });
+        setCheckedIds((prev) =>
+          Array.from(new Set([...prev, ...Object.keys(entriesPatch)]))
+        );
+      }
+
+      if (Object.keys(resultsPatch).length > 0) {
+        setResultsByQ((prev) => {
+          const next = { ...prev };
+          for (const [qId, r] of Object.entries(resultsPatch)) {
+            next[qId] = {
+              score: r.score,
+              maxScore: r.maxScore,
+              isFullScore: r.isFullScore,
+              recognizedWork: r.recognizedWork,
+              stepFeedback: r.stepFeedback,
+              errorReason: r.errorReason,
+              knowledgePoint: r.knowledgePoint,
+              pitfallNote: r.pitfallNote,
+              usedProvider: r.usedProvider,
+              archivedWrongQuestion: r.archivedWrongQuestion,
+              variantScheduleSync: r.variantScheduleSync ?? null,
+            };
+          }
+          return next;
+        });
+      }
+    },
+    []
+  );
 
   const updateCurrentEntry = (updater: (prev: QuestionDraftEntry) => QuestionDraftEntry) => {
     if (!currentQuestion) return;
@@ -708,7 +770,64 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
 
   return (
     <>
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
+    <div className="space-y-5">
+      {/* Mode Switcher: Whole-Sheet Answer Recognition vs Single/Manual Question Grading */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+          <button
+            type="button"
+            onClick={() => setGraderMode('sheet')}
+            className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+              graderMode === 'sheet'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <ScanLine className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+            整张答题卡识别批改
+          </button>
+          <button
+            type="button"
+            onClick={() => setGraderMode('manual')}
+            className={`min-h-[38px] px-3.5 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap transition-all ${
+              graderMode === 'manual'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+            逐题手填 / 单题拍图
+            {answeredQuestionIds.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[10px] font-mono">
+                {answeredQuestionIds.length}
+              </span>
+            )}
+          </button>
+        </div>
+        <span className="text-[11px] text-[var(--text-muted)]">
+          {graderMode === 'sheet'
+            ? '纸面整卷作答后拍 1–6 张 A4 纸，先核对再一键整卷批改与错题入库'
+            : '适合单题精批、在线勾选选择题或局部补拍'}
+        </span>
+      </div>
+
+      {graderMode === 'sheet' ? (
+        <SheetGraderPanel
+          token={token}
+          config={config}
+          exams={exams}
+          activeExam={activeExam}
+          activeQuestions={activeQuestions}
+          providerChoice={providerChoice}
+          onProviderChoiceChange={setProviderChoice}
+          onSelectExam={onSelectExam}
+          onSwitchToManualMode={() => setGraderMode('manual')}
+          onSyncResultsToParent={handleSyncSheetResultsToParent}
+          onGradedSuccess={onGradedSuccess}
+          onOpenTutorForResult={(q, res) => openTutorForQuestionAndResult(q, res)}
+        />
+      ) : (
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 items-start">
       {/* Left: Exam Selector + Batch Question Navigator + Answer Composer */}
       <div className="lg:col-span-6 academic-card rounded-2xl p-5 sm:p-7 space-y-5">
         <div className="border-b border-[var(--border-subtle)] pb-4 flex items-start justify-between gap-3">
@@ -1332,6 +1451,8 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
           )}
         </div>
       </div>
+      </div>
+      )}
     </div>
 
     <QuestionTutorDrawer

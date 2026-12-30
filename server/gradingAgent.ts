@@ -107,8 +107,10 @@ export async function gradeAnswerWorkflow(params: {
   questionId: string;
   subjectConfigs?: SubjectConfig[];
   answerText?: string;
+  recognizedTextHint?: string;
   imageBase64?: string;
   mimeType?: string;
+  pageImagePathResolver?: () => Promise<string>;
   providerChoice?: ProviderChoice;
 }) {
   const admin = getAdminSupabase();
@@ -167,8 +169,16 @@ export async function gradeAnswerWorkflow(params: {
   "pitfall_note": "一句话精炼避坑笔记（给未来复习看）"
 }`;
 
+  const studentAnswerSection =
+    params.recognizedTextHint && params.imageBase64
+      ? `【学生作答核对文本（已由学生确认，请以此为主并结合所附答题纸原图定位第 ${question.q_num} 题，核查公式、图示、矩阵与推导步骤；若原图包含有效补充步骤请一并采分）】：\n${params.recognizedTextHint}`
+      : params.answerText
+      ? params.answerText
+      : '（详见上传的手写答题照片）';
+
   const prompt = `【原题信息】
 - 科目：${examInfo.subject}
+- 题号：第 ${question.q_num} 题
 - 题型：${question.q_type}（满分 ${maxScore} 分）
 - 考点：${question.knowledge_point}
 - 题干：${question.stem}
@@ -177,7 +187,7 @@ ${question.options_json ? `- 选项：${JSON.stringify(question.options_json)}` 
 - 解析与采分点：${question.analysis}
 
 【学生作答内容】：
-${params.answerText ? params.answerText : '（详见上传的手写答题照片）'}
+${studentAnswerSection}
 
 请按 JSON 格式给出逐步骤批改结果：`;
 
@@ -196,7 +206,8 @@ ${params.answerText ? params.answerText : '（详见上传的手写答题照片�
     graded = parseJsonSafely<GradingPayload>(visionRes.text);
     usedProvider = visionRes.usedProvider;
   } else {
-    if (!params.answerText || !params.answerText.trim()) {
+    const effectiveText = (params.answerText || params.recognizedTextHint || '').trim();
+    if (!effectiveText) {
       throw new Error('请输入你的解题答案或上传手写答卷照片。');
     }
     const textRes = await generateJson<GradingPayload>({
@@ -216,7 +227,13 @@ ${params.answerText ? params.answerText : '（详见上传的手写答题照片�
   let updatedWeakPoint = null;
 
   if (!isFullScore) {
-    if (params.imageBase64 && params.mimeType) {
+    if (params.pageImagePathResolver) {
+      try {
+        storedImagePath = await params.pageImagePathResolver();
+      } catch {
+        storedImagePath = '';
+      }
+    } else if (params.imageBase64 && params.mimeType) {
       const ext = params.mimeType.includes('png')
         ? 'png'
         : params.mimeType.includes('webp')

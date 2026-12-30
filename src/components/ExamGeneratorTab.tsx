@@ -549,6 +549,9 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   const [quickMarkingId, setQuickMarkingId] = useState<string | null>(null);
   const [markNotice, setMarkNotice] = useState('');
   const [markError, setMarkError] = useState('');
+  // Batch 2：可选配套 A4 空白答题卡 PDF 模板导出
+  const [exportingAnswerSheet, setExportingAnswerSheet] = useState(false);
+  const answerSheetRef = useRef<HTMLDivElement>(null);
 
   // Instant objective MCQ self-check & signal to pause isolated mock-exam timer
   const [timerPauseSignal, setTimerPauseSignal] = useState(0);
@@ -861,6 +864,33 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       syncPracticeOptionsToGradingDraft(selectedPracticeOptions, false);
     }
   }, [selectedPracticeOptions, syncPracticeOptionsToGradingDraft]);
+
+  const handleExportAnswerSheetPdf = async () => {
+    if (!activeExam || activeQuestions.length === 0 || exportingAnswerSheet) return;
+    setExportingAnswerSheet(true);
+    setGenError('');
+    try {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+      if (!answerSheetRef.current) {
+        throw new Error('答题卡模板容器未就绪，请重试。');
+      }
+      const { exportExamElementToPdf } = await import('../lib/pdfExport');
+      const safeTitle = (activeExam.title || activeExam.subject || '模拟试卷')
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .trim()
+        .slice(0, 60);
+      await exportExamElementToPdf(answerSheetRef.current, {
+        filename: `${safeTitle}_A4答题卡模板`,
+        headerText: `${activeExam.title} · A4 配套答题卡`,
+      });
+    } catch (err) {
+      setGenError(err instanceof Error ? err.message : '生成答题卡 PDF 模板失败');
+    } finally {
+      setExportingAnswerSheet(false);
+    }
+  };
 
   const handleToggleOption = (questionId: string, idx: number) => {
     setSelectedPracticeOptions((prev) => {
@@ -2092,6 +2122,28 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
                 </>
               )}
 
+              {activeQuestions.length > 0 && (
+                <button
+                  type="button"
+                  disabled={exportingAnswerSheet}
+                  onClick={() => void handleExportAnswerSheetPdf()}
+                  title="生成本卷专属 A4 空白答题卡 PDF（带题号格与分区框线，打印手写后配合「整张答题卡识别」识别率最高）"
+                  className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  {exportingAnswerSheet ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>生成答题卡...</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileText className="w-3.5 h-3.5 shrink-0 text-[var(--accent-text)]" />
+                      <span>下载答题卡 PDF</span>
+                    </>
+                  )}
+                </button>
+              )}
+
               {onGoToGrader && (
                 <button
                   type="button"
@@ -2782,6 +2834,176 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* 隐藏 A4 配套空白答题卡 PDF 导出容器（仅在点击「下载答题卡 PDF」时短暂挂载） */}
+      {exportingAnswerSheet && activeExam && activeQuestions.length > 0 && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: '-100000px',
+            top: 0,
+            width: '794px',
+            background: '#ffffff',
+            color: '#111827',
+            padding: '32px 36px',
+            zIndex: -9999,
+            fontFamily:
+              'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+          }}
+        >
+          <div ref={answerSheetRef} style={{ background: '#ffffff', color: '#111827' }}>
+            <div
+              className="print-avoid-break"
+              style={{
+                borderBottom: '2px solid #111827',
+                paddingBottom: '12px',
+                marginBottom: '18px',
+              }}
+            >
+              <div style={{ fontSize: '18px', fontWeight: 700, textAlign: 'center' }}>
+                {activeExam.title} · A4 配套答题卡
+              </div>
+              <div
+                style={{
+                  marginTop: '8px',
+                  fontSize: '11.5px',
+                  color: '#374151',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  gap: '12px',
+                }}
+              >
+                <span>科目：{activeExam.subject}</span>
+                <span>
+                  共 {activeQuestions.length} 题 · 满分{' '}
+                  {Math.round(
+                    activeQuestions.reduce((sum, q) => sum + (Number(q.score_points) || 0), 0) * 10
+                  ) / 10}{' '}
+                  分
+                </span>
+                <span>作答日期：____年__月__日</span>
+                <span>实得分数：______</span>
+              </div>
+              <div
+                style={{
+                  marginTop: '6px',
+                  padding: '5px 8px',
+                  borderRadius: '4px',
+                  background: '#f8fafc',
+                  border: '1px solid #cbd5e1',
+                  fontSize: '10.5px',
+                  color: '#475569',
+                }}
+              >
+                拍照识别提示：请将最终答案清晰写在对应题号框内；写错请直接画一道横线划掉；如需跨页请在下一页顶部注明“续第X题”。
+              </div>
+            </div>
+
+            {(() => {
+              const objectiveQs = activeQuestions.filter(
+                (q) => Array.isArray(q.options_json) && q.options_json.length > 0
+              );
+              const subjectiveQs = activeQuestions.filter(
+                (q) => !Array.isArray(q.options_json) || q.options_json.length === 0
+              );
+              return (
+                <>
+                  {objectiveQs.length > 0 && (
+                    <div className="print-avoid-break" style={{ marginBottom: '20px' }}>
+                      <div
+                        style={{
+                          fontSize: '13px',
+                          fontWeight: 700,
+                          marginBottom: '8px',
+                          paddingBottom: '4px',
+                          borderBottom: '1px solid #94a3b8',
+                        }}
+                      >
+                        一、客观题作答区（请直接填写或圈选选项字母 A / B / C / D）
+                      </div>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                          gap: '8px',
+                        }}
+                      >
+                        {objectiveQs.map((q) => (
+                          <div
+                            key={q.id}
+                            style={{
+                              border: '1px solid #64748b',
+                              borderRadius: '4px',
+                              padding: '7px 9px',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              fontSize: '12px',
+                            }}
+                          >
+                            <span style={{ fontWeight: 700 }}>{q.q_num}.</span>
+                            <span style={{ color: '#94a3b8', letterSpacing: '3px', fontSize: '11px' }}>
+                              [&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;]
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {subjectiveQs.length > 0 && (
+                    <div>
+                      <div
+                        className="print-avoid-break"
+                        style={{
+                          fontSize: '13px',
+                          fontWeight: 700,
+                          marginBottom: '10px',
+                          paddingBottom: '4px',
+                          borderBottom: '1px solid #94a3b8',
+                        }}
+                      >
+                        {objectiveQs.length > 0 ? '二、' : '一、'}非选择题作答区（请在对应题号框内工整书写推导过程）
+                      </div>
+                      {subjectiveQs.map((q) => {
+                        const isShortFill = /填空/.test(q.q_type || '');
+                        return (
+                          <div
+                            key={q.id}
+                            className="print-avoid-break"
+                            style={{
+                              border: '1px solid #64748b',
+                              borderRadius: '6px',
+                              marginBottom: '12px',
+                              padding: '8px 12px',
+                              minHeight: isShortFill ? '64px' : '168px',
+                              pageBreakInside: 'avoid',
+                              breakInside: 'avoid',
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                fontWeight: 700,
+                                color: '#111827',
+                                paddingBottom: '4px',
+                                borderBottom: '1px dashed #cbd5e1',
+                              }}
+                            >
+                              第 {q.q_num} 题（{q.q_type} · {q.score_points} 分）
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
     </div>
   );
 };
