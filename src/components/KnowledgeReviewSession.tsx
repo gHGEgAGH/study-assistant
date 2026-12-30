@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Sparkles,
   Tag,
+  WifiOff,
 } from 'lucide-react';
 import type {
   KnowledgeCard,
@@ -27,14 +28,24 @@ import {
   fetchSrsQueue,
   isSrsSchemaMissingError,
   submitSrsReview,
+  submitSrsReviewsBatch,
   type SrsQueueMixMode,
 } from '../lib/srsApi';
+import {
+  cacheSrsQueueSnapshot,
+  getPendingOfflineReviewCount,
+  loadOfflineSrsQueue,
+  recordOfflineSrsReview,
+  SRS_OFFLINE_EVENT,
+  syncPendingOfflineReviews,
+} from '../lib/srsOfflineStore';
 import { formatIntervalLabel, previewAllRatings } from '../lib/srsScheduler';
 import { getSubjectColorStyle } from '../lib/subjects';
 import { MathText } from './MathText';
 
 export interface KnowledgeReviewSessionProps {
   token: string;
+  userId?: string;
   subjects: SubjectConfig[];
   srsReady: boolean;
   onNotify?: (type: 'success' | 'error', message: string) => void;
@@ -73,6 +84,7 @@ function formatDurationMs(totalMs: number): string {
 
 export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
   token,
+  userId,
   subjects,
   srsReady,
   onNotify,
@@ -101,6 +113,10 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
   const [counts, setCounts] = useState<SrsQueueCounts | null>(null);
   const [hasMoreNew, setHasMoreNew] = useState<boolean>(false);
   const [hasMoreReview, setHasMoreReview] = useState<boolean>(false);
+  const [offlineMode, setOfflineMode] = useState<boolean>(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [pendingOfflineCount, setPendingOfflineCount] = useState<number>(0);
 
   // 当前单张翻卡状态
   const [showAnswer, setShowAnswer] = useState<boolean>(false);
@@ -127,20 +143,79 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
 
   const loadQueue = useCallback(
     async (opts?: { resetSession?: boolean; extraNewOverride?: number }) => {
-      if (!token || !srsReady) {
+      const isOnlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+      const canUseOfflineCache = Boolean(userId);
+
+      const loadFromOfflineCache = async () => {
+        if (!userId) return false;
+        const cached = await loadOfflineSrsQueue(userId, {
+          subject: subjectFilter === '全部' ? undefined : subjectFilter,
+          mixMode,
+        });
+        const pending = await getPendingOfflineReviewCount(userId);
+        setPendingOfflineCount(pending);
+        setOfflineMode(true);
+        setQueueCards(cached.cards);
+        setCounts(cached.counts);
+        setHasMoreNew(false);
+        setHasMoreReview(false);
+        setShowAnswer(false);
+        setShowHint(false);
+        pendingReviewIdRef.current = '';
+        cardShownAtRef.current = Date.now();
+        setPreviewTimestamp(Date.now());
+        if (opts?.resetSession) {
+          setSessionReviewed(0);
+          setSessionDurationMs(0);
+          setSessionRatings({ again: 0, hard: 0, good: 0 });
+        }
+        return true;
+      };
+
+      if (!isOnlineNow || !token) {
+        setLoading(true);
+        setLoadError('');
+        setSubmitError('');
+        setLastFailedRating(null);
+        try {
+          if (canUseOfflineCache) {
+            await loadFromOfflineCache();
+          } else {
+            setLoadError('当前处于离线状态且无本地缓存队列，请联网后重试。');
+          }
+        } finally {
+          setLoading(false);
+        }
+        return;
+      }
+
+      if (!srsReady) {
         setLoading(false);
         return;
       }
+
       setLoading(true);
       setLoadError('');
       setSubmitError('');
       setLastFailedRating(null);
       try {
+        // 若存在离线未补传记录，先幂等批量补传再拉取服务端最新队列
+        if (userId) {
+          const pendingBefore = await getPendingOfflineReviewCount(userId);
+          if (pendingBefore > 0) {
+            const syncRes = await syncPendingOfflineReviews(userId, (items) =>
+              submitSrsReviewsBatch(token, items)
+            );
+            setPendingOfflineCount(syncRes.remaining);
+          }
+        }
+
         const res = await fetchSrsQueue(token, {
           subject: subjectFilter === '全部' ? undefined : subjectFilter,
           mixMode,
           extraNew: opts?.extraNewOverride ?? extraNew,
         });
+        setOfflineMode(false);
         setQueueCards(res.cards || []);
         setCounts(res.counts);
         setHasMoreNew(Boolean(res.has_more_new));
@@ -155,9 +230,18 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
           setSessionDurationMs(0);
           setSessionRatings({ again: 0, hard: 0, good: 0 });
         }
+        if (userId) {
+          void cacheSrsQueueSnapshot(userId, res.cards || [], res.counts);
+          void getPendingOfflineReviewCount(userId).then(setPendingOfflineCount);
+        }
       } catch (err) {
         if (isSrsSchemaMissingError(err)) {
           onSchemaMissing?.();
+          return;
+        }
+        // 弱网/断网降级到本地缓存队列
+        if (canUseOfflineCache && (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          await loadFromOfflineCache();
           return;
         }
         const msg = err instanceof Error ? err.message : '加载今日翻卡队列失败';
@@ -166,12 +250,36 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
         setLoading(false);
       }
     },
-    [token, srsReady, subjectFilter, mixMode, extraNew, onSchemaMissing]
+    [token, userId, srsReady, subjectFilter, mixMode, extraNew, onSchemaMissing]
   );
 
   useEffect(() => {
     void loadQueue({ resetSession: true });
   }, [loadQueue]);
+
+  // 监听联网恢复与离线队列变更事件
+  useEffect(() => {
+    const onOfflineChange = () => {
+      if (userId) void getPendingOfflineReviewCount(userId).then(setPendingOfflineCount);
+    };
+    const onOnline = () => {
+      setOfflineMode(false);
+      if (token && srsReady) {
+        void loadQueue({ resetSession: false });
+      }
+    };
+    const onOffline = () => {
+      setOfflineMode(true);
+    };
+    window.addEventListener(SRS_OFFLINE_EVENT, onOfflineChange);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener(SRS_OFFLINE_EVENT, onOfflineChange);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [userId, token, srsReady, loadQueue]);
 
   // 切换到下一张卡片时重置展示计时、提示与幂等键
   useEffect(() => {
@@ -210,17 +318,10 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
       }
       const clientReviewId = pendingReviewIdRef.current;
 
-      try {
-        await submitSrsReview(token, {
-          cardId: currentCard.id,
-          rating,
-          durationMs,
-          clientReviewId,
-        });
+      const isOfflineNow =
+        offlineMode || !token || (typeof navigator !== 'undefined' && !navigator.onLine);
 
-        const prevState = currentCard.srs_state;
-
-        // 成功后更新本轮统计、剩余队列与顶部计数
+      const advanceLocalQueueUi = (prevState: KnowledgeCard['srs_state']) => {
         setSessionReviewed((n) => n + 1);
         setSessionDurationMs((ms) => ms + durationMs);
         setSessionRatings((prev) => ({ ...prev, [rating]: prev[rating] + 1 }));
@@ -242,14 +343,55 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
             total_in_queue: Math.max(0, prev.total_in_queue - 1),
           };
         });
-
         setShowAnswer(false);
         setShowHint(false);
         setLastFailedRating(null);
         pendingReviewIdRef.current = '';
+      };
+
+      const recordLocallyOffline = async () => {
+        if (!userId) return false;
+        await recordOfflineSrsReview(userId, currentCard, {
+          rating,
+          durationMs,
+          clientReviewId,
+        });
+        const pending = await getPendingOfflineReviewCount(userId);
+        setPendingOfflineCount(pending);
+        setOfflineMode(true);
+        advanceLocalQueueUi(currentCard.srs_state);
+        return true;
+      };
+
+      try {
+        if (isOfflineNow && userId) {
+          await recordLocallyOffline();
+          return;
+        }
+
+        const res = await submitSrsReview(token, {
+          cardId: currentCard.id,
+          rating,
+          durationMs,
+          clientReviewId,
+        });
+
+        if (userId && res?.card) {
+          void cacheSrsQueueSnapshot(userId, [res.card]);
+        }
+        advanceLocalQueueUi(currentCard.srs_state);
       } catch (err) {
         if (isSrsSchemaMissingError(err)) {
           onSchemaMissing?.();
+          return;
+        }
+        // 网络中断时自动兜底转入离线本地暂存，避免卡住当前翻卡流
+        const isNetworkErr =
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          (err instanceof Error && /failed to fetch|network|load failed/i.test(err.message));
+        if (isNetworkErr && userId) {
+          await recordLocallyOffline();
+          onNotify?.('success', '当前网络断开，评分已暂存本地，联网后将自动补传');
           return;
         }
         const msg = err instanceof Error ? err.message : '提交评分失败，请重试';
@@ -260,7 +402,7 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
         setSubmitting(false);
       }
     },
-    [currentCard, submitting, token, onNotify, onSchemaMissing]
+    [currentCard, submitting, offlineMode, token, userId, onNotify, onSchemaMissing]
   );
 
   // 键盘快捷键：空格显示答案，1/2/3 对应 忘了/模糊/记得
@@ -335,8 +477,8 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
     void loadQueue({ resetSession: false, extraNewOverride: nextExtra });
   };
 
-  // SRS 数据表未初始化提示卡
-  if (!srsReady) {
+  // SRS 数据表未初始化提示卡（离线模式下使用本地缓存直接放行）
+  if (!srsReady && !offlineMode) {
     return (
       <section className="academic-card rounded-2xl p-6 space-y-4 max-w-2xl mx-auto">
         <div className="flex items-start gap-3">
@@ -380,6 +522,14 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
 
   return (
     <div className="space-y-5">
+      {offlineMode && (
+        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <WifiOff className="w-4 h-4 shrink-0" />
+            离线翻卡模式：当前使用本地缓存队列与共享 SM-2 算法推进，联网后将自动幂等补传（待同步 {pendingOfflineCount} 条）
+          </span>
+        </div>
+      )}
       {/* 顶部筛选栏 + 今日进度统计 */}
       <section className="academic-card rounded-2xl p-4 sm:px-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">

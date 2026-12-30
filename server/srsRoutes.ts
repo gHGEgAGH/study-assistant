@@ -1,6 +1,13 @@
-import { createHash } from 'node:crypto';
-import type { Express, Response } from 'express';
+import { createHash, randomUUID } from 'node:crypto';
+import type { Express, RequestHandler, Response } from 'express';
 import { getAdminSupabase, requireAuth, type AuthenticatedRequest } from './supabase.ts';
+import type { ProviderChoice } from './llm.ts';
+import {
+  extractCardsFromMaterialWorkflow,
+  MAX_EXTRACT_CHAPTERS,
+  MAX_TARGET_CARDS,
+  MIN_TARGET_CARDS,
+} from './srsExtractAgent.ts';
 import {
   scheduleCard,
   ymdCst,
@@ -93,6 +100,8 @@ const SRS_DB_IDENTIFIERS = [
 export interface RegisterSrsRoutesDeps {
   /** 可选日志器，默认使用 console */
   logger?: Pick<Console, 'warn' | 'error'>;
+  /** 可选重型 AI 限流中间件（用于教辅提炼知识点卡） */
+  heavyAiRateLimiter?: RequestHandler;
 }
 
 interface PgErrorLike {
@@ -2636,6 +2645,752 @@ export function registerSrsRoutes(app: Express, deps?: RegisterSrsRoutesDeps): v
       res.json({ prefs });
     } catch (err) {
       handleSrsError(res, err, '保存记忆卡学习偏好失败。', logger);
+    }
+  });
+
+  // ===========================================================================
+  // Phase 2A：AI 从教辅章节异步提炼知识点草稿卡 + 批量审阅发布/丢弃
+  // ===========================================================================
+
+  const aiLimiter: RequestHandler =
+    deps?.heavyAiRateLimiter || ((_req, _res, next) => next());
+
+  interface SrsExtractJobState {
+    id: string;
+    userId: string;
+    materialId: string;
+    chapters: string[];
+    status: 'running' | 'done' | 'error';
+    processedChunks: number;
+    totalChunks: number;
+    truncatedChunks: number;
+    draftCount: number;
+    skippedCount: number;
+    draftCardIds: string[];
+    materialTitle: string;
+    subject: string;
+    subModule: string;
+    stageLabel: string;
+    usedProvider: string;
+    error: string;
+    createdAt: string;
+    updatedAtMs: number;
+  }
+
+  const extractJobs = new Map<string, SrsExtractJobState>();
+  const EXTRACT_JOB_TTL_MS = 60 * 60 * 1000;
+
+  const pruneExtractJobs = () => {
+    const cutoff = Date.now() - EXTRACT_JOB_TTL_MS;
+    for (const [id, job] of extractJobs.entries()) {
+      if (job.updatedAtMs < cutoff) {
+        extractJobs.delete(id);
+      }
+    }
+  };
+
+  // 10. POST /api/srs/extract-from-material — 异步从教辅章节提炼草稿记忆卡
+  app.post(
+    '/api/srs/extract-from-material',
+    requireAuth,
+    aiLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        pruneExtractJobs();
+        const userId = req.authUser?.id;
+        if (!userId) {
+          res.status(401).json({ error: '请先登录账号后再执行此操作。' });
+          return;
+        }
+
+        const body = isRecord(req.body) ? req.body : {};
+        const materialId = typeof body.materialId === 'string' ? body.materialId.trim() : '';
+        if (!UUID_REGEX.test(materialId)) {
+          res.status(400).json({ error: '请选择有效的教辅文档（materialId）。' });
+          return;
+        }
+
+        const rawChapters = Array.isArray(body.chapters) ? body.chapters : [];
+        const chapters = Array.from(
+          new Set(
+            rawChapters
+              .filter((c): c is string => typeof c === 'string')
+              .map((c) => stripControlChars(c).trim())
+              .filter(Boolean)
+          )
+        );
+        if (chapters.length === 0 || chapters.length > MAX_EXTRACT_CHAPTERS) {
+          res.status(400).json({
+            error: `单次请选择 1~${MAX_EXTRACT_CHAPTERS} 个章节进行知识点提炼。`,
+          });
+          return;
+        }
+
+        const subModule =
+          typeof body.subModule === 'string'
+            ? stripControlChars(body.subModule).trim().slice(0, MAX_SUB_MODULE_LEN)
+            : undefined;
+        const rawTarget = Number(body.targetCards ?? body.maxCards);
+        const targetCards = Number.isFinite(rawTarget)
+          ? Math.max(MIN_TARGET_CARDS, Math.min(MAX_TARGET_CARDS, Math.round(rawTarget)))
+          : 16;
+
+        const rawCardTypes = Array.isArray(body.cardTypes) ? body.cardTypes : [];
+        const cardTypes = rawCardTypes.filter(
+          (t): t is KnowledgeCardType => typeof t === 'string' && VALID_CARD_TYPES.has(t)
+        );
+
+        const providerChoice: ProviderChoice =
+          body.providerChoice === 'gemini' || body.providerChoice === 'openai_compatible'
+            ? body.providerChoice
+            : 'auto';
+
+        const admin = getAdminSupabase();
+        const { data: matRow, error: matErr } = await admin
+          .from('materials')
+          .select('id, filename, book_name, subject, unit_tag')
+          .eq('id', materialId)
+          .eq('user_id', userId)
+          .maybeSingle();
+
+        if (matErr || !matRow) {
+          res.status(404).json({ error: '未找到对应的教辅文档或无权访问。' });
+          return;
+        }
+
+        const materialTitle = String(matRow.book_name || matRow.filename || '教辅资料');
+        const jobId = randomUUID();
+        const nowIso = new Date().toISOString();
+
+        const job: SrsExtractJobState = {
+          id: jobId,
+          userId,
+          materialId,
+          chapters,
+          status: 'running',
+          processedChunks: 0,
+          totalChunks: 0,
+          truncatedChunks: 0,
+          draftCount: 0,
+          skippedCount: 0,
+          draftCardIds: [],
+          materialTitle,
+          subject: String(matRow.subject || '综合备考'),
+          subModule: subModule || String(matRow.unit_tag || '全书综合'),
+          stageLabel: `正在读取《${materialTitle}》所选章节切片...`,
+          usedProvider: '',
+          error: '',
+          createdAt: nowIso,
+          updatedAtMs: Date.now(),
+        };
+        extractJobs.set(jobId, job);
+
+        // 同步持久化到 background_jobs（job_type='srs_extract'），表未就绪时静默跳过
+        void (async () => {
+          try {
+            await admin.from('background_jobs').insert({
+              id: jobId,
+              user_id: userId,
+              job_type: 'srs_extract',
+              status: 'running',
+              title: `提炼知识点卡：${materialTitle}（${chapters.join('、')}）`.slice(0, 180),
+              payload_json: {
+                materialId,
+                chapters,
+                subModule: job.subModule,
+                targetCards,
+              },
+              result_json: {},
+            });
+          } catch {
+            // Non-fatal
+          }
+        })();
+
+        void (async () => {
+          try {
+            const result = await extractCardsFromMaterialWorkflow({
+              userId,
+              materialId,
+              chapters,
+              subModule,
+              targetCards,
+              cardTypes: cardTypes.length > 0 ? cardTypes : undefined,
+              providerChoice,
+              onProgress: (info) => {
+                job.processedChunks = info.processedChunks;
+                job.totalChunks = info.totalChunks;
+                job.draftCount = info.draftCount;
+                job.stageLabel = info.stageLabel;
+                job.updatedAtMs = Date.now();
+              },
+            });
+
+            job.status = 'done';
+            job.processedChunks = result.processedChunks;
+            job.totalChunks = result.totalChunks;
+            job.truncatedChunks = result.truncatedChunks;
+            job.draftCount = result.draftCount;
+            job.skippedCount = result.skippedCount;
+            job.draftCardIds = result.draftCardIds;
+            job.usedProvider = result.usedProvider;
+            job.stageLabel = `提炼完成：生成 ${result.draftCount} 张草稿卡（跳过重复 ${result.skippedCount} 张）`;
+            job.updatedAtMs = Date.now();
+
+            try {
+              await admin
+                .from('background_jobs')
+                .update({
+                  status: 'done',
+                  result_json: {
+                    materialTitle: result.materialTitle,
+                    subject: result.subject,
+                    subModule: result.subModule,
+                    draftCardIds: result.draftCardIds,
+                    draftCount: result.draftCount,
+                    skippedCount: result.skippedCount,
+                    processedChunks: result.processedChunks,
+                    totalChunks: result.totalChunks,
+                    truncatedChunks: result.truncatedChunks,
+                    usedProvider: result.usedProvider,
+                  },
+                  updated_at: new Date().toISOString(),
+                })
+                .eq('id', jobId)
+                .eq('user_id', userId);
+            } catch {
+              // Non-fatal
+            }
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : 'AI 提炼知识点卡失败';
+            job.status = 'error';
+            job.error = errMsg;
+            job.stageLabel = '提炼中断';
+            job.updatedAtMs = Date.now();
+
+            try {
+              await admin
+                .from('background_jobs')
+                .update({
+                  status: 'error',
+                  error_message: errMsg.slice(0, 500),
+                  updated_at: new Date().toISOString(),
+                })
+                .eq('id', jobId)
+                .eq('user_id', userId);
+            } catch {
+              // Non-fatal
+            }
+          }
+        })();
+
+        res.status(202).json({
+          jobId,
+          job: {
+            id: job.id,
+            status: job.status,
+            materialId: job.materialId,
+            materialTitle: job.materialTitle,
+            subject: job.subject,
+            subModule: job.subModule,
+            chapters: job.chapters,
+            processedChunks: job.processedChunks,
+            totalChunks: job.totalChunks,
+            truncatedChunks: job.truncatedChunks,
+            draftCount: job.draftCount,
+            skippedCount: job.skippedCount,
+            stageLabel: job.stageLabel,
+            usedProvider: job.usedProvider,
+            error: job.error,
+          },
+        });
+      } catch (err) {
+        handleSrsError(res, err, '发起教辅知识点提炼任务失败。', logger);
+      }
+    }
+  );
+
+  // 11. GET /api/srs/extract-jobs/:id — 轮询提炼任务进度与草稿卡片列表
+  app.get('/api/srs/extract-jobs/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      pruneExtractJobs();
+      const userId = req.authUser?.id;
+      if (!userId) {
+        res.status(401).json({ error: '请先登录账号后再执行此操作。' });
+        return;
+      }
+
+      const jobId = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(jobId)) {
+        res.status(400).json({ error: '无效的任务 ID。' });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+      const mem = extractJobs.get(jobId);
+
+      if (mem) {
+        if (mem.userId !== userId) {
+          res.status(404).json({ error: '未找到对应的提炼任务。' });
+          return;
+        }
+        let draftCards: KnowledgeCard[] = [];
+        if (mem.status === 'done' && mem.draftCardIds.length > 0) {
+          const { data: rows } = await admin
+            .from('knowledge_cards')
+            .select('*')
+            .eq('user_id', userId)
+            .in('id', mem.draftCardIds)
+            .eq('card_status', 'draft')
+            .order('created_at', { ascending: true });
+          draftCards = ((rows || []) as RawKnowledgeCardRow[]).map((r) => normalizeCardRow(r));
+        }
+        res.json({
+          job: {
+            id: mem.id,
+            status: mem.status,
+            materialId: mem.materialId,
+            materialTitle: mem.materialTitle,
+            subject: mem.subject,
+            subModule: mem.subModule,
+            chapters: mem.chapters,
+            processedChunks: mem.processedChunks,
+            totalChunks: mem.totalChunks,
+            truncatedChunks: mem.truncatedChunks,
+            draftCount: mem.draftCount,
+            skippedCount: mem.skippedCount,
+            stageLabel: mem.stageLabel,
+            usedProvider: mem.usedProvider,
+            error: mem.error,
+            draftCards,
+          },
+        });
+        return;
+      }
+
+      // Fallback: 刷新/重启后从 background_jobs 恢复
+      const { data: bgRow, error: bgErr } = await admin
+        .from('background_jobs')
+        .select('*')
+        .eq('id', jobId)
+        .eq('user_id', userId)
+        .eq('job_type', 'srs_extract')
+        .maybeSingle();
+
+      if (bgErr || !bgRow) {
+        res.status(404).json({ error: '未找到对应的提炼任务或任务已过期。' });
+        return;
+      }
+
+      const payload = isRecord(bgRow.payload_json) ? bgRow.payload_json : {};
+      const result = isRecord(bgRow.result_json) ? bgRow.result_json : {};
+      const draftIds = Array.isArray(result.draftCardIds)
+        ? result.draftCardIds.filter(
+            (x: unknown): x is string => typeof x === 'string' && UUID_REGEX.test(x)
+          )
+        : [];
+      let draftCards: KnowledgeCard[] = [];
+      if (bgRow.status === 'done' && draftIds.length > 0) {
+        const { data: rows } = await admin
+          .from('knowledge_cards')
+          .select('*')
+          .eq('user_id', userId)
+          .in('id', draftIds)
+          .eq('card_status', 'draft')
+          .order('created_at', { ascending: true });
+        draftCards = ((rows || []) as RawKnowledgeCardRow[]).map((r) => normalizeCardRow(r));
+      }
+
+      res.json({
+        job: {
+          id: String(bgRow.id),
+          status: String(bgRow.status),
+          materialId: String(payload.materialId || ''),
+          materialTitle: String(result.materialTitle || bgRow.title || ''),
+          subject: String(result.subject || ''),
+          subModule: String(result.subModule || payload.subModule || ''),
+          chapters: Array.isArray(payload.chapters) ? payload.chapters : [],
+          processedChunks: Number(result.processedChunks) || 0,
+          totalChunks: Number(result.totalChunks) || 0,
+          truncatedChunks: Number(result.truncatedChunks) || 0,
+          draftCount: Number(result.draftCount) || draftCards.length,
+          skippedCount: Number(result.skippedCount) || 0,
+          stageLabel:
+            bgRow.status === 'done'
+              ? `提炼完成：生成 ${Number(result.draftCount) || draftCards.length} 张草稿卡`
+              : bgRow.status === 'error'
+              ? '提炼中断'
+              : '后台提炼中...',
+          usedProvider: String(result.usedProvider || ''),
+          error: String(bgRow.error_message || ''),
+          draftCards,
+        },
+      });
+    } catch (err) {
+      handleSrsError(res, err, '查询教辅提炼任务进度失败。', logger);
+    }
+  });
+
+  // 12. POST /api/srs/cards/batch-publish — 草稿卡批量发布（激活）或丢弃（删除），支持附带微调编辑
+  app.post('/api/srs/cards/batch-publish', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser?.id;
+      if (!userId) {
+        res.status(401).json({ error: '请先登录账号后再执行此操作。' });
+        return;
+      }
+
+      const body = isRecord(req.body) ? req.body : {};
+      const action = body.action === 'delete' ? 'delete' : body.action === 'activate' ? 'activate' : '';
+      if (!action) {
+        res.status(400).json({ error: 'action 须为 activate 或 delete。' });
+        return;
+      }
+
+      const rawIds = Array.isArray(body.cardIds) ? body.cardIds : [];
+      const cardIds = Array.from(
+        new Set(
+          rawIds
+            .filter((x): x is string => typeof x === 'string')
+            .map((x) => x.trim())
+            .filter((x) => UUID_REGEX.test(x))
+        )
+      );
+      if (cardIds.length === 0 || cardIds.length > MAX_CARD_BATCH_SIZE) {
+        res.status(400).json({
+          error: `cardIds 须包含 1~${MAX_CARD_BATCH_SIZE} 个有效卡片 UUID。`,
+        });
+        return;
+      }
+
+      const admin = getAdminSupabase();
+
+      if (action === 'delete') {
+        const { data: deleted, error: delErr } = await admin
+          .from('knowledge_cards')
+          .delete()
+          .eq('user_id', userId)
+          .in('id', cardIds)
+          .eq('card_status', 'draft')
+          .select('id');
+        if (delErr) throw delErr;
+        res.json({
+          ok: true,
+          action,
+          affected: (deleted || []).length,
+          skipped: cardIds.length - (deleted || []).length,
+          cards: [],
+        });
+        return;
+      }
+
+      // action === 'activate': 先应用可选的逐卡微调编辑，再置为 active
+      const editMap = new Map<string, Record<string, unknown>>();
+      if (Array.isArray(body.edits)) {
+        for (const item of body.edits) {
+          if (isRecord(item) && typeof item.id === 'string' && UUID_REGEX.test(item.id.trim())) {
+            editMap.set(item.id.trim(), item);
+          }
+        }
+      }
+
+      const { data: existingRows, error: fetchErr } = await admin
+        .from('knowledge_cards')
+        .select('*')
+        .eq('user_id', userId)
+        .in('id', cardIds)
+        .eq('card_status', 'draft');
+      if (fetchErr) throw fetchErr;
+
+      const activatedCards: KnowledgeCard[] = [];
+      let skipped = 0;
+
+      for (const rawRow of (existingRows || []) as RawKnowledgeCardRow[]) {
+        const edit = editMap.get(rawRow.id);
+        const nextFront =
+          edit && typeof edit.front === 'string' && edit.front.trim()
+            ? stripControlChars(edit.front).trim().slice(0, MAX_FRONT_LEN)
+            : rawRow.front;
+        const nextBack =
+          edit && typeof edit.back === 'string' && edit.back.trim()
+            ? stripControlChars(edit.back).trim().slice(0, MAX_BACK_LEN)
+            : rawRow.back;
+        const nextHint =
+          edit && typeof edit.hint === 'string'
+            ? stripControlChars(edit.hint).trim().slice(0, MAX_HINT_LEN)
+            : String(rawRow.hint ?? '');
+        const nextChapter =
+          edit && typeof edit.chapter === 'string' && edit.chapter.trim()
+            ? stripControlChars(edit.chapter).trim().slice(0, MAX_CHAPTER_LEN)
+            : rawRow.chapter;
+        const nextSubModule =
+          edit && typeof edit.sub_module === 'string' && edit.sub_module.trim()
+            ? stripControlChars(edit.sub_module).trim().slice(0, MAX_SUB_MODULE_LEN)
+            : rawRow.sub_module;
+        const nextCardType =
+          edit && typeof edit.card_type === 'string' && VALID_CARD_TYPES.has(edit.card_type)
+            ? edit.card_type
+            : rawRow.card_type;
+        let nextTags = Array.isArray(rawRow.tags) ? rawRow.tags : [];
+        if (edit && edit.tags !== undefined) {
+          const tagsCheck = validateTagsInput(edit.tags);
+          if (tagsCheck.ok) nextTags = tagsCheck.tags;
+        }
+
+        const nextHash = computeContentHash(rawRow.subject, nextSubModule, nextFront);
+        const { data: updated, error: upErr } = await admin
+          .from('knowledge_cards')
+          .update({
+            front: nextFront,
+            back: nextBack,
+            hint: nextHint,
+            chapter: nextChapter,
+            sub_module: nextSubModule,
+            card_type: nextCardType,
+            tags: nextTags,
+            content_hash: nextHash,
+            card_status: 'active',
+          })
+          .eq('id', rawRow.id)
+          .eq('user_id', userId)
+          .select('*')
+          .single();
+
+        if (upErr) {
+          if (upErr.code === '23505') {
+            skipped += 1;
+            continue;
+          }
+          throw upErr;
+        }
+        if (updated) {
+          activatedCards.push(normalizeCardRow(updated as RawKnowledgeCardRow));
+        }
+      }
+
+      res.json({
+        ok: true,
+        action,
+        affected: activatedCards.length,
+        skipped,
+        cards: activatedCards,
+      });
+    } catch (err) {
+      handleSrsError(res, err, '批量发布/丢弃草稿记忆卡失败。', logger);
+    }
+  });
+
+  // ===========================================================================
+  // Phase 2B：全量导出 + JSON 进度导入
+  // ===========================================================================
+
+  // 13. GET /api/srs/cards/export — 分页全量导出（上限 10,000 张）
+  app.get('/api/srs/cards/export', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser?.id;
+      if (!userId) {
+        res.status(401).json({ error: '请先登录账号后再执行此操作。' });
+        return;
+      }
+
+      const subject = getQueryString(req.query.subject);
+      const subModule = getQueryString(req.query.sub_module);
+      const chapter = getQueryString(req.query.chapter);
+      const includeArchivedRaw = getQueryString(req.query.includeArchived).toLowerCase();
+      const includeArchived = includeArchivedRaw === '1' || includeArchivedRaw === 'true';
+
+      const admin = getAdminSupabase();
+      const rows = await fetchPaginatedRows<RawKnowledgeCardRow>(async (from, to) => {
+        let q = admin
+          .from('knowledge_cards')
+          .select('*')
+          .eq('user_id', userId)
+          .neq('card_status', 'draft')
+          .order('subject', { ascending: true })
+          .order('sub_module', { ascending: true })
+          .order('chapter', { ascending: true })
+          .order('created_at', { ascending: true })
+          .range(from, to);
+
+        if (subject) q = q.eq('subject', subject);
+        if (subModule) q = q.eq('sub_module', subModule);
+        if (chapter) q = q.eq('chapter', chapter);
+        if (!includeArchived) q = q.neq('card_status', 'archived');
+
+        const { data, error } = await q;
+        return { data: (data as RawKnowledgeCardRow[] | null) ?? null, error };
+      });
+
+      const cards = rows.map((r) => normalizeCardRow(r));
+      res.json({
+        version: 'stepwise-srs-v1',
+        exportedAt: new Date().toISOString(),
+        total: cards.length,
+        cards,
+      });
+    } catch (err) {
+      handleSrsError(res, err, '导出记忆卡失败。', logger);
+    }
+  });
+
+  // 14. POST /api/srs/cards/import-json — JSON 备份导入（可选保留 SRS 进度并严格校验数值范围）
+  app.post('/api/srs/cards/import-json', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser?.id;
+      if (!userId) {
+        res.status(401).json({ error: '请先登录账号后再执行此操作。' });
+        return;
+      }
+
+      const body = isRecord(req.body) ? req.body : {};
+      const rawCards = Array.isArray(body.cards) ? body.cards : null;
+      if (!rawCards || rawCards.length === 0 || rawCards.length > MAX_CARD_BATCH_SIZE) {
+        res.status(400).json({
+          error: `单次 JSON 导入须包含 1~${MAX_CARD_BATCH_SIZE} 张卡片（超量请分片提交）。`,
+        });
+        return;
+      }
+
+      const preserveProgress = Boolean(body.preserveProgress);
+      const validSrsStates = new Set<SrsState>(['new', 'learning', 'review', 'relearning']);
+      const validImportStatuses = new Set<KnowledgeCardStatus>(['active', 'suspended', 'archived']);
+      const ymdRegex = /^\d{4}-\d{2}-\d{2}$/;
+
+      const toInsert: Array<Record<string, unknown>> = [];
+      const seenHashes = new Set<string>();
+      const errors: Array<{ index: number; error: string }> = [];
+      let skipped = 0;
+
+      for (let i = 0; i < rawCards.length; i += 1) {
+        const raw = rawCards[i];
+        const baseCheck = validateCardCreatePayload(raw, 'import');
+        if (!baseCheck.ok) {
+          errors.push({ index: i, error: baseCheck.error });
+          continue;
+        }
+        const v = baseCheck.value;
+        if (seenHashes.has(v.content_hash)) {
+          skipped += 1;
+          continue;
+        }
+        seenHashes.add(v.content_hash);
+
+        const row: Record<string, unknown> = {
+          user_id: userId,
+          subject: v.subject,
+          sub_module: v.sub_module,
+          chapter: v.chapter,
+          card_type: v.card_type,
+          front: v.front,
+          back: v.back,
+          hint: v.hint,
+          tags: v.tags,
+          content_hash: v.content_hash,
+          source_type: 'import',
+          source_excerpt: v.source_excerpt,
+          card_status: 'active',
+        };
+
+        if (preserveProgress && isRecord(raw)) {
+          if (typeof raw.card_status === 'string' && validImportStatuses.has(raw.card_status as KnowledgeCardStatus)) {
+            row.card_status = raw.card_status;
+          }
+          if (typeof raw.srs_state === 'string' && validSrsStates.has(raw.srs_state as SrsState)) {
+            row.srs_state = raw.srs_state;
+          }
+          const stepNum = Number(raw.learning_step);
+          if (Number.isInteger(stepNum) && stepNum >= 0 && stepNum <= 20) {
+            row.learning_step = stepNum;
+          }
+          const easeNum = Number(raw.ease_factor);
+          if (Number.isFinite(easeNum) && easeNum >= 1.3 && easeNum <= 3.0) {
+            row.ease_factor = Math.round(easeNum * 100) / 100;
+          }
+          const intervalNum = Number(raw.interval_days);
+          if (Number.isInteger(intervalNum) && intervalNum >= 0 && intervalNum <= 365) {
+            row.interval_days = intervalNum;
+          }
+          const repsNum = Number(raw.reps);
+          if (Number.isInteger(repsNum) && repsNum >= 0 && repsNum <= 100_000) {
+            row.reps = repsNum;
+          }
+          const lapsesNum = Number(raw.lapses);
+          if (Number.isInteger(lapsesNum) && lapsesNum >= 0 && lapsesNum <= 100_000) {
+            row.lapses = lapsesNum;
+          }
+          if (typeof raw.is_leech === 'boolean') {
+            row.is_leech = raw.is_leech;
+          }
+          if (typeof raw.due_date === 'string' && ymdRegex.test(raw.due_date.slice(0, 10))) {
+            row.due_date = raw.due_date.slice(0, 10);
+          }
+          if (typeof raw.due_at === 'string' && !Number.isNaN(Date.parse(raw.due_at))) {
+            row.due_at = new Date(raw.due_at).toISOString();
+          }
+          if (typeof raw.last_reviewed_at === 'string' && !Number.isNaN(Date.parse(raw.last_reviewed_at))) {
+            row.last_reviewed_at = new Date(raw.last_reviewed_at).toISOString();
+          }
+        }
+
+        toInsert.push(row);
+      }
+
+      const admin = getAdminSupabase();
+      const createdCards: KnowledgeCard[] = [];
+
+      if (toInsert.length > 0) {
+        const hashes = toInsert.map((r) => String(r.content_hash));
+        const { data: existingRows, error: exErr } = await admin
+          .from('knowledge_cards')
+          .select('content_hash')
+          .eq('user_id', userId)
+          .neq('card_status', 'archived')
+          .in('content_hash', hashes);
+        if (exErr) throw exErr;
+
+        const existingSet = new Set((existingRows || []).map((r) => String(r.content_hash)));
+        const freshRows = toInsert.filter((r) => {
+          if (existingSet.has(String(r.content_hash))) {
+            skipped += 1;
+            return false;
+          }
+          return true;
+        });
+
+        if (freshRows.length > 0) {
+          const { data: inserted, error: insErr } = await admin
+            .from('knowledge_cards')
+            .insert(freshRows)
+            .select('*');
+          if (!insErr && Array.isArray(inserted)) {
+            createdCards.push(
+              ...(inserted as RawKnowledgeCardRow[]).map((r) => normalizeCardRow(r))
+            );
+          } else {
+            for (const row of freshRows) {
+              const { data: single, error: sErr } = await admin
+                .from('knowledge_cards')
+                .insert(row)
+                .select('*')
+                .maybeSingle();
+              if (!sErr && single) {
+                createdCards.push(normalizeCardRow(single as RawKnowledgeCardRow));
+              } else if (sErr?.code === '23505') {
+                skipped += 1;
+              }
+            }
+          }
+        }
+      }
+
+      res.json({
+        created: createdCards.length,
+        skipped,
+        errors,
+        cards: createdCards,
+      });
+    } catch (err) {
+      handleSrsError(res, err, 'JSON 批量导入记忆卡失败。', logger);
     }
   });
 }

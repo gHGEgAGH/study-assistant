@@ -6,8 +6,10 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
   Edit3,
   Eye,
+  FileDown,
   Flame,
   FolderTree,
   Layers,
@@ -20,6 +22,7 @@ import {
   Save,
   Search,
   Settings2,
+  Sparkles,
   Tag,
   Trash2,
   Upload,
@@ -32,15 +35,18 @@ import type {
   SrsChapterTreeNode,
   SrsPrefs,
   SrsState,
+  StudyMaterial,
   SubjectConfig,
 } from '../types';
 import {
-  batchCreateSrsCards,
+  batchCreateSrsCardsChunked,
   createSrsCard,
   deleteSrsCard,
+  exportSrsCards,
   fetchSrsCards,
   fetchSrsPrefs,
   fetchSrsStats,
+  importSrsCardsJsonChunked,
   isSrsSchemaMissingError,
   parseBatchCardsText,
   parseTagsString,
@@ -48,6 +54,14 @@ import {
   updateSrsCard,
   type SrsStatsResponse,
 } from '../lib/srsApi';
+import {
+  formatSrsCardsAsAnkiTsv,
+  formatSrsCardsAsCsv,
+  formatSrsCardsAsJson,
+  parseSrsJsonImportText,
+  triggerTextFileDownload,
+} from '../lib/srsExport';
+import { SrsExtractModal } from './SrsExtractModal';
 import {
   getChaptersForSubModule,
   getSubjectSubModules,
@@ -59,6 +73,7 @@ import { MathText } from './MathText';
 export interface KnowledgeDeckTabProps {
   token: string;
   subjects: SubjectConfig[];
+  materials?: StudyMaterial[];
   srsReady: boolean;
   onNotify?: (type: 'success' | 'error', message: string) => void;
   onSchemaMissing?: () => void;
@@ -255,6 +270,7 @@ function getCombinedSubModulesForSubject(subjectName: string, subjects: SubjectC
 export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
   token,
   subjects,
+  materials = [],
   srsReady,
   onNotify,
   onSchemaMissing,
@@ -317,15 +333,31 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
   const [savingCard, setSavingCard] = useState<boolean>(false);
   const [cardFormError, setCardFormError] = useState<string>('');
 
-  // 批量导入弹窗
+  // 批量导入弹窗（支持 CSV / TSV / Anki .txt / Stepwise JSON 文件拖拽与分片提交）
   const [importModalOpen, setImportModalOpen] = useState<boolean>(false);
   const [importSubject, setImportSubject] = useState<string>(enabledSubjectNames[0] || '408');
   const [importSubModule, setImportSubModule] = useState<string>('');
   const [importChapter, setImportChapter] = useState<string>('');
   const [importCardType, setImportCardType] = useState<KnowledgeCardType>('qa');
   const [importRawText, setImportRawText] = useState<string>('');
+  const [importFormatHint, setImportFormatHint] = useState<'auto' | 'json' | 'delimited'>('auto');
+  const [importFileName, setImportFileName] = useState<string>('');
+  const [importPreserveProgress, setImportPreserveProgress] = useState<boolean>(true);
+  const [importProgressText, setImportProgressText] = useState<string>('');
+  const [importDragActive, setImportDragActive] = useState<boolean>(false);
   const [importing, setImporting] = useState<boolean>(false);
   const [importError, setImportError] = useState<string>('');
+
+  // Phase 2A：AI 从教辅章节提炼弹窗
+  const [extractModalOpen, setExtractModalOpen] = useState<boolean>(false);
+
+  // Phase 2B：4 种格式导出菜单与 PDF 隐藏容器
+  const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
+  const [exportAnkiConvertLatex, setExportAnkiConvertLatex] = useState<boolean>(true);
+  const [exportIncludeArchived, setExportIncludeArchived] = useState<boolean>(false);
+  const [exportingFormat, setExportingFormat] = useState<string>('');
+  const [pdfFlashcardsSnapshot, setPdfFlashcardsSnapshot] = useState<KnowledgeCard[] | null>(null);
+  const pdfFlashcardsRef = React.useRef<HTMLDivElement>(null);
 
   // 搜索框防抖
   useEffect(() => {
@@ -633,17 +665,53 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
     }
   };
 
-  // 批量导入实时预览解析
-  const parsedBatchPreview = useMemo(
-    () =>
-      parseBatchCardsText(importRawText, {
-        subject: importSubject,
-        sub_module: importSubModule.trim() || undefined,
-        chapter: importChapter.trim() || undefined,
-        card_type: importCardType,
-      }),
-    [importRawText, importSubject, importSubModule, importChapter, importCardType]
-  );
+  // 批量导入实时预览解析（自动识别 JSON / CSV / TSV / Anki .txt 并统计冲突/异常行）
+  const isJsonImportMode = useMemo(() => {
+    if (importFormatHint === 'json') return true;
+    if (importFormatHint === 'delimited') return false;
+    const trimmed = importRawText.trim();
+    return trimmed.startsWith('{') || trimmed.startsWith('[');
+  }, [importFormatHint, importRawText]);
+
+  const parsedJsonPreview = useMemo(() => {
+    if (!isJsonImportMode) return null;
+    return parseSrsJsonImportText(importRawText, {
+      subject: importSubject,
+      sub_module: importSubModule.trim() || undefined,
+      chapter: importChapter.trim() || undefined,
+      card_type: importCardType,
+    });
+  }, [
+    isJsonImportMode,
+    importRawText,
+    importSubject,
+    importSubModule,
+    importChapter,
+    importCardType,
+  ]);
+
+  const parsedBatchPreview = useMemo(() => {
+    if (isJsonImportMode) {
+      return { cards: [], skippedRows: 0, warnings: [] };
+    }
+    return parseBatchCardsText(importRawText, {
+      subject: importSubject,
+      sub_module: importSubModule.trim() || undefined,
+      chapter: importChapter.trim() || undefined,
+      card_type: importCardType,
+    });
+  }, [
+    isJsonImportMode,
+    importRawText,
+    importSubject,
+    importSubModule,
+    importChapter,
+    importCardType,
+  ]);
+
+  const effectiveImportCount = isJsonImportMode
+    ? parsedJsonPreview?.cards.length ?? 0
+    : parsedBatchPreview.cards.length;
 
   const openImportModal = () => {
     const defaultSubj = selectedSubject || enabledSubjectNames[0] || '408';
@@ -652,33 +720,144 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
     setImportSubModule(selectedSubModule || mods[0] || '');
     setImportChapter(selectedChapter || '');
     setImportCardType('qa');
+    setImportFormatHint('auto');
+    setImportFileName('');
+    setImportProgressText('');
     setImportError('');
     setImportModalOpen(true);
   };
 
-  const handleSubmitBatchImport = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (parsedBatchPreview.cards.length === 0) {
-      setImportError('未解析到有效的卡片数据，请检查每行是否至少包含正面与背面两列。');
+  const handleImportFileRead = async (file: File) => {
+    setImportError('');
+    if (!/\.(csv|tsv|txt|json)$/i.test(file.name)) {
+      setImportError('仅支持 .csv、.tsv、.txt（Anki 制表符）或 .json（Stepwise 备份）文件。');
       return;
     }
-    if (parsedBatchPreview.cards.length > 200) {
-      setImportError('单次批量导入最多支持 200 张，请分批粘贴导入。');
+    try {
+      const text = await file.text();
+      setImportFileName(file.name);
+      setImportRawText(text);
+      if (/\.json$/i.test(file.name)) {
+        setImportFormatHint('json');
+      } else {
+        setImportFormatHint('delimited');
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : '读取导入文件失败');
+    }
+  };
+
+  const handleSubmitBatchImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (effectiveImportCount === 0) {
+      setImportError('未解析到有效的卡片数据，请检查文件内容或至少包含正面与背面两列。');
       return;
     }
 
     setImporting(true);
     setImportError('');
+    setImportProgressText(
+      effectiveImportCount > 200 ? `准备分片导入（共 ${effectiveImportCount} 张）...` : ''
+    );
     try {
-      const res = await batchCreateSrsCards(token, parsedBatchPreview.cards);
-      onNotify?.('success', `新建 ${res.created} 张，跳过重复 ${res.skipped} 张`);
+      if (isJsonImportMode && parsedJsonPreview) {
+        const res = await importSrsCardsJsonChunked(
+          token,
+          parsedJsonPreview.cards as unknown as Array<Record<string, unknown>>,
+          importPreserveProgress,
+          (done, total) => setImportProgressText(`正在分片导入 ${done}/${total} 张...`)
+        );
+        onNotify?.(
+          'success',
+          `JSON 导入完成：新建 ${res.created} 张，跳过重复 ${res.skipped} 张${
+            res.errorCount > 0 ? `，校验失败 ${res.errorCount} 张` : ''
+          }`
+        );
+      } else {
+        const res = await batchCreateSrsCardsChunked(
+          token,
+          parsedBatchPreview.cards,
+          (done, total) => setImportProgressText(`正在分片导入 ${done}/${total} 张...`)
+        );
+        onNotify?.('success', `新建 ${res.created} 张，跳过重复 ${res.skipped} 张`);
+      }
       setImportRawText('');
+      setImportFileName('');
+      setImportProgressText('');
       setImportModalOpen(false);
       await Promise.all([loadCards(), loadStats()]);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : '批量导入失败');
     } finally {
       setImporting(false);
+      setImportProgressText('');
+    }
+  };
+
+  const handleExportCards = async (format: 'json' | 'csv' | 'anki' | 'pdf') => {
+    setExportingFormat(format);
+    try {
+      const res = await exportSrsCards(token, {
+        subject: selectedSubject || undefined,
+        sub_module: selectedSubModule || undefined,
+        chapter: selectedChapter || undefined,
+        includeArchived: exportIncludeArchived,
+      });
+      const list = res.cards || [];
+      if (list.length === 0) {
+        onNotify?.('error', '当前筛选条件下没有可导出的记忆卡。');
+        return;
+      }
+
+      const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const scopeTag = [selectedSubject, selectedSubModule].filter(Boolean).join('_') || '全库';
+
+      if (format === 'json') {
+        triggerTextFileDownload(
+          formatSrsCardsAsJson(list),
+          `Stepwise_记忆卡备份_${scopeTag}_${dateStr}.json`,
+          'application/json;charset=utf-8'
+        );
+        onNotify?.('success', `已导出 ${list.length} 张记忆卡 JSON 完整备份（含 SRS 进度）`);
+      } else if (format === 'csv') {
+        triggerTextFileDownload(
+          formatSrsCardsAsCsv(list),
+          `Stepwise_记忆卡_${scopeTag}_${dateStr}.csv`,
+          'text/csv;charset=utf-8'
+        );
+        onNotify?.('success', `已导出 ${list.length} 张记忆卡 CSV（Excel UTF-8 BOM）`);
+      } else if (format === 'anki') {
+        triggerTextFileDownload(
+          formatSrsCardsAsAnkiTsv(list, { convertLatex: exportAnkiConvertLatex }),
+          `Stepwise_Anki导入_${scopeTag}_${dateStr}.txt`,
+          'text/plain;charset=utf-8'
+        );
+        onNotify?.('success', `已导出 ${list.length} 张 Anki 制表符文件（Front/Back/Tags）`);
+      } else {
+        setPdfFlashcardsSnapshot(list.slice(0, 300));
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+        if (!pdfFlashcardsRef.current) {
+          throw new Error('速记卡 PDF 容器未就绪，请重试。');
+        }
+        const { exportExamElementToPdf } = await import('../lib/pdfExport');
+        const pdfRes = await exportExamElementToPdf(pdfFlashcardsRef.current, {
+          filename: `Stepwise_A4速记卡_${scopeTag}_${dateStr}`,
+          headerText: `Stepwise 知识点速记卡 · ${scopeTag}`,
+        });
+        onNotify?.(
+          'success',
+          `已导出 A4 速记卡 PDF（共 ${Math.min(list.length, 300)} 张，${pdfRes.pageCount} 页）`
+        );
+        setPdfFlashcardsSnapshot(null);
+      }
+      setExportMenuOpen(false);
+    } catch (err) {
+      setPdfFlashcardsSnapshot(null);
+      onNotify?.('error', err instanceof Error ? err.message : '导出记忆卡失败');
+    } finally {
+      setExportingFormat('');
     }
   };
 
@@ -861,12 +1040,103 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setExtractModalOpen(true)}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              从教辅 AI 提炼
+            </button>
+            <button
+              type="button"
               onClick={openImportModal}
               className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors"
             >
               <Upload className="w-3.5 h-3.5 text-[var(--accent-text)]" />
               批量导入
             </button>
+            <div className="relative">
+              <button
+                type="button"
+                disabled={Boolean(exportingFormat)}
+                onClick={() => setExportMenuOpen((v) => !v)}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                {exportingFormat ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                )}
+                {exportingFormat ? '导出中...' : '导出卡库'}
+                <ChevronDown className="w-3 h-3 text-[var(--text-muted)]" />
+              </button>
+              {exportMenuOpen && (
+                <div className="absolute left-0 top-11 z-30 w-64 academic-card rounded-xl p-2.5 space-y-1.5 shadow-lg">
+                  <div className="px-2 py-1 text-[11px] font-semibold text-[var(--text-muted)] border-b border-[var(--border-subtle)]">
+                    导出范围：{selectedSubject || '全部科目'}
+                    {selectedSubModule ? ` / ${selectedSubModule}` : ''}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={Boolean(exportingFormat)}
+                    onClick={() => void handleExportCards('json')}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-primary)] flex items-center justify-between gap-2"
+                  >
+                    <span>Stepwise JSON 备份</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">含 SRS 进度</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(exportingFormat)}
+                    onClick={() => void handleExportCards('csv')}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-primary)] flex items-center justify-between gap-2"
+                  >
+                    <span>标准 CSV 表格</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">Excel 兼容</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(exportingFormat)}
+                    onClick={() => void handleExportCards('anki')}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-primary)] flex items-center justify-between gap-2"
+                  >
+                    <span>Anki 制表符 .txt</span>
+                    <span className="text-[10px] text-[var(--text-muted)]">Front/Back/Tags</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(exportingFormat)}
+                    onClick={() => void handleExportCards('pdf')}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[var(--bg-hover)] text-xs text-[var(--text-primary)] flex items-center justify-between gap-2"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <FileDown className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      A4 速记卡 PDF
+                    </span>
+                    <span className="text-[10px] text-[var(--text-muted)]">双列打印</span>
+                  </button>
+                  <div className="pt-1.5 border-t border-[var(--border-subtle)] px-2 space-y-1.5 text-[11px] text-[var(--text-secondary)]">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={exportAnkiConvertLatex}
+                        onChange={(e) => setExportAnkiConvertLatex(e.target.checked)}
+                        className="rounded accent-[var(--accent)]"
+                      />
+                      <span>Anki 转换 $...$ 为 MathJax</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={exportIncludeArchived}
+                        onChange={(e) => setExportIncludeArchived(e.target.checked)}
+                        className="rounded accent-[var(--accent)]"
+                      />
+                      <span>包含已归档卡片</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={handleTogglePrefs}
@@ -1814,7 +2084,7 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
         </div>
       )}
 
-      {/* 批量导入弹窗（CSV / TSV） */}
+      {/* 批量导入弹窗（支持文件拖拽/选择 .csv/.tsv/.txt/.json + 粘贴 + 超 200 自动分片） */}
       {importModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center px-4 py-6 overflow-y-auto"
@@ -1826,10 +2096,10 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
             <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
               <div>
                 <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                  批量导入记忆卡（CSV / TSV）
+                  批量导入记忆卡（CSV / TSV / Anki .txt / Stepwise JSON）
                 </h3>
                 <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
-                  列顺序：front, back, chapter?, sub_module?, card_type?, hint?, tags?（兼容首行表头与 Excel 直接复制）
+                  支持拖拽上传文件或直接粘贴文本；超过 200 张自动分片串行提交，同内容自动去重
                 </p>
               </div>
               <button
@@ -1843,6 +2113,50 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
             </div>
 
             <form onSubmit={handleSubmitBatchImport} className="space-y-4">
+              {/* File dropzone */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setImportDragActive(true);
+                }}
+                onDragLeave={() => setImportDragActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setImportDragActive(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) void handleImportFileRead(f);
+                }}
+                className={`rounded-xl border-2 border-dashed p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
+                  importDragActive
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]/50'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50'
+                }`}
+              >
+                <div className="text-[var(--text-secondary)]">
+                  {importFileName ? (
+                    <span>
+                      已载入文件：<strong className="text-[var(--text-primary)]">{importFileName}</strong>
+                    </span>
+                  ) : (
+                    <span>拖拽 .csv / .tsv / .txt / .json 文件到此处，或点击右侧选择文件</span>
+                  )}
+                </div>
+                <label className="cursor-pointer px-3 py-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                  <Upload className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                  选择本地文件
+                  <input
+                    type="file"
+                    accept=".csv,.tsv,.txt,.json,text/csv,text/plain,application/json"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void handleImportFileRead(f);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-[var(--text-secondary)]">
@@ -1907,14 +2221,32 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
                 </div>
               </div>
 
+              {isJsonImportMode && (
+                <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] p-2.5 rounded-xl bg-[var(--accent-soft)]/50 border border-[var(--accent)]/20 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={importPreserveProgress}
+                    onChange={(e) => setImportPreserveProgress(e.target.checked)}
+                    className="rounded accent-[var(--accent)]"
+                  />
+                  <span>
+                    保留 JSON 中的 SRS 复习进度（间隔、熟练度、下次到期日）
+                    {!parsedJsonPreview?.hasProgressFields ? '（当前文件未检测到进度字段，将按新卡入库）' : ''}
+                  </span>
+                </label>
+              )}
+
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-[var(--text-secondary)]">
-                  粘贴 CSV 或 TSV 内容（单次最多 200 条，重复内容自动跳过）
+                  粘贴 CSV / TSV / Anki / JSON 内容（超 200 张自动分片串行提交）
                 </label>
                 <textarea
-                  rows={8}
+                  rows={7}
                   value={importRawText}
-                  onChange={(e) => setImportRawText(e.target.value)}
+                  onChange={(e) => {
+                    setImportRawText(e.target.value);
+                    setImportFormatHint('auto');
+                  }}
                   placeholder={`front,back,chapter,sub_module,card_type,hint,tags\n"进程与线程的核心区别？","进程是资源分配的基本单位，线程是调度的基本单位。",进程与线程管理,操作系统,contrast,从资源与调度两个维度,"高频|OS"`}
                   className="w-full px-3.5 py-2.5 text-xs font-mono academic-input rounded-xl leading-relaxed"
                 />
@@ -1924,26 +2256,42 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
                 <div className="p-3 rounded-xl academic-subtle text-xs space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[var(--text-primary)] font-medium">
-                      解析预览：共{' '}
+                      解析预览（{isJsonImportMode ? 'JSON 模式' : 'CSV/TSV 模式'}）：共{' '}
                       <strong className="font-mono text-[var(--accent-text)]">
-                        {parsedBatchPreview.cards.length}
+                        {effectiveImportCount}
                       </strong>{' '}
                       张有效卡片
-                      {parsedBatchPreview.skippedRows > 0
+                      {isJsonImportMode && parsedJsonPreview
+                        ? `${parsedJsonPreview.duplicateRows > 0 ? ` · 文件内重复跳过 ${parsedJsonPreview.duplicateRows} 张` : ''}${
+                            parsedJsonPreview.skippedRows > 0 ? ` · 异常跳过 ${parsedJsonPreview.skippedRows} 行` : ''
+                          }`
+                        : parsedBatchPreview.skippedRows > 0
                         ? `（跳过 ${parsedBatchPreview.skippedRows} 行不完整数据）`
                         : ''}
                     </span>
-                    {parsedBatchPreview.cards.length > 200 && (
-                      <span className="text-red-600 dark:text-red-400 font-medium">
-                        超出单次 200 张上限
+                    {effectiveImportCount > 200 && (
+                      <span className="text-[var(--accent-text)] font-medium">
+                        将分 {Math.ceil(effectiveImportCount / 200)} 批自动串行导入
                       </span>
                     )}
                   </div>
-                  {parsedBatchPreview.warnings.slice(0, 3).map((w, idx) => (
-                    <div key={idx} className="text-[11px] text-amber-700 dark:text-amber-300">
-                      {w}
-                    </div>
-                  ))}
+                  {(isJsonImportMode
+                    ? parsedJsonPreview?.warnings || []
+                    : parsedBatchPreview.warnings
+                  )
+                    .slice(0, 4)
+                    .map((w, idx) => (
+                      <div key={idx} className="text-[11px] text-amber-700 dark:text-amber-300">
+                        {w}
+                      </div>
+                    ))}
+                </div>
+              )}
+
+              {importProgressText && (
+                <div className="p-2.5 rounded-xl bg-[var(--accent-soft)] text-xs text-[var(--accent-text)] flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{importProgressText}</span>
                 </div>
               )}
 
@@ -1963,11 +2311,7 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={
-                    importing ||
-                    parsedBatchPreview.cards.length === 0 ||
-                    parsedBatchPreview.cards.length > 200
-                  }
+                  disabled={importing || effectiveImportCount === 0}
                   className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
                 >
                   {importing ? (
@@ -1975,10 +2319,112 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
                   ) : (
                     <Upload className="w-3.5 h-3.5" />
                   )}
-                  开始导入（{parsedBatchPreview.cards.length} 张）
+                  开始导入（{effectiveImportCount} 张）
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 2A：AI 教辅提炼弹窗 + 草稿审阅发布 */}
+      <SrsExtractModal
+        open={extractModalOpen}
+        onClose={() => setExtractModalOpen(false)}
+        token={token}
+        materials={materials}
+        onPublished={() => {
+          void Promise.all([loadCards(), loadStats()]);
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* Phase 2B：隐藏 A4 双列速记卡 PDF 导出容器 */}
+      {pdfFlashcardsSnapshot && pdfFlashcardsSnapshot.length > 0 && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: '-100000px',
+            top: 0,
+            width: '794px',
+            background: '#ffffff',
+            color: '#111827',
+            padding: '32px',
+            zIndex: -9999,
+            fontFamily:
+              'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif',
+          }}
+        >
+          <div ref={pdfFlashcardsRef} style={{ background: '#ffffff', color: '#111827' }}>
+            <div
+              className="print-avoid-break"
+              style={{
+                borderBottom: '2px solid #111827',
+                paddingBottom: '10px',
+                marginBottom: '16px',
+              }}
+            >
+              <div style={{ fontSize: '18px', fontWeight: 700 }}>
+                Stepwise 知识点速记卡 · {selectedSubject || '全部科目'}
+              </div>
+              <div style={{ fontSize: '11.5px', color: '#4b5563', marginTop: '4px' }}>
+                共 {pdfFlashcardsSnapshot.length} 张 · 导出日期 {new Date().toISOString().slice(0, 10)}
+              </div>
+            </div>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                gap: '12px',
+              }}
+            >
+              {pdfFlashcardsSnapshot.map((card, idx) => (
+                <div
+                  key={card.id}
+                  className="print-avoid-break"
+                  style={{
+                    border: '1px solid #cbd5e1',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    background: '#ffffff',
+                    pageBreakInside: 'avoid',
+                    breakInside: 'avoid',
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: '10.5px',
+                      color: '#64748b',
+                      marginBottom: '6px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: '6px',
+                    }}
+                  >
+                    <span>
+                      #{idx + 1} · {card.subject} · {card.sub_module}
+                    </span>
+                    <span>{CARD_TYPE_LABELS[card.card_type] || '问答'}</span>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      color: '#111827',
+                      marginBottom: '6px',
+                      paddingBottom: '6px',
+                      borderBottom: '1px dashed #e2e8f0',
+                    }}
+                  >
+                    <MathText content={card.front} className="text-[12px]" />
+                  </div>
+                  <div style={{ fontSize: '11.5px', color: '#334155' }}>
+                    <MathText content={card.back} className="text-[11.5px]" />
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}

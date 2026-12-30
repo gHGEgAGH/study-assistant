@@ -5827,7 +5827,7 @@ ${conversationText}`;
   // Register Stepwise 2.0 Study Center Routes
   registerStudyRoutes(app, { heavyAiRateLimiter: heavyAiLimiter.middleware });
   // Register Stepwise SRS Phase 1 Knowledge Card Routes
-  registerSrsRoutes(app);
+  registerSrsRoutes(app, { heavyAiRateLimiter: heavyAiLimiter.middleware });
   registerSheetGraderRoutes(app, {
     heavyAiRateLimiter: heavyAiLimiter.middleware,
     loadUserSubjectProfile,

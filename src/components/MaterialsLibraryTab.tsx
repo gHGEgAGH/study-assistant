@@ -11,6 +11,7 @@ import {
   FileText,
   Loader2,
   RefreshCw,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -26,6 +27,7 @@ import {
 import { apiFetch } from '../lib/api';
 import { getSubjectColorStyle, resolveSubjectConfig } from '../lib/subjects';
 import { MathText } from './MathText';
+import { SrsExtractModal } from './SrsExtractModal';
 
 export interface UploadQueueItem {
   id: string;
@@ -280,6 +282,12 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
   // Delete confirmation modal
   const [confirmState, setConfirmState] = useState<DeleteConfirmState>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Phase 2A：按章一键提炼知识点记忆卡弹窗
+  const [extractTarget, setExtractTarget] = useState<{
+    materialId: string;
+    chapters: string[];
+  } | null>(null);
 
   const groupedMaterials = useMemo(() => {
     const map: Record<string, StudyMaterial[]> = {};
@@ -1409,6 +1417,19 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
                                                 <button
                                                   type="button"
                                                   onClick={() =>
+                                                    setExtractTarget({
+                                                      materialId: mat.id,
+                                                      chapters: [ch.chapter],
+                                                    })
+                                                  }
+                                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent)] hover:text-white text-[11px] font-medium transition-colors"
+                                                >
+                                                  <Sparkles className="w-3 h-3" />
+                                                  提炼记忆卡
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
                                                     setPreviewChapterKey(previewOpen ? null : chKey)
                                                   }
                                                   className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-text)] hover:underline"
@@ -1541,6 +1562,17 @@ export const MaterialsLibraryTab: React.FC<MaterialsLibraryTabProps> = ({
           </div>
         </div>
       )}
+      <SrsExtractModal
+        open={Boolean(extractTarget)}
+        onClose={() => setExtractTarget(null)}
+        token={token}
+        materials={materials}
+        initialMaterialId={extractTarget?.materialId}
+        initialChapters={extractTarget?.chapters}
+        onPublished={(count) => {
+          setActionNotice(`已从教辅章节提炼并激活 ${count} 张知识点记忆卡，可前往「学习中心 → 知识点翻卡」复习。`);
+        }}
+      />
     </div>
   );
 };

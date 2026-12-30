@@ -344,6 +344,160 @@ export async function saveSrsPrefs(
 }
 
 // =============================================================================
+// Phase 2A / 2B API 封装：AI 教辅提炼 + 草稿发布 + 全量导出 + JSON 进度导入
+// =============================================================================
+
+export interface SrsExtractJob {
+  id: string;
+  status: 'running' | 'done' | 'error';
+  materialId: string;
+  materialTitle: string;
+  subject: string;
+  subModule: string;
+  chapters: string[];
+  processedChunks: number;
+  totalChunks: number;
+  truncatedChunks: number;
+  draftCount: number;
+  skippedCount: number;
+  stageLabel: string;
+  usedProvider: string;
+  error: string;
+  draftCards?: KnowledgeCard[];
+}
+
+export interface StartMaterialExtractPayload {
+  materialId: string;
+  chapters: string[];
+  subModule?: string;
+  targetCards?: number;
+  cardTypes?: KnowledgeCardType[];
+  providerChoice?: 'auto' | 'gemini' | 'openai_compatible';
+}
+
+export interface DraftCardEditItem {
+  id: string;
+  front?: string;
+  back?: string;
+  hint?: string;
+  chapter?: string;
+  sub_module?: string;
+  card_type?: KnowledgeCardType;
+  tags?: string[];
+}
+
+export async function startMaterialCardExtract(
+  token: string,
+  payload: StartMaterialExtractPayload
+): Promise<{ jobId: string; job: SrsExtractJob }> {
+  return apiFetch<{ jobId: string; job: SrsExtractJob }>('/api/srs/extract-from-material', token, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchMaterialExtractJob(
+  token: string,
+  jobId: string
+): Promise<{ job: SrsExtractJob }> {
+  return apiFetch<{ job: SrsExtractJob }>(
+    `/api/srs/extract-jobs/${encodeURIComponent(jobId)}`,
+    token
+  );
+}
+
+export async function batchPublishSrsDrafts(
+  token: string,
+  payload: {
+    cardIds: string[];
+    action: 'activate' | 'delete';
+    edits?: DraftCardEditItem[];
+  }
+): Promise<{ ok: boolean; action: 'activate' | 'delete'; affected: number; skipped: number; cards: KnowledgeCard[] }> {
+  return apiFetch('/api/srs/cards/batch-publish', token, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function exportSrsCards(
+  token: string,
+  params?: {
+    subject?: string;
+    sub_module?: string;
+    chapter?: string;
+    includeArchived?: boolean;
+  }
+): Promise<{ version: string; exportedAt: string; total: number; cards: KnowledgeCard[] }> {
+  const qs = new URLSearchParams();
+  if (params?.subject) qs.set('subject', params.subject);
+  if (params?.sub_module) qs.set('sub_module', params.sub_module);
+  if (params?.chapter) qs.set('chapter', params.chapter);
+  if (params?.includeArchived) qs.set('includeArchived', '1');
+  const query = qs.toString();
+  return apiFetch(`/api/srs/cards/export${query ? `?${query}` : ''}`, token);
+}
+
+export async function importSrsCardsJson(
+  token: string,
+  payload: {
+    cards: Array<Record<string, unknown>>;
+    preserveProgress: boolean;
+  }
+): Promise<{
+  created: number;
+  skipped: number;
+  errors: Array<{ index: number; error: string }>;
+  cards: KnowledgeCard[];
+}> {
+  return apiFetch('/api/srs/cards/import-json', token, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/** 超过 200 张时自动按 200 张/片串行提交（CSV/TSV/Anki 内容导入） */
+export async function batchCreateSrsCardsChunked(
+  token: string,
+  cards: CreateSrsCardPayload[],
+  onProgress?: (done: number, total: number) => void
+): Promise<{ created: number; skipped: number }> {
+  const CHUNK_SIZE = 200;
+  let created = 0;
+  let skipped = 0;
+  for (let i = 0; i < cards.length; i += CHUNK_SIZE) {
+    const slice = cards.slice(i, i + CHUNK_SIZE);
+    const res = await batchCreateSrsCards(token, slice);
+    created += res.created;
+    skipped += res.skipped;
+    onProgress?.(Math.min(cards.length, i + slice.length), cards.length);
+  }
+  return { created, skipped };
+}
+
+/** 超过 200 张时自动按 200 张/片串行提交（JSON 含/不含进度导入） */
+export async function importSrsCardsJsonChunked(
+  token: string,
+  cards: Array<Record<string, unknown>>,
+  preserveProgress: boolean,
+  onProgress?: (done: number, total: number) => void
+): Promise<{ created: number; skipped: number; errorCount: number }> {
+  const CHUNK_SIZE = 200;
+  let created = 0;
+  let skipped = 0;
+  let errorCount = 0;
+  for (let i = 0; i < cards.length; i += CHUNK_SIZE) {
+    const slice = cards.slice(i, i + CHUNK_SIZE);
+    const res = await importSrsCardsJson(token, { cards: slice, preserveProgress });
+    created += res.created;
+    skipped += res.skipped;
+    errorCount += res.errors?.length || 0;
+    onProgress?.(Math.min(cards.length, i + slice.length), cards.length);
+  }
+  return { created, skipped, errorCount };
+}
+
+// =============================================================================
 // 纯函数：CSV / TSV 批量导入解析与标签拆分
 // =============================================================================
 

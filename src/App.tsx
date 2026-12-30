@@ -88,6 +88,13 @@ import {
   getCountdownExamYear,
   setCountdownExamYear,
 } from './lib/examCountdown';
+import {
+  clearOfflineAuthHint,
+  loadOfflineAuthHint,
+  loadOfflinePublicConfig,
+  saveOfflineAuthHint,
+  saveOfflinePublicConfig,
+} from './lib/srsOfflineStore';
 
 function lazyWithRetry<T extends React.ComponentType<any>>(
   factory: () => Promise<{ default: T }>,
@@ -367,6 +374,10 @@ export default function App() {
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [offlineFallbackUser, setOfflineFallbackUser] = useState<{
+    id: string;
+    email: string;
+  } | null>(null);
   const [booting, setBooting] = useState(true);
   const [activeTab, setActiveTab] = useState<ActiveTab>(initialNav.tab);
   const [lastWrongTab, setLastWrongTab] = useState<'wrong' | 'advisor'>(() =>
@@ -531,15 +542,52 @@ export default function App() {
   }, [targetedReviewTask]);
 
   const loadConfig = useCallback(async () => {
-    const res = await fetch('/api/public-config');
-    const cfg = (await res.json()) as PublicConfig;
-    setConfig(cfg);
-    if (cfg.supabaseClientConfigured) {
-      const client = getBrowserSupabase(cfg.supabaseUrl, cfg.supabaseAnonKey);
-      setSupabase(client);
-      if (client) {
-        const { data } = await client.auth.getSession();
-        setSession(data.session);
+    try {
+      const res = await fetch('/api/public-config');
+      const cfg = (await res.json()) as PublicConfig;
+      setConfig(cfg);
+      saveOfflinePublicConfig(cfg);
+      setOfflineFallbackUser(null);
+      if (cfg.supabaseClientConfigured) {
+        const client = getBrowserSupabase(cfg.supabaseUrl, cfg.supabaseAnonKey);
+        setSupabase(client);
+        if (client) {
+          const { data } = await client.auth.getSession();
+          setSession(data.session);
+          if (data.session?.user?.id) {
+            saveOfflineAuthHint(data.session.user.id, data.session.user.email || '');
+          }
+        }
+      }
+    } catch {
+      // Phase 2C：离线启动兜底 —— 断网且本机存在已登录会话缓存时，不阻断进入离线翻卡模式
+      const isOfflineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      const cachedCfg = loadOfflinePublicConfig();
+      const authHint = loadOfflineAuthHint();
+      if (isOfflineNow && authHint) {
+        setConfig(
+          cachedCfg || {
+            supabaseConfigured: true,
+            supabaseClientConfigured: true,
+            supabaseUrl: '',
+            supabaseAnonKey: '',
+            schemaReady: true,
+            materialColsReady: true,
+            studyCenterReady: true,
+            srsReady: true,
+            schemaCheckError: '',
+            llm: {
+              geminiReady: false,
+              customReady: false,
+              customTextModel: '',
+              defaultProvider: 'openai_compatible',
+            },
+          }
+        );
+        setOfflineFallbackUser({ id: authHint.userId, email: authHint.email });
+        setActiveTab('study');
+        setStudyView('knowledge');
+        setKnowledgeSubTab('review');
       }
     }
   }, []);
@@ -550,12 +598,27 @@ export default function App() {
       .finally(() => setBooting(false));
   }, [loadConfig]);
 
+  // 离线启动后恢复联网时自动重载配置与会话，并触发离线翻卡记录补传
+  useEffect(() => {
+    const onOnline = () => {
+      if (offlineFallbackUser || !config) {
+        void loadConfig();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [offlineFallbackUser, config, loadConfig]);
+
   useEffect(() => {
     if (!supabase) return;
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       setSession(nextSession);
+      if (nextSession?.user?.id) {
+        saveOfflineAuthHint(nextSession.user.id, nextSession.user.email || '');
+        setOfflineFallbackUser(null);
+      }
     });
     return () => subscription.unsubscribe();
   }, [supabase]);
@@ -766,7 +829,7 @@ export default function App() {
     }
   }, [token]);
 
-  const userId = session?.user?.id || '';
+  const userId = session?.user?.id || offlineFallbackUser?.id || '';
 
   const refreshSubjectsProfile = useCallback(async () => {
     if (!token || !userId) return;
@@ -1913,6 +1976,8 @@ export default function App() {
   }, []);
 
   const handleSignOut = async () => {
+    clearOfflineAuthHint();
+    setOfflineFallbackUser(null);
     if (!supabase) return;
     await supabase.auth.signOut();
     pendingTasksRef.current = [];
@@ -2019,7 +2084,11 @@ export default function App() {
     );
   }
 
-  if (!config.supabaseConfigured || !config.schemaReady || !session) {
+  const allowOfflineFallback = Boolean(
+    offlineFallbackUser && typeof navigator !== 'undefined' && !navigator.onLine
+  );
+
+  if (!config.supabaseConfigured || !config.schemaReady || (!session && !allowOfflineFallback)) {
     return (
       <AuthGate
         config={config}
@@ -2839,6 +2908,7 @@ export default function App() {
                       {knowledgeSubTab === 'review' ? (
                         <KnowledgeReviewSession
                           token={token}
+                          userId={userId}
                           subjects={subjects}
                           srsReady={config?.srsReady ?? false}
                           onNotify={pushStudyToast}
@@ -2852,6 +2922,7 @@ export default function App() {
                         <KnowledgeDeckTab
                           token={token}
                           subjects={subjects}
+                          materials={materials}
                           srsReady={config?.srsReady ?? false}
                           onNotify={pushStudyToast}
                           onSchemaMissing={() => {
@@ -2893,7 +2964,7 @@ export default function App() {
             open={settingsOpen}
             onClose={() => setSettingsOpen(false)}
             token={token}
-            userEmail={session.user.email}
+            userEmail={session?.user?.email || offlineFallbackUser?.email || ''}
             theme={theme}
             onThemeChange={setTheme}
             wallpaper={wallpaper}
@@ -3001,7 +3072,11 @@ export default function App() {
         </div>
       </nav>
 
-      <OfflineIndicator />
+      <OfflineIndicator
+        userId={userId}
+        token={token}
+        onSynced={(count) => pushStudyToast('success', `已自动补传 ${count} 条离线翻卡记录`)}
+      />
     </div>
   );
 }
