@@ -13,18 +13,18 @@
 - **用户**：陆贞亮（个人项目：自用 + 作品集；他本人考研 11408）
 
 <!-- AUTO:PROJECT_MEMORY:START -->
-- **当前 HEAD**：`cb0ac48`（2026-12-29）feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
+- **当前 HEAD**：`1a358c5`（2026-12-29）feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
 - **代码规模**：68 个文件 / 67,706 行（`src/`+`server/`，不含测试）；单测 6 个文件 / 41 个 `test()` 块
 - **后端路由**：97 条；**前端组件**：28 个
 - **迁移文件**：`20261225_f05_recompute_schedule_state.sql`、`20261225_gap01_exam_submissions.sql`、`20261225_srs_phase1.sql`、`20261230_batch1_gap03_variant_writeback.sql`、`20261230_batch2_sheet_grader_source.sql`
 - **单测命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
 - **最近提交**：
+  - `1a358c5` 2026-12-29 feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
+  - `d7ca2c9` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `cb0ac48` 2026-12-29 feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
   - `a89b08c` 2026-12-29 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `50cc19f` 2026-12-29 chore: 删除误提交的 408 模拟卷导出 PDF（测试产物，未引用）
   - `17d2170` 2026-12-27 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `73bd076` 2026-12-27 chore(ci): sync-docs 加 workflow_dispatch 方便手动触发
-  - `9ddddcc` 2026-12-27 chore(docs): 加自动同步脚本 + GitHub Actions + 本地 hook
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成，请勿手改。
 <!-- AUTO:PROJECT_MEMORY:END -->
