@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`1a358c5` · 2026-12-29 · feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
+- **最新提交**：`7b3f3a9` · 2026-12-29 · feat(stepwise): Batch 3 — SRS Phase 2（AI 教辅提炼/导出4格式/IndexedDB 离线翻卡）
 - **代码规模**：`src/` + `server/` 业务代码 72 个文件 / 71,713 行；单测 7 个文件 / 46 个 `test()` 块
 - **后端路由**：102 条（`server.ts` + `server/*.ts`）
 - **前端组件**：29 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 5 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
-  - `1a358c5` 2026-12-29 feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
-  - `d7ca2c9` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `cb0ac48` 2026-12-29 feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
-  - `a89b08c` 2026-12-29 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `50cc19f` 2026-12-29 chore: 删除误提交的 408 模拟卷导出 PDF（测试产物，未引用）
-  - `17d2170` 2026-12-27 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
+  - `7b3f3a9` 2026-12-29 feat(stepwise): Batch 3 — SRS Phase 2（AI 教辅提炼/导出4格式/IndexedDB 离线翻卡）
+  - `a2f490d` 2026-12-30 chore: regenerate app icon sizes from icon.svg
+  - `c437bc8` 2026-12-30 更新 update-icons.yml
+  - `9be3369` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
+  - `2896ae2` 2026-12-30 chore: trigger icon regeneration
+  - `c04c553` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
