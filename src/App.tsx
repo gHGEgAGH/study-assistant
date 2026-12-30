@@ -2796,6 +2796,7 @@ export default function App() {
                     <ReviewQueueTab
                       token={token}
                       subjects={subjects}
+                      activeSessionId={studySession.session?.id ?? null}
                       onStartVariantRepractice={handleStartBackgroundRepractice}
                       onOpenAdvisor={() => setActiveTab('advisor')}
                       onBackToDashboard={() => setStudyView('dashboard')}

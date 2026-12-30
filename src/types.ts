@@ -110,7 +110,23 @@ export interface ExamRecord {
   duration_min: number;
   knowledge_checklist: Array<{ topic: string; requirement: string }>;
   web_sources: WebSource[];
+  source_wrong_question_ids?: string[];
   created_at: string;
+}
+
+export interface VariantScheduleSyncResult {
+  scheduleId: string;
+  sourceType: 'wrong_question' | 'weak_point';
+  matchedBy: 'source_wrong_question_id' | 'exam_single_source' | 'knowledge_point';
+  practiceMode: 'variant' | 'original';
+  rating: 'good' | 'hard' | 'again';
+  nextDueDate: string;
+  intervalDays: number;
+  masteryLabel: string;
+  overallMastery: number;
+  status: string;
+  syncedToMastered: boolean;
+  idempotent: boolean;
 }
 
 // 模考交卷成绩单单题明细项
@@ -152,6 +168,7 @@ export interface QuestionRecord {
   options_json: string[] | null;
   answer: string;
   analysis: string;
+  source_wrong_question_id?: string | null;
   created_at: string;
 }
 

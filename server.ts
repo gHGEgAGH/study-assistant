@@ -2598,6 +2598,15 @@ ${params.thoughtProcess}
       )
       .join('\n\n');
 
+    const orderedSourceIds = rows.map((r) => String(r.id));
+    const sourceWrongMeta = rows.map((r) => ({
+      id: String(r.id),
+      knowledgePoint:
+        (r.questions as { knowledge_point?: string } | null)?.knowledge_point ||
+        r.unit_tag ||
+        '',
+    }));
+
     const generated = await generateExamWorkflow({
       userId: params.userId,
       subject: targetSubject,
@@ -2608,6 +2617,8 @@ ${params.thoughtProcess}
       questionCount: Math.min(10, Math.max(3, rows.length * 2)),
       useWeb: true,
       mode: '错题重练',
+      wrongQuestionIds: orderedSourceIds,
+      sourceWrongMeta,
       providerChoice: params.providerChoice,
       signal: params.signal,
       extraGuidance: `请针对以下学生历史错题与易错根因，设计“同源考点变式题”，改变题设条件或设问角度以检验是否真正掌握：\n${extraGuidance}`,

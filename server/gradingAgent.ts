@@ -8,6 +8,10 @@ import {
 import { resolveSubjectConfig } from '../src/lib/subjects.ts';
 import type { SubjectConfig } from '../src/types.ts';
 import { safeEnqueueReviewSchedule } from './studyRoutes.ts';
+import {
+  isMissingSourceWrongColumnError,
+  syncVariantGradingToReviewSchedule,
+} from './variantWriteback.ts';
 
 interface GradingPayload {
   score: number;
@@ -109,12 +113,23 @@ export async function gradeAnswerWorkflow(params: {
 }) {
   const admin = getAdminSupabase();
 
-  const { data: question, error: qErr } = await admin
+  let { data: question, error: qErr } = await admin
     .from('questions')
-    .select('*, exams!inner(id, title, subject, units)')
+    .select('*, exams!inner(id, title, subject, units, mode, source_wrong_question_ids)')
     .eq('id', params.questionId)
     .eq('user_id', params.userId)
     .single();
+
+  if (qErr && isMissingSourceWrongColumnError(qErr)) {
+    const fallbackRes = await admin
+      .from('questions')
+      .select('*, exams!inner(id, title, subject, units, mode)')
+      .eq('id', params.questionId)
+      .eq('user_id', params.userId)
+      .single();
+    question = fallbackRes.data;
+    qErr = fallbackRes.error;
+  }
 
   if (qErr || !question) {
     throw new Error('未找到对应的试卷题目或无权访问。');
@@ -122,7 +137,14 @@ export async function gradeAnswerWorkflow(params: {
 
   const examInfo = (
     question as unknown as {
-      exams: { subject: string; units: string };
+      exams: {
+        id: string;
+        title?: string;
+        subject: string;
+        units: string;
+        mode?: string;
+        source_wrong_question_ids?: string[] | null;
+      };
     }
   ).exams;
   const maxScore = Number(question.score_points) || 10;
@@ -258,6 +280,26 @@ ${params.answerText ? params.answerText : '（详见上传的手写答题照片�
     });
   }
 
+  const variantScheduleSync = await syncVariantGradingToReviewSchedule({
+    userId: params.userId,
+    questionId: params.questionId,
+    examMode: examInfo.mode,
+    examTitle: examInfo.title,
+    subject: examInfo.subject,
+    knowledgePoint: graded.knowledge_point || question.knowledge_point,
+    score: clampedScore,
+    maxScore,
+    questionSourceWrongId:
+      typeof (question as { source_wrong_question_id?: unknown }).source_wrong_question_id ===
+      'string'
+        ? (question as { source_wrong_question_id: string }).source_wrong_question_id
+        : null,
+    examSourceWrongIds: Array.isArray(examInfo.source_wrong_question_ids)
+      ? examInfo.source_wrong_question_ids
+      : null,
+    errorReason: graded.error_reason || '',
+  });
+
   return {
     score: clampedScore,
     maxScore,
@@ -270,5 +312,6 @@ ${params.answerText ? params.answerText : '（详见上传的手写答题照片�
     usedProvider,
     archivedWrongQuestion: wrongQuestionRow,
     updatedWeakPoint,
+    variantScheduleSync,
   };
 }

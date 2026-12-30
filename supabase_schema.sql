@@ -94,6 +94,16 @@ CREATE TABLE IF NOT EXISTS public.wrong_questions (
 
 ALTER TABLE public.wrong_questions ADD COLUMN IF NOT EXISTS thought_process TEXT NOT NULL DEFAULT '';
 
+-- GAP-03 变式卷/错题重练来源追踪（在 wrong_questions 建表后幂等追加外键列，兼容全新与存量库）
+ALTER TABLE public.exams
+  ADD COLUMN IF NOT EXISTS source_wrong_question_ids UUID[] NOT NULL DEFAULT '{}';
+ALTER TABLE public.questions
+  ADD COLUMN IF NOT EXISTS source_wrong_question_id UUID
+    REFERENCES public.wrong_questions(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_questions_source_wq
+  ON public.questions(user_id, source_wrong_question_id)
+  WHERE source_wrong_question_id IS NOT NULL;
+
 -- 6. 分科薄弱知识点长期记忆表 (weak_points)
 CREATE TABLE IF NOT EXISTS public.weak_points (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

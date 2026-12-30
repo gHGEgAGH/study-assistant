@@ -48,6 +48,7 @@ import {
 interface ReviewQueueTabProps {
   token: string;
   subjects: SubjectConfig[];
+  activeSessionId?: string | null;
   onStartVariantRepractice?: (
     wrongQuestionIds: string[],
     providerChoice: ProviderChoice
@@ -171,6 +172,7 @@ function formatRatingLabel(rating: string): string {
 export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
   token,
   subjects,
+  activeSessionId,
   onStartVariantRepractice,
   onOpenAdvisor,
   onBackToDashboard,
@@ -561,6 +563,7 @@ export const ReviewQueueTab: React.FC<ReviewQueueTabProps> = ({
 
       const res = await submitReviewAttempt(token, {
         schedule_id: item.id,
+        session_id: activeSessionId || undefined,
         practice_mode: draft.practiceMode,
         outcome,
         rating: isSkipped ? 'skipped' : draft.rating,

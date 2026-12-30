@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   BookOpen,
@@ -95,7 +95,13 @@ const EXAM_MODES: Array<{ id: ExamMode; label: string }> = [
 ];
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
+const GRADING_DRAFT_STORAGE_PREFIX = 'day_in_day_out_grading_draft_v1_';
 const CN_SECTION_NUMS = ['一', '二', '三', '四', '五', '六', '七', '八'];
+
+function extractOptionLetterForDraft(opt: string, idx: number): string {
+  const m = opt.trim().match(/^([A-F])[\.\s、:：)）]/i);
+  return m ? m[1].toUpperCase() : OPTION_LETTERS[idx] || String(idx + 1);
+}
 
 interface ExamSection {
   sectionIndex: number;
@@ -752,6 +758,109 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
       unmastered.length > 0 ? unmastered : subjectWrongQuestions.map((w) => w.id)
     );
   };
+
+  const syncPracticeOptionsToGradingDraft = useCallback(
+    (optionsMap: Record<string, number>, syncCloud = false) => {
+      if (!activeExam?.id) return;
+      const entriesToSync = Object.entries(optionsMap);
+      if (entriesToSync.length === 0) return;
+
+      const storageKey = `${GRADING_DRAFT_STORAGE_PREFIX}${activeExam.id}`;
+      let existing: {
+        focusedQuestionId?: string;
+        checkedIds?: string[];
+        entries?: Record<
+          string,
+          {
+            selectedOptionIdx: number | null;
+            answerText: string;
+            imagePreview?: string;
+            imageBase64?: string;
+            imageMime?: string;
+          }
+        >;
+        results?: Record<string, unknown>;
+      } = {};
+
+      try {
+        const raw = sessionStorage.getItem(storageKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            existing = parsed;
+          }
+        }
+      } catch {
+        // Ignore malformed local draft
+      }
+
+      const nextEntries = { ...(existing.entries || {}) };
+      const checkedSet = new Set<string>(
+        Array.isArray(existing.checkedIds) ? existing.checkedIds : []
+      );
+      let firstSyncedQId = existing.focusedQuestionId || '';
+
+      for (const [qId, optIdx] of entriesToSync) {
+        const q = activeQuestions.find((item) => item.id === qId);
+        if (!q || !Array.isArray(q.options_json) || !q.options_json[optIdx]) continue;
+        const letter = extractOptionLetterForDraft(q.options_json[optIdx], optIdx);
+        const prevEntry = nextEntries[qId];
+        nextEntries[qId] = {
+          ...(prevEntry || {}),
+          selectedOptionIdx: optIdx,
+          answerText: `选择 ${letter}`,
+        };
+        checkedSet.add(qId);
+        if (!firstSyncedQId) firstSyncedQId = qId;
+      }
+
+      const nextDraft = {
+        focusedQuestionId: firstSyncedQId,
+        checkedIds: Array.from(checkedSet),
+        entries: nextEntries,
+        results: existing.results || {},
+      };
+
+      try {
+        sessionStorage.setItem(storageKey, JSON.stringify(nextDraft));
+      } catch {
+        // Ignore sessionStorage quota issues
+      }
+
+      if (syncCloud && token) {
+        const cloudSafeEntries: Record<
+          string,
+          { selectedOptionIdx: number | null; answerText: string }
+        > = {};
+        for (const [qId, item] of Object.entries(nextEntries)) {
+          cloudSafeEntries[qId] = {
+            selectedOptionIdx: item.selectedOptionIdx,
+            answerText: item.answerText,
+          };
+        }
+        void apiFetch('/api/grading-drafts', token, {
+          method: 'PUT',
+          body: JSON.stringify({
+            examId: activeExam.id,
+            draft: {
+              focusedQuestionId: nextDraft.focusedQuestionId,
+              checkedIds: nextDraft.checkedIds,
+              entries: cloudSafeEntries,
+              results: nextDraft.results,
+            },
+          }),
+        }).catch(() => {});
+      }
+    },
+    [activeExam?.id, activeQuestions, token]
+  );
+
+  // GAP-09 残项：试卷预览页点选的选择题实时同步到批改草稿，确保无论从哪切换批改页都不丢答案
+  useEffect(() => {
+    if (Object.keys(selectedPracticeOptions).length > 0) {
+      syncPracticeOptionsToGradingDraft(selectedPracticeOptions, false);
+    }
+  }, [selectedPracticeOptions, syncPracticeOptionsToGradingDraft]);
 
   const handleToggleOption = (questionId: string, idx: number) => {
     setSelectedPracticeOptions((prev) => {
@@ -1986,11 +2095,23 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
               {onGoToGrader && (
                 <button
                   type="button"
-                  onClick={onGoToGrader}
+                  onClick={() => {
+                    syncPracticeOptionsToGradingDraft(selectedPracticeOptions, true);
+                    onGoToGrader();
+                  }}
+                  title={
+                    mcqEvalSummary.answeredCount > 0
+                      ? `携带已选的 ${mcqEvalSummary.answeredCount} 道选择题答案前往作答批改`
+                      : '前往作答批改'
+                  }
                   className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
                 >
                   <PenLine className="w-3.5 h-3.5 shrink-0 text-[var(--accent-text)]" />
-                  <span>作答批改</span>
+                  <span>
+                    {mcqEvalSummary.answeredCount > 0
+                      ? `带答案去批改 (${mcqEvalSummary.answeredCount})`
+                      : '作答批改'}
+                  </span>
                 </button>
               )}
 

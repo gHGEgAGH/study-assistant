@@ -842,6 +842,39 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
     }
   };
 
+  // 下载当前归档的讲稿与验收微测验为本地 .md 文件
+  const handleDownloadArchiveMarkdown = (archive: TargetedReviewArchiveRecord) => {
+    setArchiveActionError('');
+    setArchiveActionNotice('');
+    setLastArchivePdf(null);
+    try {
+      const markdown = buildArchiveMarkdown(archive);
+      const safeTitle = (archive.review_title || '专题串讲讲义')
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .trim()
+        .slice(0, 60);
+      const archiveDate = archive.created_at ? new Date(archive.created_at) : new Date();
+      const dateStr = Number.isNaN(archiveDate.getTime())
+        ? formatDateYYYYMMDD()
+        : formatDateYYYYMMDD(archiveDate);
+      const filename = `${safeTitle}_${dateStr}.md`;
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setArchiveActionNotice(`已下载讲义文件《${filename}》。`);
+    } catch (err) {
+      setArchiveActionError(
+        err instanceof Error ? `下载 Markdown 失败：${err.message}` : '下载 Markdown 失败，请重试。'
+      );
+    }
+  };
+
   // 导出当前选中的串讲归档为 A4 讲义 PDF（动态加载 pdfExport）
   const handleExportArchivePdf = async (archive: TargetedReviewArchiveRecord) => {
     setArchiveActionError('');
@@ -2124,6 +2157,15 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
                           复制 Markdown
                         </>
                       )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadArchiveMarkdown(activeArchive)}
+                      className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] text-xs font-medium transition-colors whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      下载 .md
                     </button>
 
                     <button

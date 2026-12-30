@@ -30,6 +30,12 @@ import {
   validateQuestionQuality,
 } from './examPostProcess.ts';
 
+import {
+  isMissingSourceWrongColumnError,
+  resolveQuestionSourceWrongId,
+  type SourceWrongMeta,
+} from './variantWriteback.ts';
+
 export interface GeneratedQuestionItem {
   q_num: number;
   q_type: string;
@@ -40,6 +46,7 @@ export interface GeneratedQuestionItem {
   options: string[] | null;
   answer: string;
   analysis: string;
+  source_wrong_index?: number | null;
 }
 
 export interface GeneratedExamPayload {
@@ -444,9 +451,20 @@ async function insertExamRowWithFallback(
     duration_min: number;
     knowledge_checklist: Array<{ topic: string; requirement: string }>;
     web_sources: WebReferenceItem[];
+    source_wrong_question_ids?: string[];
   }
 ) {
-  let res = await admin.from('exams').insert(payload).select().single();
+  let workingPayload: Record<string, unknown> = { ...payload };
+  if (!payload.source_wrong_question_ids || payload.source_wrong_question_ids.length === 0) {
+    delete workingPayload.source_wrong_question_ids;
+  }
+
+  let res = await admin.from('exams').insert(workingPayload).select().single();
+  if (res.error && isMissingSourceWrongColumnError(res.error)) {
+    const { source_wrong_question_ids: _ignored, ...withoutSourceIds } = workingPayload;
+    workingPayload = withoutSourceIds;
+    res = await admin.from('exams').insert(workingPayload).select().single();
+  }
   if (res.error && /check|mode/i.test(res.error.message) && !/subject/i.test(res.error.message)) {
     const fallbackMode =
       payload.mode === '错题回顾'
@@ -457,7 +475,7 @@ async function insertExamRowWithFallback(
     if (fallbackMode !== payload.mode) {
       res = await admin
         .from('exams')
-        .insert({ ...payload, mode: fallbackMode })
+        .insert({ ...workingPayload, mode: fallbackMode })
         .select()
         .single();
     }
@@ -466,6 +484,27 @@ async function insertExamRowWithFallback(
     throw new Error(`保存试卷失败：${res.error?.message || '未知数据库错误'}`);
   }
   return res.data;
+}
+
+async function insertQuestionsWithFallback(
+  admin: ReturnType<typeof getAdminSupabase>,
+  rows: Array<Record<string, unknown>>
+) {
+  let res = await admin
+    .from('questions')
+    .insert(rows)
+    .select()
+    .order('q_num', { ascending: true });
+
+  if (res.error && isMissingSourceWrongColumnError(res.error)) {
+    const stripped = rows.map(({ source_wrong_question_id: _ignored, ...rest }) => rest);
+    res = await admin
+      .from('questions')
+      .insert(stripped)
+      .select()
+      .order('q_num', { ascending: true });
+  }
+  return res;
 }
 
 function buildFullBookSpec(cfg: SubjectConfig): string {
@@ -610,6 +649,7 @@ export async function generateExamWorkflow(params: {
   mode: '单元测验' | '错题回顾' | '错题重练' | '全书考核' | '查漏验收';
   reviewStrategy?: 'original' | 'variant';
   wrongQuestionIds?: string[];
+  sourceWrongMeta?: SourceWrongMeta[];
   usePastExams?: boolean;
   pastExamYears?: number[];
   providerChoice?: ProviderChoice;
@@ -669,6 +709,12 @@ export async function generateExamWorkflow(params: {
   // Special path: 错题回顾 (Review & Re-do Historical Wrong Questions)
   // ---------------------------------------------------------------------------
   let reviewGuidance = params.extraGuidance || '';
+  let effectiveSourceWrongIds: string[] = Array.isArray(params.wrongQuestionIds)
+    ? params.wrongQuestionIds.filter(Boolean)
+    : [];
+  let effectiveSourceWrongMeta: SourceWrongMeta[] = Array.isArray(params.sourceWrongMeta)
+    ? [...params.sourceWrongMeta]
+    : [];
   const trimmedUnits = String(params.units || '').trim();
   const isFullLibraryScope =
     params.mode === '全书考核' ||
@@ -781,6 +827,7 @@ export async function generateExamWorkflow(params: {
           options_json: Array.isArray(q.options_json) ? q.options_json : null,
           answer: q.answer || '',
           analysis: `${q.analysis || ''}\n\n【历史错因提醒】${row.error_reason || '注意审题与规范步骤'}（上次得分 ${row.score}/${row.max_score}）`,
+          source_wrong_question_id: String(row.id),
         };
       });
 
@@ -803,15 +850,15 @@ export async function generateExamWorkflow(params: {
           requirement,
         })),
         web_sources: [],
+        source_wrong_question_ids: pickedRows.map((row) => String(row.id)),
       });
 
       let questionsSaved = false;
       try {
-        const { data: questionRows, error: qError } = await admin
-          .from('questions')
-          .insert(clonedQuestions.map((q) => ({ ...q, exam_id: examRow.id })))
-          .select()
-          .order('q_num', { ascending: true });
+        const { data: questionRows, error: qError } = await insertQuestionsWithFallback(
+          admin,
+          clonedQuestions.map((q) => ({ ...q, exam_id: examRow.id }))
+        );
 
         if (qError) {
           throw new Error(`保存错题回顾题目失败：${qError.message}`);
@@ -848,6 +895,15 @@ export async function generateExamWorkflow(params: {
       params.wrongQuestionIds && params.wrongQuestionIds.length > 0
         ? uniqueRows
         : uniqueRows.slice(0, Math.min(8, uniqueRows.length));
+
+    effectiveSourceWrongIds = selectedForVariant.map((r) => String(r.id));
+    effectiveSourceWrongMeta = selectedForVariant.map((r) => ({
+      id: String(r.id),
+      knowledgePoint:
+        (r.questions as { knowledge_point?: string } | null)?.knowledge_point ||
+        r.unit_tag ||
+        '',
+    }));
 
     const points = Array.from(
       new Set(
@@ -997,11 +1053,19 @@ export async function generateExamWorkflow(params: {
       "stem": "题干正文（支持 LaTeX、Markdown 表格与代码块）",
       "options": ["A. ...", "B. ...", "C. ...", "D. ..."],
       "answer": "参考答案",
-      "analysis": "【采分步骤】...\n【易错点提示】..."
+      "analysis": "【采分步骤】...\n【易错点提示】..."${
+        effectiveSourceWrongIds.length > 0
+          ? ',\n      "source_wrong_index": 1'
+          : ''
+      }
     }
   ]
 }
-非选择题（如填空题、解答题、综合应用题、英语各大题型）的 options 必须设为 null。`;
+非选择题（如填空题、解答题、综合应用题、英语各大题型）的 options 必须设为 null。${
+    effectiveSourceWrongIds.length > 0
+      ? `\n5. 【来源错题绑定】本卷针对「错题 1 ~ 错题 ${effectiveSourceWrongIds.length}」命制同源变式题，请为每道题填写整数字段 source_wrong_index（范围 1~${effectiveSourceWrongIds.length}），标明该题对应的源错题序号。`
+      : ''
+  }`;
 
   for (let bIdx = 0; bIdx < batches.length; bIdx++) {
     throwIfAborted(params.signal);
@@ -1280,6 +1344,7 @@ ${keptSummary}`,
             options: isChoice && Array.isArray(cand.options) ? cand.options : null,
             answer: String(cand.answer || '').trim(),
             analysis: String(cand.analysis || '').trim(),
+            source_wrong_index: orig.source_wrong_index ?? null,
           };
 
           const origIssues = validateQuestionQuality(orig, subjectCfg.category).length;
@@ -1332,29 +1397,41 @@ ${keptSummary}`,
     duration_min: effectiveDurationMin,
     knowledge_checklist: mergedChecklist,
     web_sources: webSources,
+    source_wrong_question_ids: effectiveSourceWrongIds,
   });
 
-  const questionInserts = allQuestions.map((q, idx) => ({
-    user_id: params.userId,
-    exam_id: examRow.id,
-    q_num: idx + 1,
-    q_type: q.q_type || '综合题',
-    knowledge_point: q.knowledge_point || resolvedUnits,
-    difficulty: q.difficulty || effectiveDifficulty,
-    score_points: Number(q.score_points) || 10,
-    stem: sanitizeMermaidBlocksInMarkdown(q.stem || ''),
-    options_json: Array.isArray(q.options) ? q.options : null,
-    answer: q.answer || '',
-    analysis: sanitizeMermaidBlocksInMarkdown(q.analysis || ''),
-  }));
+  const questionInserts = allQuestions.map((q, idx) => {
+    const boundWrongId =
+      effectiveSourceWrongIds.length > 0
+        ? resolveQuestionSourceWrongId({
+            sourceWrongQuestionIds: effectiveSourceWrongIds,
+            sourceWrongIndex: q.source_wrong_index,
+            knowledgePoint: q.knowledge_point || resolvedUnits,
+            sourceWrongMeta: effectiveSourceWrongMeta,
+          })
+        : null;
+    return {
+      user_id: params.userId,
+      exam_id: examRow.id,
+      q_num: idx + 1,
+      q_type: q.q_type || '综合题',
+      knowledge_point: q.knowledge_point || resolvedUnits,
+      difficulty: q.difficulty || effectiveDifficulty,
+      score_points: Number(q.score_points) || 10,
+      stem: sanitizeMermaidBlocksInMarkdown(q.stem || ''),
+      options_json: Array.isArray(q.options) ? q.options : null,
+      answer: q.answer || '',
+      analysis: sanitizeMermaidBlocksInMarkdown(q.analysis || ''),
+      ...(boundWrongId ? { source_wrong_question_id: boundWrongId } : {}),
+    };
+  });
 
   let questionsSaved = false;
   try {
-    const { data: questionRows, error: qError } = await admin
-      .from('questions')
-      .insert(questionInserts)
-      .select()
-      .order('q_num', { ascending: true });
+    const { data: questionRows, error: qError } = await insertQuestionsWithFallback(
+      admin,
+      questionInserts
+    );
 
     if (qError) {
       throw new Error(`保存题目失败：${qError.message}`);

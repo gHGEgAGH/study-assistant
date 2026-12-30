@@ -178,6 +178,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
   const pdfBlobUrlRef = useRef<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportProgress, setExportProgress] = useState('');
+  const [pdfExportMode, setPdfExportMode] = useState<'full' | 'redo'>('full');
   const [pdfExportSnapshot, setPdfExportSnapshot] = useState<WrongQuestionRecord[] | null>(null);
   const [lastPdfExport, setLastPdfExport] = useState<{
     filename: string;
@@ -379,7 +380,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
       }
 
       const { exportExamElementToPdf } = await import('../lib/pdfExport');
-      const filename = `错题集_${formatDateYYYYMMDD()}`;
+      const modeSuffix = pdfExportMode === 'redo' ? '纯重做版' : '含解析版';
+      const filename = `错题集_${modeSuffix}_${formatDateYYYYMMDD()}`;
       const result = await exportExamElementToPdf(exportContainerRef.current, {
         filename,
         onProgress: (msg) => setExportProgress(msg),
@@ -395,7 +397,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
         pageCount: result.pageCount,
       });
       setNotice(
-        `已导出《${result.filename}》（共 ${itemsSnapshot.length} 题，${result.pageCount} 页）。`
+        `已导出《${result.filename}》（${modeSuffix} · 共 ${itemsSnapshot.length} 题，${result.pageCount} 页）。`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : '导出错题集 PDF 失败，请重试。');
@@ -844,30 +846,41 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 </button>
               )}
 
-              <button
-                type="button"
-                disabled={exportingPdf}
-                onClick={() => void handleExportWrongBookPdf()}
-                title={
-                  selectedIds.length > 0
-                    ? `导出已勾选的 ${selectedIds.length} 道错题为 A4 PDF`
-                    : `导出当前筛选结果（${filtered.length} 道错题）为 A4 PDF`
-                }
-                className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap"
-              >
-                {exportingPdf ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
-                    {exportProgress || '导出 PDF 中...'}
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
-                    导出错题集 PDF
-                    {selectedIds.length > 0 ? `（已选 ${selectedIds.length}）` : ''}
-                  </>
-                )}
-              </button>
+              <div className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+                <button
+                  type="button"
+                  disabled={exportingPdf}
+                  onClick={() => setPdfExportMode((m) => (m === 'full' ? 'redo' : 'full'))}
+                  title="切换 PDF 导出排版：含解析版（附参考答案、解析与 AI 反馈）或纯重做版（仅留题干与空白作答区）"
+                  className="min-h-[40px] px-2.5 py-2 text-[11px] font-medium bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] border-r border-[var(--border-subtle)] transition-colors whitespace-nowrap disabled:opacity-50"
+                >
+                  {pdfExportMode === 'redo' ? '纯重做版' : '含解析版'}
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingPdf}
+                  onClick={() => void handleExportWrongBookPdf()}
+                  title={
+                    selectedIds.length > 0
+                      ? `导出已勾选的 ${selectedIds.length} 道错题为 A4 PDF（${pdfExportMode === 'redo' ? '纯重做版' : '含解析版'}）`
+                      : `导出当前筛选结果（${filtered.length} 道错题）为 A4 PDF（${pdfExportMode === 'redo' ? '纯重做版' : '含解析版'}）`
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  {exportingPdf ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)]" />
+                      {exportProgress || '导出 PDF 中...'}
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                      导出错题集 PDF
+                      {selectedIds.length > 0 ? `（已选 ${selectedIds.length}）` : ''}
+                    </>
+                  )}
+                </button>
+              </div>
 
               {config.llm.customReady && (
                 <select
@@ -913,6 +926,17 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
               </button>
               {mobileMenuOpen && (
                 <div className="absolute right-0 top-12 z-30 w-52 academic-card rounded-xl p-2 space-y-1 shadow-lg">
+                  <div className="px-2 py-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                    <span>PDF 排版</span>
+                    <button
+                      type="button"
+                      disabled={exportingPdf}
+                      onClick={() => setPdfExportMode((m) => (m === 'full' ? 'redo' : 'full'))}
+                      className="px-2 py-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium"
+                    >
+                      {pdfExportMode === 'redo' ? '纯重做版' : '含解析版'}
+                    </button>
+                  </div>
                   <button
                     type="button"
                     disabled={exportingPdf}
@@ -928,8 +952,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                       {exportingPdf
                         ? '导出 PDF 中...'
                         : selectedIds.length > 0
-                        ? `导出错题集 PDF（已选 ${selectedIds.length}）`
-                        : '导出错题集 PDF'}
+                        ? `导出 PDF（${pdfExportMode === 'redo' ? '纯重做' : '含解析'} · 已选 ${selectedIds.length}）`
+                        : `导出 PDF（${pdfExportMode === 'redo' ? '纯重做' : '含解析'}）`}
                     </span>
                   </button>
                   <button
@@ -1879,7 +1903,8 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                   color: '#111827',
                 }}
               >
-                错题集 · {exportSubjectHeading}
+                错题集（{pdfExportMode === 'redo' ? '纯错题重做版' : '完整解析版'}） ·{' '}
+                {exportSubjectHeading}
               </h1>
               <div
                 style={{
@@ -1895,6 +1920,9 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                 <span>共 {pdfExportSnapshot.length} 题</span>
                 <span>
                   导出范围：{selectedIds.length > 0 ? '已勾选错题' : '当前筛选结果'}
+                </span>
+                <span>
+                  排版模式：{pdfExportMode === 'redo' ? '隐藏答案与反馈（重做刷题用）' : '含参考答案、解析与 AI 反馈'}
                 </span>
               </div>
             </div>
@@ -1973,7 +2001,7 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                         >
                           知识点：{kpLabel}
                         </span>
-                        {item.error_reason && (
+                        {pdfExportMode === 'full' && item.error_reason && (
                           <span
                             style={{
                               padding: '2px 8px',
@@ -1988,7 +2016,9 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                         )}
                       </div>
                       <span style={{ color: '#4b5563' }}>
-                        {item.mastery_status} · {item.score}/{item.max_score} 分
+                        {pdfExportMode === 'redo'
+                          ? `满分 ${item.max_score} 分`
+                          : `${item.mastery_status} · ${item.score}/${item.max_score} 分`}
                       </span>
                     </div>
 
@@ -2035,110 +2065,133 @@ export const WrongBookTab: React.FC<WrongBookTabProps> = ({
                       </div>
                     )}
 
-                    {/* 参考答案 */}
-                    {q?.answer && q.answer.trim() && (
+                    {/* 纯重做版留白作答区 / 含解析版答案与反馈 */}
+                    {pdfExportMode === 'redo' ? (
                       <div
                         style={{
-                          marginBottom: '10px',
+                          marginTop: '10px',
                           padding: '10px 12px',
                           borderRadius: '6px',
-                          background: '#f8fafc',
-                          border: '1px solid #e5e7eb',
+                          border: '1px dashed #cbd5e1',
+                          background: '#fafafa',
+                          minHeight:
+                            Array.isArray(q?.options_json) && q.options_json.length > 0
+                              ? '44px'
+                              : '110px',
+                          fontSize: '11px',
+                          color: '#94a3b8',
                         }}
                       >
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            color: '#065f46',
-                            marginBottom: '4px',
-                          }}
-                        >
-                          【参考答案】
-                        </div>
-                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#111827' }}>
-                          <MathText content={q.answer} className="text-[12px]" />
-                        </div>
+                        重做作答区：
                       </div>
-                    )}
+                    ) : (
+                      <>
+                        {/* 参考答案 */}
+                        {q?.answer && q.answer.trim() && (
+                          <div
+                            style={{
+                              marginBottom: '10px',
+                              padding: '10px 12px',
+                              borderRadius: '6px',
+                              background: '#f8fafc',
+                              border: '1px solid #e5e7eb',
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                fontWeight: 600,
+                                color: '#065f46',
+                                marginBottom: '4px',
+                              }}
+                            >
+                              【参考答案】
+                            </div>
+                            <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#111827' }}>
+                              <MathText content={q.answer} className="text-[12px]" />
+                            </div>
+                          </div>
+                        )}
 
-                    {/* 原题解析 */}
-                    {q?.analysis && q.analysis.trim() && (
-                      <div style={{ marginBottom: '10px' }}>
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            color: '#374151',
-                            marginBottom: '4px',
-                          }}
-                        >
-                          【解析】
-                        </div>
-                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#1f2937' }}>
-                          <MathText content={q.analysis} className="text-[12px]" />
-                        </div>
-                      </div>
-                    )}
+                        {/* 原题解析 */}
+                        {q?.analysis && q.analysis.trim() && (
+                          <div style={{ marginBottom: '10px' }}>
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                fontWeight: 600,
+                                color: '#374151',
+                                marginBottom: '4px',
+                              }}
+                            >
+                              【解析】
+                            </div>
+                            <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#1f2937' }}>
+                              <MathText content={q.analysis} className="text-[12px]" />
+                            </div>
+                          </div>
+                        )}
 
-                    {/* 个人解题思路备注 */}
-                    {extraThought && (
-                      <div
-                        style={{
-                          marginBottom: '10px',
-                          padding: '10px 12px',
-                          borderRadius: '6px',
-                          background: '#fffbeb',
-                          border: '1px solid #fde68a',
-                        }}
-                      >
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            color: '#92400e',
-                            marginBottom: '4px',
-                          }}
-                        >
-                          【我的解题思路 / 备注】
-                        </div>
-                        <div
-                          style={{
-                            whiteSpace: 'pre-wrap',
-                            fontSize: '12px',
-                            lineHeight: 1.65,
-                            color: '#1f2937',
-                          }}
-                        >
-                          {extraThought}
-                        </div>
-                      </div>
-                    )}
+                        {/* 个人解题思路备注 */}
+                        {extraThought && (
+                          <div
+                            style={{
+                              marginBottom: '10px',
+                              padding: '10px 12px',
+                              borderRadius: '6px',
+                              background: '#fffbeb',
+                              border: '1px solid #fde68a',
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                fontWeight: 600,
+                                color: '#92400e',
+                                marginBottom: '4px',
+                              }}
+                            >
+                              【我的解题思路 / 备注】
+                            </div>
+                            <div
+                              style={{
+                                whiteSpace: 'pre-wrap',
+                                fontSize: '12px',
+                                lineHeight: 1.65,
+                                color: '#1f2937',
+                              }}
+                            >
+                              {extraThought}
+                            </div>
+                          </div>
+                        )}
 
-                    {/* AI 反馈与诊断备注 */}
-                    {item.ai_feedback && item.ai_feedback.trim() && (
-                      <div
-                        style={{
-                          padding: '10px 12px',
-                          borderRadius: '6px',
-                          background: '#f8fafc',
-                          border: '1px solid #e5e7eb',
-                        }}
-                      >
-                        <div
-                          style={{
-                            fontSize: '12px',
-                            fontWeight: 600,
-                            color: '#1e40af',
-                            marginBottom: '4px',
-                          }}
-                        >
-                          【AI 反馈与备注】
-                        </div>
-                        <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#1f2937' }}>
-                          <MathText content={item.ai_feedback} className="text-[12px]" />
-                        </div>
-                      </div>
+                        {/* AI 反馈与诊断备注 */}
+                        {item.ai_feedback && item.ai_feedback.trim() && (
+                          <div
+                            style={{
+                              padding: '10px 12px',
+                              borderRadius: '6px',
+                              background: '#f8fafc',
+                              border: '1px solid #e5e7eb',
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontSize: '12px',
+                                fontWeight: 600,
+                                color: '#1e40af',
+                                marginBottom: '4px',
+                              }}
+                            >
+                              【AI 反馈与备注】
+                            </div>
+                            <div style={{ whiteSpace: 'pre-wrap', fontSize: '12px', color: '#1f2937' }}>
+                              <MathText content={item.ai_feedback} className="text-[12px]" />
+                            </div>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                 );

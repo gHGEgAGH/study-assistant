@@ -13,7 +13,13 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { ExamRecord, ProviderChoice, PublicConfig, QuestionRecord } from '../types';
+import {
+  ExamRecord,
+  ProviderChoice,
+  PublicConfig,
+  QuestionRecord,
+  VariantScheduleSyncResult,
+} from '../types';
 import { apiFetch } from '../lib/api';
 import { saveExamSubmission } from '../lib/studyApi';
 import { mergeImagesToBase64 } from '../lib/imageUtils';
@@ -42,6 +48,7 @@ interface GradeResult {
   pitfallNote: string;
   usedProvider: string;
   archivedWrongQuestion: unknown;
+  variantScheduleSync?: VariantScheduleSyncResult | null;
 }
 
 interface QuestionDraftEntry {
@@ -1236,6 +1243,29 @@ export const VisionGraderTab: React.FC<VisionGraderTabProps> = ({
                   </div>
                 </div>
               </div>
+
+              {currentResult.variantScheduleSync && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/25 text-xs text-indigo-700 dark:text-indigo-300 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>
+                      已自动回写复习调度（
+                      {currentResult.variantScheduleSync.practiceMode === 'original'
+                        ? '原题客观验收'
+                        : '同源变式客观验收'}
+                      ）
+                      {currentResult.variantScheduleSync.nextDueDate
+                        ? ` · 下次复习：${currentResult.variantScheduleSync.nextDueDate}（间隔 ${currentResult.variantScheduleSync.intervalDays} 天）`
+                        : ''}
+                    </span>
+                  </div>
+                  {currentResult.variantScheduleSync.syncedToMastered && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold">
+                      已达标结业 · 错题已标掌握
+                    </span>
+                  )}
+                </div>
+              )}
 
               {currentResult.recognizedWork && (
                 <div className="space-y-1.5">
