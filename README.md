@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`1a358c5` · 2026-12-29 · feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
+- **最新提交**：`4dcac93` · 2026-12-30 · feat: update Stepwise app icon
 - **代码规模**：`src/` + `server/` 业务代码 68 个文件 / 67,706 行；单测 6 个文件 / 41 个 `test()` 块
 - **后端路由**：97 条（`server.ts` + `server/*.ts`）
 - **前端组件**：28 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 5 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `4dcac93` 2026-12-30 feat: update Stepwise app icon
+  - `23aeab3` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `1a358c5` 2026-12-29 feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
   - `d7ca2c9` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `cb0ac48` 2026-12-29 feat(stepwise): Batch 1 — GAP-03 遗留变式卷批改回写复习调度 + GAP-07/09 残项收口
   - `a89b08c` 2026-12-29 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `50cc19f` 2026-12-29 chore: 删除误提交的 408 模拟卷导出 PDF（测试产物，未引用）
-  - `17d2170` 2026-12-27 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
