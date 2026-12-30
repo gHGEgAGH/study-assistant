@@ -14,11 +14,18 @@ import {
 } from './reviewScheduler.ts';
 import {
   buildUserDeterministicAnalytics,
+  buildUserSyllabusHeatmap,
   evaluateExamGoalGap,
   generateStudyQualityAiReport,
   loadUserExamGoalConfig,
+  safePersistStudyReport,
   saveUserExamGoalConfig,
 } from './studyAgent.ts';
+import {
+  buildGoalGapReportRecord,
+  buildQualityWeeklyReportRecord,
+  normalizeStudyReportRow,
+} from './batch5Helpers.ts';
 import {
   aggregateSrsToday,
   buildDailyReviewSrsPromptSection,
@@ -2939,7 +2946,18 @@ ${studentAnswerSection}`;
         provider: provider || 'auto',
         activeSubjects: cleanSubjects,
       });
-      res.json(result);
+      const savedReportId = await safePersistStudyReport(
+        req.authUser!.id,
+        buildGoalGapReportRecord({
+          today: getChinaTodayDate(),
+          usedProvider: result.usedProvider,
+          sufficientData: result.sufficient_data,
+          webSearchUsed: result.webSearchUsed,
+          goal: result.goal,
+          report: result.report,
+        })
+      );
+      res.json({ ...result, savedReportId });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '生成目标差距评估失败';
       if (msg.includes('API Key')) {
@@ -2951,7 +2969,7 @@ ${studentAnswerSection}`;
   });
 
   // ---------------------------------------------------------------------------
-  // Study Analytics Overview & Unified StudyAgent Quality Report
+  // Study Analytics Overview, Syllabus Heatmap, Reports Archive & AI Report
   // ---------------------------------------------------------------------------
   app.get('/api/study/analytics', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -2963,6 +2981,103 @@ ${studentAnswerSection}`;
       res.json(analytics);
     } catch (err) {
       handleStudyError(res, err, '统计学习分析数据失败');
+    }
+  });
+
+  // GAP-08：分科考纲模块热力矩阵（零新表聚合）
+  app.get('/api/study/syllabus-heatmap', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const heatmap = await buildUserSyllabusHeatmap(req.authUser!.id);
+      res.json(heatmap);
+    } catch (err) {
+      handleStudyError(res, err, '生成考纲模块热力矩阵失败');
+    }
+  });
+
+  // GAP-10：读取持久化历史报告（缺表时优雅降级返回空列表）
+  app.get('/api/study/reports', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const typeParam = typeof req.query.type === 'string' ? req.query.type.trim() : '';
+      if (typeParam && typeParam !== 'quality_weekly' && typeParam !== 'goal_gap') {
+        res.status(400).json({ error: '无效的报告类型（仅支持 quality_weekly 或 goal_gap）。' });
+        return;
+      }
+      const limit = Math.min(50, Math.max(1, Math.round(Number(req.query.limit) || 20)));
+      const admin = getAdminSupabase();
+      let query = admin
+        .from('study_reports')
+        .select('*')
+        .eq('user_id', req.authUser!.id)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      if (typeParam) {
+        query = query.eq('report_type', typeParam);
+      }
+
+      const { data, error } = await query;
+      if (error) {
+        const code = (error as { code?: string }).code || '';
+        const msg = (error.message || '').toLowerCase();
+        if (
+          code === '42P01' ||
+          code === 'PGRST205' ||
+          (msg.includes('study_reports') &&
+            (msg.includes('does not exist') || msg.includes('could not find')))
+        ) {
+          res.json({ reports: [], tableMissing: true });
+          return;
+        }
+        throw error;
+      }
+
+      const reports = (data || [])
+        .map((row) => normalizeStudyReportRow(row))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      res.json({ reports });
+    } catch (err) {
+      handleStudyError(res, err, '读取历史学习报告失败');
+    }
+  });
+
+  // GAP-10：删除单条持久化历史报告
+  app.delete('/api/study/reports/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的报告 ID。' });
+        return;
+      }
+      const admin = getAdminSupabase();
+      const { data: deleted, error } = await admin
+        .from('study_reports')
+        .delete()
+        .eq('id', id)
+        .eq('user_id', req.authUser!.id)
+        .select('id')
+        .maybeSingle();
+
+      if (error) {
+        const code = (error as { code?: string }).code || '';
+        const msg = (error.message || '').toLowerCase();
+        if (
+          code === '42P01' ||
+          code === 'PGRST205' ||
+          (msg.includes('study_reports') &&
+            (msg.includes('does not exist') || msg.includes('could not find')))
+        ) {
+          res.status(404).json({ error: '报告归档表尚未初始化。' });
+          return;
+        }
+        throw error;
+      }
+      if (!deleted) {
+        res.status(404).json({ error: '未找到历史报告或无权删除。' });
+        return;
+      }
+      res.json({ ok: true, id: deleted.id });
+    } catch (err) {
+      handleStudyError(res, err, '删除历史学习报告失败');
     }
   });
 
@@ -2983,7 +3098,25 @@ ${studentAnswerSection}`;
         provider: provider || 'auto',
         activeSubjects: cleanSubjects,
       });
-      res.json(result);
+      const savedReportId = await safePersistStudyReport(
+        req.authUser!.id,
+        buildQualityWeeklyReportRecord({
+          today: result.analytics.today,
+          sinceDate: result.analytics.sinceDate,
+          days: result.analytics.days,
+          usedProvider: result.usedProvider,
+          sufficientData: result.sufficient_data,
+          totalMinutes: result.analytics.totalMinutes,
+          inputRatioPct: result.analytics.inputOutput.inputRatioPct,
+          outputRatioPct: result.analytics.inputOutput.outputRatioPct,
+          streakDays: result.analytics.streakDays,
+          dueTodayCount: result.analytics.dueTodayCount,
+          repeatedErrorCount: result.analytics.repeatedErrorAlerts.length,
+          overallCompositeScore: result.analytics.dimensions.overallCompositeScore,
+          report: result.report,
+        })
+      );
+      res.json({ ...result, savedReportId });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '生成 AI 学习质量报告失败';
       if (msg.includes('API Key')) {

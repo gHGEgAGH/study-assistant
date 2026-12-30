@@ -573,6 +573,16 @@ export interface TargetedReviewVerifyResponse {
   updatedWrongCount: number;
 }
 
+export interface PastExamPracticeLog {
+  id: string;
+  round: 1 | 2 | 3;
+  date: string;
+  score: number;
+  max_score: number;
+  duration_minutes: number;
+  note: string;
+}
+
 export interface PastExamPaperRecord {
   id: string;
   subject: Subject;
@@ -583,6 +593,7 @@ export interface PastExamPaperRecord {
   answer_content: string;
   tags: string[];
   char_count: number;
+  practice_logs_json?: PastExamPracticeLog[];
   created_at: string;
 }
 
@@ -1030,6 +1041,9 @@ export interface StudyAnalyticsResponse {
   };
   goalConfig?: ExamGoalConfig | null;
   srsOverview?: SrsAnalyticsOverview | null;
+  streakDays?: number;
+  longestStreakDays?: number;
+  heatmap180d?: Heatmap180dCell[];
 }
 
 export interface StudyQualityAiReport {
@@ -1075,6 +1089,7 @@ export interface StudyQualityAiReportResponse {
   usedProvider: string;
   analytics: StudyAnalyticsResponse;
   report: StudyQualityAiReport;
+  savedReportId?: string | null;
 }
 
 export interface GoalGapSubjectRow {
@@ -1108,6 +1123,7 @@ export interface GoalGapEvaluationResponse {
   webSources: WebSource[];
   goal: ExamGoalConfig;
   report: GoalGapEvaluationReport;
+  savedReportId?: string | null;
 }
 
 export const STUDY_UI_LABELS = {
@@ -1349,6 +1365,67 @@ export interface SrsAnalyticsOverview {
   reviews30d: number;
   bySubject: SrsAnalyticsSubjectItem[];
   topLeeches: SrsAnalyticsTopLeechItem[];
+}
+
+// =============================================================================
+// Batch 5: GAP-08 考纲热力矩阵 + GAP-10 打卡热力图与报告持久化
+// =============================================================================
+
+export type SyllabusHeatmapStatus = 'blind_spot' | 'weak' | 'stale' | 'solid' | 'normal';
+
+export interface SyllabusHeatmapModuleItem {
+  subject: Subject;
+  subModule: string;
+  status: SyllabusHeatmapStatus;
+  questionCount: number;
+  wrongCount: number;
+  unmasteredWrongCount: number;
+  weakPointCount: number;
+  avgMastery: number | null;
+  wrongRatePct: number | null;
+  lastReviewedDate: string | null;
+  daysSinceLastPractice: number | null;
+  cardCount: number;
+  matureCardCount: number;
+}
+
+export interface SyllabusHeatmapSubjectGroup {
+  subject: Subject;
+  colorTheme: SubjectColorTheme;
+  modules: SyllabusHeatmapModuleItem[];
+}
+
+export interface SyllabusHeatmapResponse {
+  today: string;
+  subjects: SyllabusHeatmapSubjectGroup[];
+  summary: {
+    totalModules: number;
+    blindSpotCount: number;
+    weakCount: number;
+    staleCount: number;
+    solidCount: number;
+    normalCount: number;
+  };
+}
+
+export interface Heatmap180dCell {
+  date: string;
+  minutes: number;
+  level: 0 | 1 | 2 | 3 | 4;
+}
+
+export type StudyReportType = 'quality_weekly' | 'goal_gap';
+
+export interface StudyReportRecord {
+  id: string;
+  user_id: string;
+  report_type: StudyReportType;
+  period_start: string | null;
+  period_end: string | null;
+  title: string;
+  snapshot_json: Record<string, unknown>;
+  report_json: Record<string, unknown>;
+  created_at: string;
 }
 
 

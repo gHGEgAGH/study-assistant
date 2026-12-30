@@ -86,6 +86,12 @@ interface ExamGeneratorTabProps {
   onDeleteExam: (examId: string) => Promise<void>;
   onMarkedWrongQuestions?: () => Promise<void>;
   onGoToGrader?: () => void;
+  prefillRequest?: {
+    subject: Subject;
+    units: string;
+    mode: ExamMode;
+    seq: number;
+  } | null;
 }
 
 const EXAM_MODES: Array<{ id: ExamMode; label: string }> = [
@@ -487,6 +493,7 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   onDeleteExam,
   onMarkedWrongQuestions,
   onGoToGrader,
+  prefillRequest,
 }) => {
   const paperRef = useRef<HTMLElement>(null);
 
@@ -556,6 +563,34 @@ export const ExamGeneratorTab: React.FC<ExamGeneratorTabProps> = ({
   // Instant objective MCQ self-check & signal to pause isolated mock-exam timer
   const [timerPauseSignal, setTimerPauseSignal] = useState(0);
   const [mcqChecked, setMcqChecked] = useState(false);
+  const lastPrefillSeqRef = useRef<number>(0);
+
+  // GAP-08：从学习分析考纲热力矩阵跳转预填科目 + 考纲模块 + 单元测验模式
+  useEffect(() => {
+    if (!prefillRequest || prefillRequest.seq === lastPrefillSeqRef.current) return;
+    lastPrefillSeqRef.current = prefillRequest.seq;
+    const nextSubject = enabledSubjectNames.includes(prefillRequest.subject)
+      ? prefillRequest.subject
+      : enabledSubjectNames[0] || prefillRequest.subject;
+    const nextMode: ExamMode = prefillRequest.mode || '单元测验';
+    setSubject(nextSubject);
+    setMode(nextMode);
+    setUnits(prefillRequest.units || '');
+    setSelectedMaterialIds([]);
+    setSelectedWrongIds([]);
+    setCustomCounts(
+      computeSmartQuestionCounts({
+        subject: nextSubject,
+        durationMin,
+        mode: nextMode,
+        units: prefillRequest.units || '',
+        subjectConfigs: subjects,
+      })
+    );
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [prefillRequest, enabledSubjectNames, durationMin, subjects]);
 
   useEffect(() => {
     setEditingTitle(false);

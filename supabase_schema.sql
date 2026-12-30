@@ -2131,3 +2131,32 @@ ALTER TABLE public.user_profiles ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "user_profiles_user_isolation" ON public.user_profiles;
 CREATE POLICY "user_profiles_user_isolation" ON public.user_profiles
   FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+-- ============================================================================
+-- 17. Batch 5 历年真题刷题打卡日志与学习报告持久化 (past_exam_papers / study_reports)
+-- 与增量迁移 supabase_migrations/20261230_batch5_past_exam_logs_and_reports.sql 一致
+-- ============================================================================
+
+ALTER TABLE public.past_exam_papers
+  ADD COLUMN IF NOT EXISTS practice_logs_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS public.study_reports (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  report_type TEXT NOT NULL CHECK (report_type IN ('quality_weekly', 'goal_gap')),
+  period_start DATE,
+  period_end DATE,
+  title TEXT NOT NULL DEFAULT '',
+  snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  report_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_study_reports_user_type_created
+  ON public.study_reports(user_id, report_type, created_at DESC);
+
+ALTER TABLE public.study_reports ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "study_reports_user_isolation" ON public.study_reports;
+CREATE POLICY "study_reports_user_isolation" ON public.study_reports
+  FOR ALL USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);

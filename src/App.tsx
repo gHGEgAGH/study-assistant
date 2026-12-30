@@ -407,6 +407,17 @@ export default function App() {
   const [checkingStudySchema, setCheckingStudySchema] = useState(false);
   const [studyGoalOpen, setStudyGoalOpen] = useState(false);
   const [studyGoalVersion, setStudyGoalVersion] = useState(0);
+  const [examPrefillRequest, setExamPrefillRequest] = useState<{
+    subject: Subject;
+    units: string;
+    mode: '单元测验';
+    seq: number;
+  } | null>(null);
+  const [advisorPrefillRequest, setAdvisorPrefillRequest] = useState<{
+    subject: Subject;
+    problemText: string;
+    seq: number;
+  } | null>(null);
   const [studyGoalConfig, setStudyGoalConfig] = useState<ExamGoalConfig>(() => ({
     exam_year: new Date().getFullYear(),
     target_school: '',
@@ -2570,6 +2581,7 @@ export default function App() {
                     await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
                   }}
                   onGoToGrader={() => setExamView('grade')}
+                  prefillRequest={examPrefillRequest}
                 />
               ) : examView === 'grade' ? (
                 <VisionGraderTab
@@ -2667,6 +2679,7 @@ export default function App() {
                     await Promise.all([refreshWeakPoints(), refreshWrongBook()]);
                   }}
                   onNotify={pushStudyToast}
+                  prefillRequest={advisorPrefillRequest}
                 />
               )}
             </Suspense>
@@ -2733,10 +2746,24 @@ export default function App() {
                   token={token}
                   config={config}
                   subjects={subjects}
+                  studySession={studySession}
                   onGoToExamTab={() => {
                     setActiveTab('exam');
                     setExamView('preview');
                   }}
+                  onSendToAdvisor={({ subject: subj, problemText }) => {
+                    setAdvisorPrefillRequest({
+                      subject: subj,
+                      problemText,
+                      seq: Date.now(),
+                    });
+                    setActiveTab('advisor');
+                    pushStudyToast('success', '已带入题干到「查漏补缺 · 外部难题剖析」');
+                  }}
+                  onWrongQuestionAdded={async () => {
+                    await Promise.all([refreshWrongBook(), refreshWeakPoints()]);
+                  }}
+                  onNotify={pushStudyToast}
                 />
               )}
             </Suspense>
@@ -3034,6 +3061,20 @@ export default function App() {
                         setKnowledgeDeckLeechSeq((n) => n + 1);
                         setStudyView('knowledge');
                         setKnowledgeSubTab('deck');
+                      }}
+                      onPracticeSyllabusModule={(subj, subModule) => {
+                        setExamPrefillRequest({
+                          subject: subj,
+                          units: subModule,
+                          mode: '单元测验',
+                          seq: Date.now(),
+                        });
+                        setActiveTab('exam');
+                        setExamView('preview');
+                        pushStudyToast(
+                          'success',
+                          `已为你预填「${subj} · ${subModule}」单元测验，可直接生成试卷`
+                        );
                       }}
                       onNotify={pushStudyToast}
                       onSchemaMissing={() => {

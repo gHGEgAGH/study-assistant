@@ -10,7 +10,11 @@
 import { getAdminSupabase } from './supabase.ts';
 import { generateJson, getLlmCapabilities, ProviderChoice } from './llm.ts';
 import { searchAdmissionReference, type WebReferenceItem } from './webSearch.ts';
-import { normalizeSubjectName } from '../src/lib/subjects.ts';
+import {
+  getDefaultSubjectConfigs,
+  normalizeSubjectName,
+  sanitizeSubjectConfigs,
+} from '../src/lib/subjects.ts';
 import {
   addDaysIsoDate,
   getChinaTodayDate,
@@ -25,7 +29,20 @@ import {
   type SrsOverviewCardRowInput,
   type SrsOverviewReviewRowInput,
 } from '../src/lib/srsPhase3.ts';
-import type { SrsAnalyticsOverview } from '../src/types.ts';
+import {
+  computeStreakAndHeatmap180d,
+  computeSyllabusHeatmap,
+  type StudyReportInsertInput,
+  type SyllabusCardRowInput,
+  type SyllabusQuestionRowInput,
+  type SyllabusWeakPointRowInput,
+  type SyllabusWrongQuestionRowInput,
+} from './batch5Helpers.ts';
+import type {
+  Heatmap180dCell,
+  SrsAnalyticsOverview,
+  SyllabusHeatmapResponse,
+} from '../src/types.ts';
 
 export interface ExamGoalConfig {
   exam_year: number;
@@ -203,6 +220,9 @@ export interface DeterministicStudyAnalytics {
   };
   goalConfig: ExamGoalConfig | null;
   srsOverview: SrsAnalyticsOverview | null;
+  streakDays: number;
+  longestStreakDays: number;
+  heatmap180d: Heatmap180dCell[];
 }
 
 export interface StudyQualityAiReport {
@@ -984,6 +1004,11 @@ export function computeDeterministicStudyAnalytics(params: {
   const hasAnyData =
     hasSessions || hasReviewAttempts || hasDailyReviews || hasWrongOrWeakPoints || windowTasks.length > 0;
 
+  const { streakDays, longestStreakDays, heatmap180d } = computeStreakAndHeatmap180d({
+    sessions: params.sessions,
+    today,
+  });
+
   return {
     days,
     sinceDate,
@@ -1071,6 +1096,9 @@ export function computeDeterministicStudyAnalytics(params: {
     },
     goalConfig: params.goalConfig || null,
     srsOverview: params.srsOverview ?? null,
+    streakDays,
+    longestStreakDays,
+    heatmap180d,
   };
 }
 
@@ -1201,6 +1229,7 @@ export async function buildUserDeterministicAnalytics(params: {
   const today = getChinaTodayDate();
   const lookbackDays = Math.max(days, 30);
   const sinceLookback = addDaysIsoDate(today, -(lookbackDays - 1));
+  const sinceSessionsLookback = addDaysIsoDate(today, -364);
   const admin = getAdminSupabase();
 
   type AnalyticsReviewAttemptRow = SchedulerAttemptInput & {
@@ -1235,7 +1264,7 @@ export async function buildUserDeterministicAnalytics(params: {
         .from('study_sessions')
         .select('study_date, subject, activity_type, accumulated_seconds, status, focus_score')
         .eq('user_id', userId)
-        .gte('study_date', sinceLookback)
+        .gte('study_date', sinceSessionsLookback)
         .order('study_date', { ascending: true })
         .order('id', { ascending: true })
         .range(from, to);
@@ -1995,4 +2024,187 @@ export async function evaluateExamGoalGap(params: {
         : [],
     },
   };
+}
+
+/**
+ * GAP-08：聚合当前用户的分科考纲模块热力矩阵（零新表）。
+ */
+export async function buildUserSyllabusHeatmap(userId: string): Promise<SyllabusHeatmapResponse> {
+  const admin = getAdminSupabase();
+  const today = getChinaTodayDate();
+
+  const [profileRes, examsRes, wrongRes, weakRes, cardsRes] = await Promise.all([
+    admin
+      .from('user_subject_profiles')
+      .select('subjects_json')
+      .eq('user_id', userId)
+      .maybeSingle()
+      .then(
+        (r) => r,
+        () => ({ data: null, error: null })
+      ),
+    admin
+      .from('exams')
+      .select('id, subject, units, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(300),
+    admin
+      .from('wrong_questions')
+      .select('id, subject, unit_tag, mastery_status, created_at, questions(knowledge_point)')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(1000),
+    admin
+      .from('weak_points')
+      .select('id, subject, sub_module, knowledge_point, hit_count, mastery_score, last_reviewed_at')
+      .eq('user_id', userId)
+      .limit(500),
+    admin
+      .from('knowledge_cards')
+      .select('id, subject, sub_module, chapter, card_status, srs_state, interval_days')
+      .eq('user_id', userId)
+      .neq('card_status', 'archived')
+      .limit(2000)
+      .then(
+        (r) => r,
+        () => ({ data: null, error: { code: '42P01' } })
+      ),
+  ]);
+
+  if (examsRes.error) throw examsRes.error;
+  if (wrongRes.error) throw wrongRes.error;
+  if (weakRes.error) throw weakRes.error;
+
+  const subjects =
+    !profileRes.error && profileRes.data?.subjects_json
+      ? sanitizeSubjectConfigs(profileRes.data.subjects_json)
+      : getDefaultSubjectConfigs();
+
+  const examsMap = new Map<string, { subject: string; units: string; created_at: string }>();
+  const examIds: string[] = [];
+  for (const ex of examsRes.data || []) {
+    examsMap.set(ex.id, {
+      subject: String(ex.subject || ''),
+      units: String(ex.units || ''),
+      created_at: String(ex.created_at || ''),
+    });
+    examIds.push(ex.id);
+  }
+
+  let questionsRows: SyllabusQuestionRowInput[] = [];
+  if (examIds.length > 0) {
+    const rawQuestions = await fetchPaginatedRows<{
+      id: string;
+      exam_id: string;
+      knowledge_point?: string | null;
+      created_at?: string | null;
+    }>(
+      async (from, to) => {
+        const res = await admin
+          .from('questions')
+          .select('id, exam_id, knowledge_point, created_at')
+          .in('exam_id', examIds)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: true })
+          .range(from, to);
+        return { data: res.data, error: res.error };
+      },
+      { maxPages: 3 }
+    );
+
+    questionsRows = rawQuestions.map((q) => {
+      const ex = examsMap.get(q.exam_id);
+      return {
+        id: q.id,
+        subject: ex?.subject || '',
+        exam_units: ex?.units || '',
+        knowledge_point: q.knowledge_point || '',
+        created_at: q.created_at || ex?.created_at || null,
+      };
+    });
+  }
+
+  const wrongRows: SyllabusWrongQuestionRowInput[] = (wrongRes.data || []).map((w) => {
+    const qObj = Array.isArray(w.questions) ? w.questions[0] : w.questions;
+    return {
+      id: w.id,
+      subject: String(w.subject || ''),
+      unit_tag: w.unit_tag || '',
+      knowledge_point: (qObj as { knowledge_point?: string } | null)?.knowledge_point || '',
+      mastery_status: w.mastery_status || '',
+      created_at: w.created_at || null,
+    };
+  });
+
+  const weakRows: SyllabusWeakPointRowInput[] = (weakRes.data || []).map((wp) => ({
+    id: wp.id,
+    subject: String(wp.subject || ''),
+    sub_module: wp.sub_module || '',
+    knowledge_point: String(wp.knowledge_point || ''),
+    hit_count: wp.hit_count ?? 1,
+    mastery_score: Number(wp.mastery_score ?? 0),
+    last_reviewed_at: wp.last_reviewed_at || null,
+  }));
+
+  const cardRows: SyllabusCardRowInput[] =
+    !cardsRes.error && Array.isArray(cardsRes.data)
+      ? (cardsRes.data as SyllabusCardRowInput[])
+      : [];
+
+  return computeSyllabusHeatmap({
+    today,
+    subjects,
+    questions: questionsRows,
+    wrongQuestions: wrongRows,
+    weakPoints: weakRows,
+    knowledgeCards: cardRows,
+  });
+}
+
+/**
+ * GAP-10：安全持久化学习报告到 public.study_reports（写失败或未建表时静默降级，绝不影响主流程）。
+ */
+export async function safePersistStudyReport(
+  userId: string,
+  input: StudyReportInsertInput
+): Promise<string | null> {
+  try {
+    const admin = getAdminSupabase();
+    const { data, error } = await admin
+      .from('study_reports')
+      .insert({
+        user_id: userId,
+        report_type: input.report_type,
+        period_start: input.period_start,
+        period_end: input.period_end,
+        title: input.title,
+        snapshot_json: input.snapshot_json,
+        report_json: input.report_json,
+      })
+      .select('id')
+      .single();
+
+    if (error) {
+      const code = (error as { code?: string }).code || '';
+      const msg = (error.message || '').toLowerCase();
+      if (
+        code !== '42P01' &&
+        code !== 'PGRST205' &&
+        !msg.includes('study_reports') &&
+        !msg.includes('does not exist')
+      ) {
+        console.warn('[safePersistStudyReport] non-blocking warning:', error.message);
+      }
+      return null;
+    }
+
+    return data?.id ? String(data.id) : null;
+  } catch (err) {
+    console.warn(
+      '[safePersistStudyReport] ignored error:',
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
 }

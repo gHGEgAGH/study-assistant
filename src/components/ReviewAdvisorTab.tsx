@@ -69,6 +69,11 @@ interface ReviewAdvisorTabProps {
   onDeleteTargetedReview: (id: string) => Promise<void>;
   onVerificationSuccess: () => Promise<void>;
   onNotify?: (type: 'success' | 'error', message: string) => void;
+  prefillRequest?: {
+    subject: Subject;
+    problemText: string;
+    seq: number;
+  } | null;
 }
 
 const ADVISOR_DRAFT_KEY = 'day_in_day_out_advisor_draft_v1';
@@ -269,6 +274,7 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   onDeleteTargetedReview,
   onVerificationSuccess,
   onNotify,
+  prefillRequest,
 }) => {
   const enabledSubjectNames = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -308,6 +314,22 @@ export const ReviewAdvisorTab: React.FC<ReviewAdvisorTabProps> = ({
   const [lastRawImageFile, setLastRawImageFile] = useState<File | null>(null);
   const [compressingImage, setCompressingImage] = useState(false);
   const [localFormError, setLocalFormError] = useState('');
+  const lastPrefillSeqRef = useRef<number>(0);
+
+  // GAP-06：从历年真题库划选「送剖析」预填科目与题干
+  useEffect(() => {
+    if (!prefillRequest || prefillRequest.seq === lastPrefillSeqRef.current) return;
+    lastPrefillSeqRef.current = prefillRequest.seq;
+    const targetSubject = enabledSubjectNames.includes(prefillRequest.subject)
+      ? prefillRequest.subject
+      : enabledSubjectNames[0] || prefillRequest.subject;
+    setSubject(targetSubject);
+    setProblemText(prefillRequest.problemText || '');
+    setLocalFormError('');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [prefillRequest, enabledSubjectNames]);
   const [highlightResult, setHighlightResult] = useState(false);
   const [draftSavedAt, setDraftSavedAt] = useState<number | null>(
     initialDraft.current.updatedAt || null

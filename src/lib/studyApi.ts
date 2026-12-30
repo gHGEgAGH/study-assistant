@@ -9,6 +9,8 @@ import type {
   ExamSubmissionRecord,
   GoalGapEvaluationResponse,
   OverdueStudyTaskItem,
+  PastExamPaperRecord,
+  PastExamPracticeLog,
   ProviderChoice,
   ReviewAttemptOutcome,
   ReviewAttemptRecord,
@@ -24,12 +26,15 @@ import type {
   StudyPlanSource,
   StudyPlanStatus,
   StudyQualityAiReportResponse,
+  StudyReportRecord,
+  StudyReportType,
   StudySessionActivityType,
   StudySessionRecord,
   StudySessionTransitionAction,
   StudyTaskRecord,
   StudyTaskStatus,
   StudyTaskType,
+  SyllabusHeatmapResponse,
   VerifyReviewAnswerResponse,
 } from '../types';
 
@@ -614,4 +619,92 @@ export async function saveExamSubmission(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+// GAP-08：拉取分科考纲模块热力矩阵
+export async function fetchSyllabusHeatmap(
+  token: string
+): Promise<SyllabusHeatmapResponse> {
+  return apiFetch<SyllabusHeatmapResponse>('/api/study/syllabus-heatmap', token);
+}
+
+// GAP-10：读取历史持久化学习报告（学习质量周报 / 目标差距评估）
+export async function fetchStudyReports(
+  token: string,
+  params?: {
+    type?: StudyReportType;
+    limit?: number;
+  }
+): Promise<{ reports: StudyReportRecord[]; tableMissing?: boolean }> {
+  const qs = new URLSearchParams();
+  if (params?.type) qs.set('type', params.type);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return apiFetch<{ reports: StudyReportRecord[]; tableMissing?: boolean }>(
+    `/api/study/reports${query ? `?${query}` : ''}`,
+    token
+  );
+}
+
+// GAP-10：删除单条持久化学习报告
+export async function deleteStudyReport(
+  token: string,
+  id: string
+): Promise<{ ok: boolean; id: string }> {
+  return apiFetch<{ ok: boolean; id: string }>(
+    `/api/study/reports/${encodeURIComponent(id)}`,
+    token,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+// GAP-06：为历年真题追加一刷/二刷/三刷打卡日志
+export async function addPastExamPracticeLog(
+  token: string,
+  paperId: string,
+  payload: {
+    round: 1 | 2 | 3;
+    date?: string;
+    score: number;
+    max_score: number;
+    duration_minutes: number;
+    note?: string;
+    syncToSubmission?: boolean;
+  }
+): Promise<{
+  paper: PastExamPaperRecord;
+  log: PastExamPracticeLog;
+  practiceLogs: PastExamPracticeLog[];
+  submissionSynced?: boolean;
+  submissionId?: string | null;
+}> {
+  return apiFetch(
+    `/api/past-exams/${encodeURIComponent(paperId)}/practice-logs`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+// GAP-06：删除历年真题单条打卡日志
+export async function deletePastExamPracticeLog(
+  token: string,
+  paperId: string,
+  logId: string
+): Promise<{
+  ok: boolean;
+  paper: PastExamPaperRecord;
+  practiceLogs: PastExamPracticeLog[];
+}> {
+  return apiFetch(
+    `/api/past-exams/${encodeURIComponent(paperId)}/practice-logs/${encodeURIComponent(logId)}`,
+    token,
+    {
+      method: 'DELETE',
+    }
+  );
 }

@@ -7,6 +7,7 @@ import {
   CalendarPlus,
   CheckCircle2,
   Flame,
+  History,
   Layers,
   Loader2,
   RefreshCw,
@@ -19,6 +20,7 @@ import {
   fetchExamSubmissions,
   fetchStudyAnalytics,
   fetchStudyGoalConfig,
+  fetchSyllabusHeatmap,
   generateStudyQualityAiReport,
   saveStudyPlan,
 } from '../lib/studyApi';
@@ -34,7 +36,11 @@ import {
   StudyAnalyticsResponse,
   StudyQualityAiReportResponse,
   SubjectConfig,
+  SyllabusHeatmapResponse,
 } from '../types';
+import { StudyStreakHeatmapCard } from './StudyStreakHeatmapCard';
+import { SyllabusHeatmapSection } from './SyllabusHeatmapSection';
+import { StudyReportsHistoryDrawer } from './StudyReportsHistoryDrawer';
 
 interface StudyAnalyticsTabProps {
   token: string;
@@ -46,6 +52,7 @@ interface StudyAnalyticsTabProps {
   onGoToAdvisor?: () => void;
   onGoToKnowledgeReview?: () => void;
   onGoToKnowledgeDeckLeech?: () => void;
+  onPracticeSyllabusModule?: (subject: string, subModule: string) => void;
   onNotify?: (type: 'success' | 'error', message: string) => void;
   onSchemaMissing?: () => void;
   externalGoalVersion?: number;
@@ -124,6 +131,7 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
   onGoToAdvisor,
   onGoToKnowledgeReview,
   onGoToKnowledgeDeckLeech,
+  onPracticeSyllabusModule,
   onNotify,
   onSchemaMissing,
   externalGoalVersion = 0,
@@ -151,6 +159,15 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
   const [submissionsError, setSubmissionsError] = useState('');
   const [selectedSubmissionSubject, setSelectedSubmissionSubject] = useState<string>('all');
   const [activeSubmissionId, setActiveSubmissionId] = useState<string | null>(null);
+
+  // GAP-08：考纲模块热力矩阵状态
+  const [syllabusHeatmap, setSyllabusHeatmap] = useState<SyllabusHeatmapResponse | null>(null);
+  const [syllabusLoading, setSyllabusLoading] = useState(true);
+  const [syllabusError, setSyllabusError] = useState('');
+
+  // GAP-10：历史报告抽屉状态
+  const [reportsDrawerOpen, setReportsDrawerOpen] = useState(false);
+  const [reportsRefreshSeq, setReportsRefreshSeq] = useState(0);
 
   const checkSchemaError = useCallback(
     (err: unknown): boolean => {
@@ -207,6 +224,25 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
     void loadSubmissions();
   }, [loadSubmissions]);
 
+  // 拉取 GAP-08 考纲模块热力矩阵
+  const loadSyllabusHeatmap = useCallback(async () => {
+    if (!token) return;
+    setSyllabusLoading(true);
+    setSyllabusError('');
+    try {
+      const res = await fetchSyllabusHeatmap(token);
+      setSyllabusHeatmap(res);
+    } catch (err) {
+      setSyllabusError(err instanceof Error ? err.message : '加载考纲模块热力矩阵失败');
+    } finally {
+      setSyllabusLoading(false);
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void loadSyllabusHeatmap();
+  }, [loadSyllabusHeatmap, externalGoalVersion]);
+
   const handleGenerateAiReport = async () => {
     setGeneratingReport(true);
     setAdoptedPlanDate(null);
@@ -219,10 +255,11 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
       });
       setAiReportRes(res);
       setAnalytics(res.analytics);
+      setReportsRefreshSeq((n) => n + 1);
       onNotify?.(
         'success',
         res.sufficient_data
-          ? '已基于真实学习记录生成质量分析报告'
+          ? '已基于真实学习记录生成质量分析报告并自动归档'
           : '当前部分记录数据不足，已按实事求是原则返回诊断说明'
       );
     } catch (err) {
@@ -945,12 +982,24 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
             onClick={() => {
               void loadData();
               void loadSubmissions();
+              void loadSyllabusHeatmap();
             }}
-            disabled={loading || submissionsLoading}
+            disabled={loading || submissionsLoading || syllabusLoading}
             className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-secondary)] inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading || submissionsLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${loading || submissionsLoading || syllabusLoading ? 'animate-spin' : ''}`}
+            />
             刷新
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setReportsDrawerOpen(true)}
+            className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <History className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+            历史报告
           </button>
 
           <select
@@ -1036,11 +1085,32 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
               )}
             </div>
           </section>
+          {analytics && (
+            <StudyStreakHeatmapCard
+              streakDays={analytics.streakDays ?? 0}
+              longestStreakDays={analytics.longestStreakDays ?? 0}
+              heatmap180d={analytics.heatmap180d || []}
+            />
+          )}
+          <SyllabusHeatmapSection
+            heatmap={syllabusHeatmap}
+            loading={syllabusLoading}
+            error={syllabusError}
+            onRefresh={() => void loadSyllabusHeatmap()}
+            onPracticeModule={onPracticeSyllabusModule}
+          />
           {srsLongTermMemorySection}
           {examScoreCurveSection}
         </>
       ) : (
         <>
+          {/* GAP-10: 顶部连续打卡徽章 + 纯 SVG 180 天热力图 */}
+          <StudyStreakHeatmapCard
+            streakDays={analytics.streakDays ?? 0}
+            longestStreakDays={analytics.longestStreakDays ?? 0}
+            heatmap180d={analytics.heatmap180d || []}
+          />
+
           {/* 4-Column KPI Strip */}
           <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="academic-card rounded-2xl p-4 space-y-1.5">
@@ -1349,6 +1419,15 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
             </div>
           </section>
 
+          {/* GAP-08: 分科考纲模块热力矩阵 */}
+          <SyllabusHeatmapSection
+            heatmap={syllabusHeatmap}
+            loading={syllabusLoading}
+            error={syllabusError}
+            onRefresh={() => void loadSyllabusHeatmap()}
+            onPracticeModule={onPracticeSyllabusModule}
+          />
+
           {/* 知识点长期记忆（SRS）面板 */}
           {srsLongTermMemorySection}
 
@@ -1584,19 +1663,29 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={() => void handleGenerateAiReport()}
-                disabled={generatingReport}
-                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
-              >
-                {generatingReport ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="w-3.5 h-3.5" />
-                )}
-                {aiReportRes ? '重新生成报告' : '生成 AI 学习质量报告'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setReportsDrawerOpen(true)}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <History className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                  历史报告
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateAiReport()}
+                  disabled={generatingReport}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
+                >
+                  {generatingReport ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  {aiReportRes ? '重新生成报告' : '生成 AI 学习质量报告'}
+                </button>
+              </div>
             </div>
 
             {!aiReportRes ? (
@@ -1762,6 +1851,14 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
           </section>
         </>
       )}
+
+      <StudyReportsHistoryDrawer
+        open={reportsDrawerOpen}
+        token={token}
+        refreshSeq={reportsRefreshSeq}
+        onClose={() => setReportsDrawerOpen(false)}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

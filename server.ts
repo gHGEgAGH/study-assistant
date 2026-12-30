@@ -48,6 +48,10 @@ import {
 import { registerSrsRoutes } from './server/srsRoutes.ts';
 import { registerSheetGraderRoutes } from './server/sheetGraderRoutes.ts';
 import { registerProfileRoutes } from './server/profileRoutes.ts';
+import {
+  removePracticeLogById,
+  validateAndAppendPracticeLog,
+} from './server/batch5Helpers.ts';
 import { getChinaTodayDate } from './server/reviewScheduler.ts';
 
 function resolveServerPort(): number {
@@ -5193,6 +5197,180 @@ ${params.thoughtProcess}
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : '删除历年真题失败' });
+    }
+  });
+
+  // GAP-06：追加历年真题刷题打卡记录（一刷/二刷/三刷）并可选同步写入成绩单
+  app.post('/api/past-exams/:id/practice-logs', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!UUID_REGEX.test(id)) {
+        res.status(400).json({ error: '无效的真题记录 ID。' });
+        return;
+      }
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+      const { data: paper, error: fetchErr } = await admin
+        .from('past_exam_papers')
+        .select('*')
+        .eq('id', id)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (fetchErr) throw new Error(fetchErr.message);
+      if (!paper) {
+        res.status(404).json({ error: '未找到对应的历年真题记录或无权操作。' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = validateAndAppendPracticeLog(
+        (paper as { practice_logs_json?: unknown }).practice_logs_json,
+        body,
+        getChinaTodayDate()
+      );
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+
+      const { data: updatedPaper, error: updErr } = await admin
+        .from('past_exam_papers')
+        .update({ practice_logs_json: result.nextLogs })
+        .eq('id', id)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+
+      if (updErr) {
+        const lower = (updErr.message || '').toLowerCase();
+        if (lower.includes('practice_logs_json') || (updErr as { code?: string }).code === '42703') {
+          res.status(503).json({
+            error:
+              '数据库尚未执行 Batch 5 增量迁移（past_exam_papers.practice_logs_json 列缺失），请先在 Supabase SQL Editor 执行 20261230_batch5_past_exam_logs_and_reports.sql。',
+          });
+          return;
+        }
+        throw new Error(updErr.message);
+      }
+
+      // 可选同步写入 exam_submissions 成绩单（失败不阻断打卡主流程）
+      let submissionSynced = false;
+      let submissionId: string | null = null;
+      if (body.syncToSubmission) {
+        try {
+          const roundLabel =
+            result.entry.round === 1 ? '一刷' : result.entry.round === 2 ? '二刷' : '三刷';
+          const accuracyPct =
+            result.entry.max_score > 0
+              ? Math.round((result.entry.score / result.entry.max_score) * 10000) / 100
+              : 0;
+          const passed = accuracyPct >= 60;
+          const { data: subRow, error: subErr } = await admin
+            .from('exam_submissions')
+            .insert({
+              user_id: userId,
+              exam_id: null,
+              subject: paper.subject,
+              source: 'manual',
+              total_questions: 1,
+              correct_count: passed ? 1 : 0,
+              total_score: result.entry.score,
+              max_score: result.entry.max_score,
+              accuracy_pct: accuracyPct,
+              duration_seconds: Math.max(0, result.entry.duration_minutes * 60),
+              per_question_json: [
+                {
+                  index: 1,
+                  score: result.entry.score,
+                  maxScore: result.entry.max_score,
+                  isCorrect: passed,
+                  knowledgePoint: `${paper.exam_year}年${paper.subject}真题 · ${roundLabel}`,
+                },
+              ],
+            })
+            .select('id')
+            .single();
+          if (!subErr && subRow?.id) {
+            submissionSynced = true;
+            submissionId = String(subRow.id);
+          }
+        } catch (syncErr) {
+          console.warn(
+            '[past-exams/practice-logs] optional exam_submissions sync skipped:',
+            syncErr instanceof Error ? syncErr.message : String(syncErr)
+          );
+        }
+      }
+
+      res.status(201).json({
+        paper: updatedPaper,
+        log: result.entry,
+        practiceLogs: result.nextLogs,
+        submissionSynced,
+        submissionId,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存真题刷题记录失败' });
+    }
+  });
+
+  // GAP-06：删除历年真题单条刷题打卡记录
+  app.delete('/api/past-exams/:id/practice-logs/:logId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const logId = String(req.params.logId || '').trim();
+      if (!UUID_REGEX.test(id) || !logId) {
+        res.status(400).json({ error: '无效的真题 ID 或打卡记录 ID。' });
+        return;
+      }
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+      const { data: paper, error: fetchErr } = await admin
+        .from('past_exam_papers')
+        .select('*')
+        .eq('id', id)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (fetchErr) throw new Error(fetchErr.message);
+      if (!paper) {
+        res.status(404).json({ error: '未找到对应的历年真题记录或无权操作。' });
+        return;
+      }
+
+      const { found, nextLogs } = removePracticeLogById(
+        (paper as { practice_logs_json?: unknown }).practice_logs_json,
+        logId
+      );
+      if (!found) {
+        res.status(404).json({ error: '未找到指定的打卡记录。' });
+        return;
+      }
+
+      const { data: updatedPaper, error: updErr } = await admin
+        .from('past_exam_papers')
+        .update({ practice_logs_json: nextLogs })
+        .eq('id', id)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+
+      if (updErr) {
+        const lower = (updErr.message || '').toLowerCase();
+        if (lower.includes('practice_logs_json') || (updErr as { code?: string }).code === '42703') {
+          res.status(503).json({
+            error:
+              '数据库尚未执行 Batch 5 增量迁移（past_exam_papers.practice_logs_json 列缺失），请先在 Supabase SQL Editor 执行 20261230_batch5_past_exam_logs_and_reports.sql。',
+          });
+          return;
+        }
+        throw new Error(updErr.message);
+      }
+
+      res.json({ ok: true, paper: updatedPaper, practiceLogs: nextLogs });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '删除真题打卡记录失败' });
     }
   });
 

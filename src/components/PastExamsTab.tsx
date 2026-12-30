@@ -1,33 +1,44 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BookMarked,
   BookOpen,
+  BrainCircuit,
   Calendar,
   Camera,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
+  Clock,
   FileStack,
   FileText,
   FileUp,
   Layers,
   Loader2,
+  Pause,
+  Play,
   Plus,
   ScrollText,
   Search,
   Sparkles,
+  Square,
   Tag,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   PastExamPaperRecord,
+  PastExamPracticeLog,
   ProviderChoice,
   PublicConfig,
   Subject,
   SubjectConfig,
 } from '../types';
 import { apiFetch } from '../lib/api';
+import { addPastExamPracticeLog, deletePastExamPracticeLog } from '../lib/studyApi';
+import type { useStudySession } from '../hooks/useStudySession';
 import { extractDocumentInBrowser } from '../lib/docParser';
 import { compressImageToBase64 } from '../lib/imageUtils';
 import {
@@ -42,16 +53,59 @@ interface PastExamsTabProps {
   token: string;
   config: PublicConfig;
   subjects: SubjectConfig[];
+  studySession?: ReturnType<typeof useStudySession>;
   onGoToExamTab?: () => void;
+  onSendToAdvisor?: (payload: { subject: Subject; problemText: string }) => void;
+  onWrongQuestionAdded?: () => Promise<void>;
+  onNotify?: (type: 'success' | 'error', message: string) => void;
 }
 
 const RECENT_YEARS = Array.from({ length: 22 }, (_, idx) => 2026 - idx);
+
+const ROUND_LABELS: Record<1 | 2 | 3, string> = {
+  1: '一刷',
+  2: '二刷',
+  3: '三刷',
+};
+
+function getTodayIsoLocal(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getDefaultMaxScoreForSubject(subj: string): number {
+  if (/英语|政治/.test(subj)) return 100;
+  return 150;
+}
+
+function formatTimerClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+function getPaperPracticeLogs(paper: PastExamPaperRecord | null): PastExamPracticeLog[] {
+  if (!paper || !Array.isArray(paper.practice_logs_json)) return [];
+  return paper.practice_logs_json;
+}
 
 export const PastExamsTab: React.FC<PastExamsTabProps> = ({
   token,
   config,
   subjects,
+  studySession,
   onGoToExamTab,
+  onSendToAdvisor,
+  onWrongQuestionAdded,
+  onNotify,
 }) => {
   const enabledSubjectNames = useMemo(() => {
     const active = subjects.filter((s) => s.enabled);
@@ -111,6 +165,32 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // GAP-06：刷题打卡弹窗状态
+  const [logModalOpen, setLogModalOpen] = useState(false);
+  const [logRound, setLogRound] = useState<1 | 2 | 3>(1);
+  const [logDate, setLogDate] = useState<string>(() => getTodayIsoLocal());
+  const [logScore, setLogScore] = useState<string>('');
+  const [logMaxScore, setLogMaxScore] = useState<string>('150');
+  const [logDuration, setLogDuration] = useState<string>('180');
+  const [logNote, setLogNote] = useState<string>('');
+  const [logSyncSubmission, setLogSyncSubmission] = useState<boolean>(true);
+  const [savingLog, setSavingLog] = useState<boolean>(false);
+  const [deletingLogId, setDeletingLogId] = useState<string | null>(null);
+
+  // GAP-06：阅读区划选文字浮动工具栏与收入错题本弹窗状态
+  const readerAreaRef = useRef<HTMLDivElement>(null);
+  const [selectionPopup, setSelectionPopup] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [wrongModalOpen, setWrongModalOpen] = useState(false);
+  const [wrongStemDraft, setWrongStemDraft] = useState('');
+  const [wrongKnowledgePoint, setWrongKnowledgePoint] = useState('');
+  const [wrongErrorReason, setWrongErrorReason] = useState('概念理解偏差');
+  const [wrongThoughtDraft, setWrongThoughtDraft] = useState('');
+  const [savingWrong, setSavingWrong] = useState(false);
+
   const fetchPapers = useCallback(async () => {
     if (!token) return;
     setLoading(true);
@@ -150,6 +230,249 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
     () => papers.find((p) => p.id === activePaperId) || papers[0] || null,
     [papers, activePaperId]
   );
+
+  const activePaperLogs = useMemo(() => getPaperPracticeLogs(activePaper), [activePaper]);
+
+  useEffect(() => {
+    setSelectionPopup(null);
+  }, [activePaper?.id, readerTab]);
+
+  // GAP-06：监听阅读区划选文字并定位浮动操作条
+  const handleReaderSelection = useCallback(() => {
+    const container = readerAreaRef.current;
+    if (!container || typeof window === 'undefined') return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelectionPopup(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (text.length < 4) {
+      setSelectionPopup(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (!container.contains(range.commonAncestorContainer)) {
+      setSelectionPopup(null);
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setSelectionPopup(null);
+      return;
+    }
+    const clampedLeft = Math.min(
+      window.innerWidth - 130,
+      Math.max(130, rect.left + rect.width / 2)
+    );
+    const preferredTop = rect.top > 72 ? rect.top - 48 : rect.bottom + 10;
+    setSelectionPopup({
+      text: text.slice(0, 4000),
+      top: Math.max(12, Math.min(window.innerHeight - 60, preferredTop)),
+      left: clampedLeft,
+    });
+  }, []);
+
+  const openPracticeLogModal = useCallback(
+    (prefillDurationMin?: number) => {
+      if (!activePaper) return;
+      const existingLogs = getPaperPracticeLogs(activePaper);
+      const maxRound = existingLogs.reduce((m, l) => Math.max(m, l.round), 0);
+      const nextRound: 1 | 2 | 3 = maxRound >= 3 ? 3 : maxRound === 2 ? 3 : maxRound === 1 ? 2 : 1;
+      const activeMockMin =
+        studySession?.session?.activity_type === 'mock_exam' && studySession.elapsedSeconds > 0
+          ? Math.max(1, Math.round(studySession.elapsedSeconds / 60))
+          : undefined;
+      setLogRound(nextRound);
+      setLogDate(getTodayIsoLocal());
+      setLogScore('');
+      setLogMaxScore(String(getDefaultMaxScoreForSubject(activePaper.subject)));
+      setLogDuration(String(prefillDurationMin ?? activeMockMin ?? 180));
+      setLogNote('');
+      setLogSyncSubmission(true);
+      setLogModalOpen(true);
+    },
+    [activePaper, studySession]
+  );
+
+  const handleStart180MockExam = async () => {
+    if (!activePaper) return;
+    if (!studySession) {
+      setErrorMsg('当前未启用学习中心计时服务，请先检查学习中心数据表状态。');
+      return;
+    }
+    if (studySession.session) {
+      onNotify?.(
+        'error',
+        `当前已有进行中的计时任务（${studySession.session.subject}），请先暂停或完成后再开启真题模考。`
+      );
+      return;
+    }
+    studySession.updateTimerPrefs({
+      mode: 'countdown',
+      countdownMinutes: 180,
+      countdownSeconds: 0,
+    });
+    const res = await studySession.startSession({
+      subject: activePaper.subject,
+      activity_type: 'mock_exam',
+      title: `${activePaper.exam_year}年${activePaper.subject}真题模考`,
+    });
+    if (res.ok) {
+      const msg = `已启动「${activePaper.exam_year}年${activePaper.subject}」180 分钟全真模考倒计时！`;
+      setNoticeMsg(msg);
+      onNotify?.('success', msg);
+    } else if (res.error) {
+      setErrorMsg(res.error);
+    }
+  };
+
+  const handleFinishMockAndRecord = async () => {
+    if (!studySession?.session) return;
+    const elapsedMin = Math.max(1, Math.round(studySession.elapsedSeconds / 60));
+    const res = await studySession.completeSession({
+      focus_score: 4,
+      note: activePaper
+        ? `${activePaper.exam_year}年${activePaper.subject}真题模考完成`
+        : '历年真题模考完成',
+    });
+    if (res.ok) {
+      onNotify?.('success', `本次真题模考已计入今日学习时长（${elapsedMin} 分钟），请录入本轮成绩`);
+      openPracticeLogModal(elapsedMin);
+    } else if (res.error) {
+      setErrorMsg(res.error);
+    }
+  };
+
+  const handleSubmitPracticeLog = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePaper) return;
+    const scoreNum = Number(logScore);
+    const maxScoreNum = Number(logMaxScore);
+    const durationNum = Math.round(Number(logDuration));
+    if (!Number.isFinite(maxScoreNum) || maxScoreNum <= 0 || maxScoreNum > 500) {
+      setErrorMsg('请输入有效的满分分值（1~500）。');
+      return;
+    }
+    if (!Number.isFinite(scoreNum) || scoreNum < 0 || scoreNum > maxScoreNum) {
+      setErrorMsg(`请输入有效的本轮得分（0~${maxScoreNum}）。`);
+      return;
+    }
+    if (!Number.isFinite(durationNum) || durationNum < 0 || durationNum > 600) {
+      setErrorMsg('请输入有效的做题用时（0~600 分钟）。');
+      return;
+    }
+
+    setSavingLog(true);
+    setErrorMsg('');
+    try {
+      const res = await addPastExamPracticeLog(token, activePaper.id, {
+        round: logRound,
+        date: logDate || getTodayIsoLocal(),
+        score: scoreNum,
+        max_score: maxScoreNum,
+        duration_minutes: durationNum,
+        note: logNote.trim(),
+        syncToSubmission: logSyncSubmission,
+      });
+      setPapers((prev) =>
+        prev.map((p) =>
+          p.id === activePaper.id
+            ? { ...p, ...(res.paper || {}), practice_logs_json: res.practiceLogs }
+            : p
+        )
+      );
+      setLogModalOpen(false);
+      const msg = `已记录「${activePaper.exam_year}年 ${ROUND_LABELS[logRound]} ${res.log.score}/${res.log.max_score} 分」${
+        res.submissionSynced ? '并同步至分科成绩曲线' : ''
+      }`;
+      setNoticeMsg(msg);
+      onNotify?.('success', msg);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '保存刷题打卡失败');
+    } finally {
+      setSavingLog(false);
+    }
+  };
+
+  const handleDeletePracticeLog = async (paperId: string, logId: string) => {
+    setDeletingLogId(logId);
+    setErrorMsg('');
+    try {
+      const res = await deletePastExamPracticeLog(token, paperId, logId);
+      setPapers((prev) =>
+        prev.map((p) =>
+          p.id === paperId
+            ? { ...p, ...(res.paper || {}), practice_logs_json: res.practiceLogs }
+            : p
+        )
+      );
+      onNotify?.('success', '已删除该条刷题打卡记录');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '删除刷题打卡失败');
+    } finally {
+      setDeletingLogId(null);
+    }
+  };
+
+  const handleSendSelectionToAdvisor = (text: string) => {
+    if (!activePaper || !text.trim()) return;
+    setSelectionPopup(null);
+    window.getSelection()?.removeAllRanges();
+    const prefixed = `【来源：${activePaper.exam_year}年${activePaper.subject}真题】\n${text.trim()}`;
+    onSendToAdvisor?.({ subject: activePaper.subject, problemText: prefixed });
+  };
+
+  const openWrongBookModalWithText = (text: string) => {
+    setSelectionPopup(null);
+    window.getSelection()?.removeAllRanges();
+    setWrongStemDraft(text.trim());
+    setWrongKnowledgePoint('');
+    setWrongErrorReason('概念理解偏差');
+    setWrongThoughtDraft('');
+    setWrongModalOpen(true);
+  };
+
+  const handleSaveManualWrongFromPastExam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePaper) return;
+    const stem = wrongStemDraft.trim();
+    if (stem.length < 4) {
+      setErrorMsg('请输入或划选至少 4 个字符的真题题干内容。');
+      return;
+    }
+    setSavingWrong(true);
+    setErrorMsg('');
+    try {
+      await apiFetch('/api/wrong-questions/manual', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          subject: activePaper.subject,
+          unitTag: `${activePaper.exam_year}年真题`,
+          knowledgePoint: wrongKnowledgePoint.trim() || `${activePaper.exam_year}年真题精选`,
+          qType: '真题摘录',
+          stem,
+          errorReason: wrongErrorReason.trim() || '真题错题',
+          thoughtProcess: wrongThoughtDraft.trim(),
+          providerChoice,
+        }),
+      });
+      setWrongModalOpen(false);
+      await onWrongQuestionAdded?.();
+      const msg = `已将「${activePaper.exam_year}年${activePaper.subject}真题」片段收入错题本并加入复习调度！`;
+      setNoticeMsg(msg);
+      onNotify?.('success', msg);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '收入错题本失败');
+    } finally {
+      setSavingWrong(false);
+    }
+  };
+
+  const activeMockSessionForThisPaper = useMemo(() => {
+    if (!studySession?.session || !activePaper) return false;
+    return studySession.session.activity_type === 'mock_exam';
+  }, [studySession?.session, activePaper]);
 
   // Compendium multi-file parse & auto-split
   const handleCompendiumFiles = async (fileList: FileList | File[]) => {
@@ -1215,6 +1538,8 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
             <div className="space-y-2 max-h-[640px] overflow-y-auto pr-1">
               {papers.map((paper) => {
                 const isSelected = activePaper?.id === paper.id;
+                const logs = getPaperPracticeLogs(paper);
+                const latestLog = logs.length > 0 ? logs[logs.length - 1] : null;
                 return (
                   <div
                     key={paper.id}
@@ -1229,14 +1554,26 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-white font-mono text-[11px] font-semibold">
-                            {paper.exam_year}
-                          </span>
-                          <span className="text-[11px] text-[var(--text-muted)] font-mono">
-                            {paper.char_count.toLocaleString()} 字
-                          </span>
+                      <div className="min-w-0 space-y-1 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-2">
+                            <span className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-white font-mono text-[11px] font-semibold">
+                              {paper.exam_year}
+                            </span>
+                            <span className="text-[11px] text-[var(--text-muted)] font-mono">
+                              {paper.char_count.toLocaleString()} 字
+                            </span>
+                          </div>
+                          {latestLog ? (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold tabular-nums whitespace-nowrap">
+                              {ROUND_LABELS[latestLog.round]} {latestLog.score} 分
+                              {logs.length > 1 ? ` · 共${logs.length}刷` : ''}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[10px] text-[var(--text-muted)] whitespace-nowrap">
+                              未刷
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs font-semibold text-[var(--text-primary)] line-clamp-2">
                           {paper.title}
@@ -1354,7 +1691,134 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
                 </div>
               </div>
 
+              {/* GAP-06：真题模考计时 + 记录本轮成绩 + 划选转错题提示条 */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+                <div className="flex flex-wrap items-center gap-2">
+                  {activeMockSessionForThisPaper && studySession?.session ? (
+                    <div className="inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/12 border border-emerald-500/35 text-xs">
+                      <Clock className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-300" />
+                      <span className="font-mono font-semibold tabular-nums text-emerald-800 dark:text-emerald-200">
+                        {studySession.remainingSeconds !== null
+                          ? `剩 ${formatTimerClock(studySession.remainingSeconds)}`
+                          : `已用 ${formatTimerClock(studySession.elapsedSeconds)}`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={Boolean(studySession.actionBusy)}
+                        onClick={() =>
+                          void (studySession.session?.status === 'running'
+                            ? studySession.pauseSession()
+                            : studySession.resumeSession())
+                        }
+                        className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1"
+                      >
+                        {studySession.session.status === 'running' ? (
+                          <>
+                            <Pause className="w-3 h-3" /> 暂停
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3 h-3" /> 继续
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(studySession.actionBusy)}
+                        onClick={() => void handleFinishMockAndRecord()}
+                        className="px-2.5 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                      >
+                        <Square className="w-2.5 h-2.5" /> 交卷记分
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={Boolean(studySession?.actionBusy)}
+                      onClick={() => void handleStart180MockExam()}
+                      className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-60"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      开始 180 分钟真题模考
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => openPracticeLogModal()}
+                    className="min-h-[36px] px-3.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <ClipboardCheck className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                    记录本轮成绩
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => openWrongBookModalWithText('')}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <BookMarked className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                    摘录入错题
+                  </button>
+                </div>
+
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  提示：在下方正文划选任意题目段落，即可弹出「送剖析 / 收入错题本」
+                </span>
+              </div>
+
+              {/* 历史刷题打卡记录条 */}
+              {activePaperLogs.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    本套真题刷题打卡记录（共 {activePaperLogs.length} 次）
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {activePaperLogs.map((log) => (
+                      <div
+                        key={log.id}
+                        className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/8 text-xs tabular-nums"
+                      >
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-semibold">
+                          {ROUND_LABELS[log.round]}
+                        </span>
+                        <span className="font-semibold text-[var(--text-primary)]">
+                          {log.score}/{log.max_score} 分
+                        </span>
+                        <span className="text-[var(--text-muted)] text-[11px]">
+                          {log.duration_minutes}m · {log.date}
+                        </span>
+                        {log.note && (
+                          <span
+                            className="text-[11px] text-[var(--text-secondary)] max-w-[160px] truncate"
+                            title={log.note}
+                          >
+                            · {log.note}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={deletingLogId === log.id}
+                          onClick={() => void handleDeletePracticeLog(activePaper.id, log.id)}
+                          aria-label="删除此轮打卡记录"
+                          className="p-0.5 text-[var(--text-muted)] hover:text-rose-500"
+                        >
+                          {deletingLogId === log.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <X className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div
+                ref={readerAreaRef}
+                onMouseUp={handleReaderSelection}
+                onTouchEnd={handleReaderSelection}
                 className={`grid gap-4 ${
                   readerTab === 'both' && activePaper.answer_content
                     ? 'grid-cols-1 xl:grid-cols-2'
@@ -1403,6 +1867,316 @@ export const PastExamsTab: React.FC<PastExamsTabProps> = ({
         onUseOriginal={handleImageOcr}
         onCancel={() => setPendingCropFile(null)}
       />
+
+      {/* GAP-06：阅读区划选文字浮动操作条 */}
+      {selectionPopup && activePaper && (
+        <div
+          style={{
+            top: `${selectionPopup.top}px`,
+            left: `${selectionPopup.left}px`,
+            transform: 'translateX(-50%)',
+          }}
+          className="fixed z-50 flex items-center gap-1.5 p-1.5 rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)]/50 shadow-xl"
+        >
+          {onSendToAdvisor && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleSendSelectionToAdvisor(selectionPopup.text)}
+              className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <BrainCircuit className="w-3.5 h-3.5" />
+              送剖析
+            </button>
+          )}
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => openWrongBookModalWithText(selectionPopup.text)}
+            className="px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/12 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <BookMarked className="w-3.5 h-3.5" />
+            收入错题本
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setSelectionPopup(null)}
+            aria-label="关闭划选操作条"
+            className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* GAP-06：记录本轮真题刷题成绩弹窗 */}
+      {logModalOpen && activePaper && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
+          onClick={() => setLogModalOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleSubmitPracticeLog(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md academic-card rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  记录本轮真题刷题成绩
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                  {activePaper.exam_year} 年 · {activePaper.subject}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLogModalOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">刷题轮次</label>
+                <div className="grid grid-cols-3 gap-1">
+                  {([1, 2, 3] as const).map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => setLogRound(r)}
+                      className={`py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                        logRound === r
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {ROUND_LABELS[r]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">刷题日期</label>
+                <input
+                  type="date"
+                  value={logDate}
+                  onChange={(e) => setLogDate(e.target.value)}
+                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs academic-input rounded-xl"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">本轮得分 *</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0}
+                  max={500}
+                  required
+                  value={logScore}
+                  onChange={(e) => setLogScore(e.target.value)}
+                  placeholder="如 108"
+                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs academic-input rounded-xl tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">试卷满分</label>
+                <input
+                  type="number"
+                  step="1"
+                  min={1}
+                  max={500}
+                  required
+                  value={logMaxScore}
+                  onChange={(e) => setLogMaxScore(e.target.value)}
+                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs academic-input rounded-xl tabular-nums"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">用时(分)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={600}
+                  value={logDuration}
+                  onChange={(e) => setLogDuration(e.target.value)}
+                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs academic-input rounded-xl tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[var(--text-secondary)]">
+                本轮复盘备注（选填）
+              </label>
+              <textarea
+                rows={2}
+                maxLength={300}
+                value={logNote}
+                onChange={(e) => setLogNote(e.target.value)}
+                placeholder="例如：线代大题计算失误扣 6 分，中值定理构造辅函数卡壳..."
+                className="w-full p-2.5 text-xs academic-input rounded-xl"
+              />
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={logSyncSubmission}
+                onChange={(e) => setLogSyncSubmission(e.target.checked)}
+                className="rounded accent-[var(--accent)]"
+              />
+              <span>同步写入成绩单（自动呈现在「学习分析 → 模考成绩曲线」）</span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setLogModalOpen(false)}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={savingLog}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {savingLog && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                保存打卡记录
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* GAP-06：真题片段收入错题本弹窗 */}
+      {wrongModalOpen && activePaper && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
+          onClick={() => setWrongModalOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleSaveManualWrongFromPastExam(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg academic-card rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  真题摘录收入错题本
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                  来源：{activePaper.exam_year} 年 · {activePaper.subject}（自动归档并加入复习调度）
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWrongModalOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[var(--text-secondary)]">
+                真题题干内容 *
+              </label>
+              <textarea
+                rows={5}
+                required
+                value={wrongStemDraft}
+                onChange={(e) => setWrongStemDraft(e.target.value)}
+                placeholder="已自动填入划选段落，可补充或微调题干..."
+                className="w-full p-3 text-xs academic-input rounded-xl font-mono leading-relaxed"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  考点 / 知识点（选填）
+                </label>
+                <input
+                  type="text"
+                  value={wrongKnowledgePoint}
+                  onChange={(e) => setWrongKnowledgePoint(e.target.value)}
+                  placeholder="如：拉格朗日中值定理 / 页表转换"
+                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs academic-input rounded-xl"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  主要错因
+                </label>
+                <input
+                  type="text"
+                  value={wrongErrorReason}
+                  onChange={(e) => setWrongErrorReason(e.target.value)}
+                  placeholder="如：思路卡壳 / 计算失误"
+                  className="w-full min-h-[38px] px-2.5 py-1.5 text-xs academic-input rounded-xl"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-[var(--text-secondary)]">
+                我的解题思路 / 卡壳点（选填，填写后 AI 将辅助诊断）
+              </label>
+              <textarea
+                rows={2}
+                value={wrongThoughtDraft}
+                onChange={(e) => setWrongThoughtDraft(e.target.value)}
+                placeholder="记录当时怎么想的、在哪一步卡住..."
+                className="w-full p-2.5 text-xs academic-input rounded-xl"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2">
+              {onSendToAdvisor && wrongStemDraft.trim().length >= 4 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWrongModalOpen(false);
+                    handleSendSelectionToAdvisor(wrongStemDraft);
+                  }}
+                  className="text-xs text-[var(--accent-text)] hover:underline inline-flex items-center gap-1"
+                >
+                  <BrainCircuit className="w-3.5 h-3.5" />
+                  改送外部难题剖析
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWrongModalOpen(false)}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingWrong}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  {savingWrong && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  确认收入错题本
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };
