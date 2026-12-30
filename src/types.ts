@@ -749,6 +749,8 @@ export interface DailyReviewDayContext {
   repeated_wrong_knowledge_points: DailyReviewRepeatedWrongPoint[];
   attempts_today: ReviewAttemptRecord[];
   due_schedules_count: number;
+  srs_today?: SrsDailySummary | null;
+  srs_due_tomorrow_count?: number;
 }
 
 export interface DailyReviewMasteredPoint {
@@ -800,6 +802,7 @@ export interface DailyReviewAiAnalysis {
 export interface DailyReviewAiAnalyzeResponse {
   sufficient_data: boolean;
   usedProvider: string;
+  srs_today?: SrsDailySummary | null;
   analysis: DailyReviewAiAnalysis;
 }
 
@@ -1026,6 +1029,7 @@ export interface StudyAnalyticsResponse {
     summaryNote: string;
   };
   goalConfig?: ExamGoalConfig | null;
+  srsOverview?: SrsAnalyticsOverview | null;
 }
 
 export interface StudyQualityAiReport {
@@ -1293,6 +1297,58 @@ export interface SrsChapterTreeNode {
   new_count: number;
   leech_count: number;
   mature_count: number;
+}
+
+// =============================================================================
+// Stepwise SRS Phase 3: 督学站 / 每日复盘 / 学习分析联动类型定义
+// =============================================================================
+
+/** 每日复盘注入的单日 SRS 翻卡聚合统计 */
+export interface SrsDailySummary {
+  reviewedCount: number;
+  againCount: number;
+  hardCount: number;
+  goodCount: number;
+  totalDurationMin: number;
+  leechHitCount: number;
+}
+
+/** 学习分析 srsOverview 中的分科卡片统计 */
+export interface SrsAnalyticsSubjectItem {
+  subject: string;
+  active: number;
+  mature: number;
+  maturePct: number;
+  due: number;
+  leech: number;
+  newCount: number;
+}
+
+/** 学习分析 srsOverview 中的顽固卡 Top 5 条目 */
+export interface SrsAnalyticsTopLeechItem {
+  id: string;
+  subject: string;
+  sub_module: string;
+  chapter: string;
+  front: string;
+  lapses: number;
+  reps: number;
+  due_date: string;
+}
+
+/** GET /api/study/analytics 可选块 srsOverview（缺表或异常为 null） */
+export interface SrsAnalyticsOverview {
+  totalActive: number;
+  matureCount: number;
+  newCount: number;
+  dueToday: number;
+  leechCount: number;
+  retention7d: number | null;
+  retention30d: number | null;
+  reviews7d: number;
+  reviews30d: number;
+  bySubject: SrsAnalyticsSubjectItem[];
+  topLeeches: SrsAnalyticsTopLeechItem[];
 }
 
 

@@ -6,6 +6,8 @@ import {
   BookOpenCheck,
   CalendarPlus,
   CheckCircle2,
+  Flame,
+  Layers,
   Loader2,
   RefreshCw,
   ShieldAlert,
@@ -42,6 +44,8 @@ interface StudyAnalyticsTabProps {
   onGoToReviewQueue?: () => void;
   onGoToWrongBook?: () => void;
   onGoToAdvisor?: () => void;
+  onGoToKnowledgeReview?: () => void;
+  onGoToKnowledgeDeckLeech?: () => void;
   onNotify?: (type: 'success' | 'error', message: string) => void;
   onSchemaMissing?: () => void;
   externalGoalVersion?: number;
@@ -118,6 +122,8 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
   onGoToReviewQueue,
   onGoToWrongBook,
   onGoToAdvisor,
+  onGoToKnowledgeReview,
+  onGoToKnowledgeDeckLeech,
   onNotify,
   onSchemaMissing,
   externalGoalVersion = 0,
@@ -354,6 +360,245 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
     chartPoints.length > 0 ? chartPoints[chartPoints.length - 1] : null;
   const focusedChartPoint =
     chartPoints.find((p) => p.sub.id === activeSubmissionId) || latestChartPoint;
+
+  const srsOverview = analytics?.srsOverview ?? null;
+
+  const formatRetentionPct = (val: number | null): string => {
+    if (val === null || !Number.isFinite(val)) return '暂无样本';
+    return `${Math.round(val * 1000) / 10}%`;
+  };
+
+  const getRetentionBarClass = (val: number | null): string => {
+    if (val === null) return 'bg-[var(--border-subtle)]';
+    if (val >= 0.8) return 'bg-emerald-600 dark:bg-emerald-500';
+    if (val >= 0.6) return 'bg-amber-500 dark:bg-amber-400';
+    return 'bg-rose-600 dark:bg-rose-500';
+  };
+
+  // 知识点长期记忆（SRS）面板（srsOverview 为 null 时静默隐藏）
+  const srsLongTermMemorySection = srsOverview ? (
+    <section className="academic-card rounded-2xl p-5 space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-[var(--border-subtle)]">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
+            <Layers className="w-4 h-4 text-[var(--accent-text)]" />
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              知识点长期记忆（SRS）
+            </h3>
+          </div>
+          <p className="text-xs text-[var(--text-secondary)]">
+            按近 7/30 天翻卡非遗忘占比（记得+模糊 / 总翻卡）统计记忆保持率；成熟卡指间隔 ≥ 21 天的活跃卡片。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onGoToKnowledgeReview && (
+            <button
+              type="button"
+              onClick={onGoToKnowledgeReview}
+              className="min-h-[34px] px-3 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              开始翻卡
+            </button>
+          )}
+          {onGoToKnowledgeDeckLeech && srsOverview.leechCount > 0 && (
+            <button
+              type="button"
+              onClick={onGoToKnowledgeDeckLeech}
+              className="min-h-[34px] px-3 py-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Flame className="w-3.5 h-3.5" />
+              卡库筛选顽固卡（{srsOverview.leechCount}）
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 顶部 4 项紧凑 KPI */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="academic-subtle rounded-xl p-3 space-y-0.5">
+          <div className="text-[11px] text-[var(--text-muted)]">活跃 / 成熟卡</div>
+          <div className="text-base sm:text-lg font-bold text-[var(--text-primary)] tabular-nums">
+            {srsOverview.totalActive}{' '}
+            <span className="text-xs font-normal text-emerald-700 dark:text-emerald-300">
+              / 成熟 {srsOverview.matureCount}
+            </span>
+          </div>
+        </div>
+        <div className="academic-subtle rounded-xl p-3 space-y-0.5">
+          <div className="text-[11px] text-[var(--text-muted)]">今日到期复习</div>
+          <div className="text-base sm:text-lg font-bold text-[var(--text-primary)] tabular-nums">
+            {srsOverview.dueToday} 张
+          </div>
+        </div>
+        <div className="academic-subtle rounded-xl p-3 space-y-0.5">
+          <div className="text-[11px] text-[var(--text-muted)]">近 7 天翻卡量</div>
+          <div className="text-base sm:text-lg font-bold text-[var(--text-primary)] tabular-nums">
+            {srsOverview.reviews7d} 次
+          </div>
+        </div>
+        <div className="academic-subtle rounded-xl p-3 space-y-0.5">
+          <div className="text-[11px] text-[var(--text-muted)]">顽固卡（Leech）</div>
+          <div
+            className={`text-base sm:text-lg font-bold tabular-nums ${
+              srsOverview.leechCount > 0
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-[var(--text-primary)]'
+            }`}
+          >
+            {srsOverview.leechCount} 张
+          </div>
+        </div>
+      </div>
+
+      {/* 7 天 / 30 天记忆保持率进度条 */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="academic-subtle rounded-xl p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[var(--text-primary)]">近 7 天记忆保持率</span>
+            <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+              {formatRetentionPct(srsOverview.retention7d)}
+              <span className="ml-1.5 font-normal text-[var(--text-muted)]">
+                （{srsOverview.reviews7d} 次）
+              </span>
+            </span>
+          </div>
+          <div className="h-2.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${getRetentionBarClass(
+                srsOverview.retention7d
+              )}`}
+              style={{
+                width: `${
+                  srsOverview.retention7d !== null
+                    ? Math.max(3, Math.round(srsOverview.retention7d * 100))
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="academic-subtle rounded-xl p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-[var(--text-primary)]">近 30 天记忆保持率</span>
+            <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+              {formatRetentionPct(srsOverview.retention30d)}
+              <span className="ml-1.5 font-normal text-[var(--text-muted)]">
+                （{srsOverview.reviews30d} 次）
+              </span>
+            </span>
+          </div>
+          <div className="h-2.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${getRetentionBarClass(
+                srsOverview.retention30d
+              )}`}
+              style={{
+                width: `${
+                  srsOverview.retention30d !== null
+                    ? Math.max(3, Math.round(srsOverview.retention30d * 100))
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* 各科成熟卡占比 + 顽固卡 Top 5 */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-1">
+        <div className="lg:col-span-6 space-y-2.5">
+          <div className="text-xs font-semibold text-[var(--text-primary)]">各科成熟卡占比</div>
+          {srsOverview.bySubject.length === 0 ? (
+            <div className="py-5 text-center rounded-xl academic-subtle text-xs text-[var(--text-muted)]">
+              尚未创建知识点记忆卡，可在「知识点记忆 → 卡库」添加或 AI 提炼。
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {srsOverview.bySubject.map((item) => (
+                <div key={item.subject} className="space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                    <span className="font-medium text-[var(--text-primary)]">{item.subject}</span>
+                    <span className="text-[var(--text-secondary)]">
+                      成熟 <strong className="text-[var(--text-primary)]">{item.mature}</strong> /{' '}
+                      {item.active} 张（{item.maturePct}%）
+                      {item.due > 0 ? ` · 到期 ${item.due}` : ''}
+                      {item.leech > 0 ? ` · 顽固 ${item.leech}` : ''}
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-[var(--bg-subtle)] overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-emerald-600 dark:bg-emerald-500 transition-all"
+                      style={{
+                        width: `${item.mature > 0 ? Math.max(4, item.maturePct) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-6 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+              <Flame className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+              顽固卡 Top 5（点击跳卡库处理）
+            </span>
+            {onGoToKnowledgeDeckLeech && srsOverview.topLeeches.length > 0 && (
+              <button
+                type="button"
+                onClick={onGoToKnowledgeDeckLeech}
+                className="text-[11px] text-[var(--accent-text)] hover:underline inline-flex items-center gap-0.5"
+              >
+                全部顽固卡
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          {srsOverview.topLeeches.length === 0 ? (
+            <div className="py-5 text-center rounded-xl academic-subtle text-xs text-[var(--text-muted)]">
+              当前暂无顽固卡，继续保持良好记忆曲线！
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] overflow-hidden">
+              {srsOverview.topLeeches.map((card) => (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => onGoToKnowledgeDeckLeech?.()}
+                  className="w-full px-3 py-2.5 text-left hover:bg-[var(--bg-hover)]/70 transition-colors flex items-start justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span className="font-medium text-[var(--text-primary)]">{card.subject}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate">
+                        {card.sub_module}
+                        {card.chapter && card.chapter !== '未分章节' ? ` / ${card.chapter}` : ''}
+                      </span>
+                    </div>
+                    <div className="text-xs text-[var(--text-primary)] line-clamp-2 break-words">
+                      {card.front || '（无题干预览）'}
+                    </div>
+                  </div>
+                  <div className="shrink-0 text-right space-y-0.5 tabular-nums">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-700 dark:text-rose-300 text-[11px] font-semibold">
+                      遗忘 {card.lapses} 次
+                    </span>
+                    <div className="text-[10px] text-[var(--text-muted)]">去卡库 →</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  ) : null;
 
   // 模考成绩曲线卡片（独立于督学计时数据，避免无计时记录时无法查看成绩单曲线）
   const examScoreCurveSection = (
@@ -791,6 +1036,7 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
               )}
             </div>
           </section>
+          {srsLongTermMemorySection}
           {examScoreCurveSection}
         </>
       ) : (
@@ -1102,6 +1348,9 @@ export const StudyAnalyticsTab: React.FC<StudyAnalyticsTabProps> = ({
               )}
             </div>
           </section>
+
+          {/* 知识点长期记忆（SRS）面板 */}
+          {srsLongTermMemorySection}
 
           {/* 模考分科成绩曲线 */}
           {examScoreCurveSection}

@@ -9,8 +9,8 @@
 
 <!-- AUTO:README:START -->
 - **最新提交**：`1f01a68` · 2026-12-29 · chore(android): bump versionCode 4 / versionName 1.3
-- **代码规模**：`src/` + `server/` 业务代码 72 个文件 / 71,713 行；单测 7 个文件 / 46 个 `test()` 块
-- **后端路由**：102 条（`server.ts` + `server/*.ts`）
+- **代码规模**：`src/` + `server/` 业务代码 73 个文件 / 73,144 行；单测 8 个文件 / 53 个 `test()` 块
+- **后端路由**：103 条（`server.ts` + `server/*.ts`）
 - **前端组件**：29 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 5 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
@@ -107,15 +107,16 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
 ```
 
 <!-- AUTO:README-TESTS:START -->
-- **当前单测**：7 个文件 / 46 个 `test()` 块
+- **当前单测**：8 个文件 / 53 个 `test()` 块
   - `server/examPostProcess.test.ts`：9 个
   - `server/reviewScheduler.test.ts`：6 个
   - `server/sheetGrader.test.ts`：4 个
   - `server/srsPhase2.test.ts`：5 个
+  - `server/srsPhase3.test.ts`：7 个
   - `server/srsScheduler.test.ts`：11 个
   - `server/studyAgent.test.ts`：6 个
   - `server/variantWriteback.test.ts`：5 个
-- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
+- **一键命令**：`npx tsx --test server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/variantWriteback.test.ts`
 <!-- AUTO:README-TESTS:END -->
 
 > 不要用 `node --test` 直接跑 `studyAgent.test.ts`（supabase-js 类型导入会报 SyntaxError），要用 `tsx --test`。

@@ -19,6 +19,15 @@ import {
   loadUserExamGoalConfig,
   saveUserExamGoalConfig,
 } from './studyAgent.ts';
+import {
+  aggregateSrsToday,
+  buildDailyReviewSrsPromptSection,
+  computeSrsTaskMinutes,
+  countSrsCardsDueOnDate,
+  type SrsOverviewCardRowInput,
+  type SrsTodayReviewRowInput,
+} from '../src/lib/srsPhase3.ts';
+import type { SrsDailySummary } from '../src/types.ts';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -1356,12 +1365,54 @@ export function registerStudyRoutes(
   // ---------------------------------------------------------------------------
   // Daily Reviews & Daily Context Aggregation + AI Analysis
   // ---------------------------------------------------------------------------
+  async function safeLoadDailySrsContext(
+    admin: ReturnType<typeof getAdminSupabase>,
+    userId: string,
+    targetDate: string,
+    tomorrowDate: string
+  ): Promise<{ srsToday: SrsDailySummary | null; dueTomorrowCount: number }> {
+    try {
+      const [reviewsRes, cardsRes] = await Promise.all([
+        admin
+          .from('knowledge_card_reviews')
+          .select('card_id, rating, subject, duration_ms, study_date, reviewed_at')
+          .eq('user_id', userId)
+          .eq('study_date', targetDate)
+          .limit(1000),
+        admin
+          .from('knowledge_cards')
+          .select('id, card_status, srs_state, is_leech, due_date')
+          .eq('user_id', userId)
+          .neq('card_status', 'archived')
+          .limit(2000),
+      ]);
+
+      if (reviewsRes.error || cardsRes.error) {
+        return { srsToday: null, dueTomorrowCount: 0 };
+      }
+
+      const cards = (cardsRes.data || []) as SrsOverviewCardRowInput[];
+      const leechIds = new Set<string>(
+        cards.filter((c) => Boolean(c.is_leech)).map((c) => String(c.id))
+      );
+      const srsToday = aggregateSrsToday(
+        (reviewsRes.data || []) as SrsTodayReviewRowInput[],
+        leechIds
+      );
+      const dueTomorrowCount = countSrsCardsDueOnDate(cards, tomorrowDate);
+      return { srsToday, dueTomorrowCount };
+    } catch {
+      return { srsToday: null, dueTomorrowCount: 0 };
+    }
+  }
+
   async function loadDailyReviewContext(
     admin: ReturnType<typeof getAdminSupabase>,
     userId: string,
     targetDate: string
   ) {
     const { startIso, endIso } = getChinaDayUtcRange(targetDate);
+    const tomorrowDate = addDaysToDateStr(targetDate, 1);
 
     const [
       reviewRes,
@@ -1373,6 +1424,7 @@ export function registerStudyRoutes(
       allWrongRes,
       attemptsTodayRes,
       dueSchedCountRes,
+      srsDailyCtx,
     ] = await Promise.all([
       admin
         .from('daily_reviews')
@@ -1440,6 +1492,7 @@ export function registerStudyRoutes(
         .eq('user_id', userId)
         .eq('status', 'active')
         .lte('due_date', targetDate),
+      safeLoadDailySrsContext(admin, userId, targetDate, tomorrowDate),
     ]);
 
     if (reviewRes.error) throw reviewRes.error;
@@ -1536,6 +1589,7 @@ export function registerStudyRoutes(
         completed_tasks: completedTasks,
         reviewed_items: reviewedItems,
       },
+      srs_today: srsDailyCtx.srsToday,
       dayContext: {
         review_date: targetDate,
         total_seconds: totalSeconds,
@@ -1549,6 +1603,8 @@ export function registerStudyRoutes(
         repeated_wrong_knowledge_points: repeatedWrongKnowledgePoints,
         attempts_today: attemptsToday,
         due_schedules_count: dueSchedCountRes.count || 0,
+        srs_today: srsDailyCtx.srsToday,
+        srs_due_tomorrow_count: srsDailyCtx.dueTomorrowCount,
       },
     };
   }
@@ -1582,226 +1638,240 @@ export function registerStudyRoutes(
     }
   });
 
-  app.post(
-    '/api/study/daily-reviews/:date/ai-analyze',
-    requireAuth,
-    aiRateLimiter,
-    async (req: AuthenticatedRequest, res) => {
-      try {
-        const targetDate = String(req.params.date || '').trim();
-        if (!isValidDateStr(targetDate)) {
-          res.status(400).json({ error: '无效的复盘日期（需 YYYY-MM-DD）。' });
-          return;
-        }
+  async function handleDailyReviewAiAnalyze(
+    req: AuthenticatedRequest,
+    res: Response,
+    targetDate: string
+  ) {
+    try {
+      if (!isValidDateStr(targetDate)) {
+        res.status(400).json({ error: '无效的复盘日期（需 YYYY-MM-DD）。' });
+        return;
+      }
 
-        const userId = req.authUser!.id;
-        const {
-          recall_text,
-          blockers_text,
-          tomorrow_focus,
-          confirmed_mastered_points,
-          provider,
-        } = (req.body || {}) as {
-          recall_text?: string;
-          blockers_text?: string;
-          tomorrow_focus?: string;
-          confirmed_mastered_points?: Array<{
-            subject?: string;
-            knowledge_point?: string;
-          }>;
-          provider?: ProviderChoice;
-        };
+      const userId = req.authUser!.id;
+      const {
+        recall_text,
+        blockers_text,
+        tomorrow_focus,
+        confirmed_mastered_points,
+        provider,
+      } = (req.body || {}) as {
+        recall_text?: string;
+        blockers_text?: string;
+        tomorrow_focus?: string;
+        confirmed_mastered_points?: Array<{
+          subject?: string;
+          knowledge_point?: string;
+        }>;
+        provider?: ProviderChoice;
+      };
 
-        const admin = getAdminSupabase();
-        const ctx = await loadDailyReviewContext(admin, userId, targetDate);
-        const dc = ctx.dayContext;
+      const admin = getAdminSupabase();
+      const ctx = await loadDailyReviewContext(admin, userId, targetDate);
+      const dc = ctx.dayContext;
+      const srsToday = ctx.srs_today;
+      const srsDueTomorrowCount = dc.srs_due_tomorrow_count || 0;
 
-        const cleanRecall = String(recall_text ?? ctx.review?.summary_text ?? '')
-          .trim()
-          .slice(0, 4000);
-        const cleanBlockers = String(blockers_text ?? ctx.review?.blockers_text ?? '')
-          .trim()
-          .slice(0, 2000);
-        const cleanTomorrowFocus = String(tomorrow_focus ?? ctx.review?.tomorrow_focus ?? '')
-          .trim()
-          .slice(0, 1000);
+      const cleanRecall = String(recall_text ?? ctx.review?.summary_text ?? '')
+        .trim()
+        .slice(0, 4000);
+      const cleanBlockers = String(blockers_text ?? ctx.review?.blockers_text ?? '')
+        .trim()
+        .slice(0, 2000);
+      const cleanTomorrowFocus = String(tomorrow_focus ?? ctx.review?.tomorrow_focus ?? '')
+        .trim()
+        .slice(0, 1000);
 
-        const confirmedPoints = Array.isArray(confirmed_mastered_points)
-          ? confirmed_mastered_points
-              .map((p) => ({
-                subject: normalizeSubjectName(p?.subject) || '综合备考',
-                knowledge_point: String(p?.knowledge_point || '').trim().slice(0, 160),
-              }))
-              .filter((p) => p.knowledge_point.length > 0)
-          : [];
+      const confirmedPoints = Array.isArray(confirmed_mastered_points)
+        ? confirmed_mastered_points
+            .map((p) => ({
+              subject: normalizeSubjectName(p?.subject) || '综合备考',
+              knowledge_point: String(p?.knowledge_point || '').trim().slice(0, 160),
+            }))
+            .filter((p) => p.knowledge_point.length > 0)
+        : [];
 
-        const hasUserRecallOrBlockers = cleanRecall.length >= 8 || cleanBlockers.length >= 8;
-        const hasAnyStudyRecords =
-          dc.total_seconds > 0 ||
-          dc.tasks.length > 0 ||
-          dc.wrong_questions_today.length > 0 ||
-          dc.weak_points_today.length > 0 ||
-          dc.attempts_today.length > 0 ||
-          hasUserRecallOrBlockers;
+      const hasUserRecallOrBlockers = cleanRecall.length >= 8 || cleanBlockers.length >= 8;
+      const hasSrsReviewsToday = Boolean(srsToday && srsToday.reviewedCount > 0);
+      const hasAnyStudyRecords =
+        dc.total_seconds > 0 ||
+        dc.tasks.length > 0 ||
+        dc.wrong_questions_today.length > 0 ||
+        dc.weak_points_today.length > 0 ||
+        dc.attempts_today.length > 0 ||
+        hasSrsReviewsToday ||
+        hasUserRecallOrBlockers;
 
-        if (!hasAnyStudyRecords) {
-          res.json({
+      if (!hasAnyStudyRecords) {
+        res.json({
+          sufficient_data: false,
+          usedProvider: 'rule_guard',
+          srs_today: srsToday,
+          analysis: {
             sufficient_data: false,
-            usedProvider: 'rule_guard',
-            analysis: {
-              sufficient_data: false,
-              data_status_label: '数据不足',
-              overall_diagnosis:
-                '数据不足：该日期暂无任何有效学习计时、当日任务、错题/薄弱点新增、独立复习验收或闭卷回忆内容，系统不会编造复盘结论。请先完成一次学习计时或填写闭卷回忆内容后再试。',
-              lecture_vs_practice_status: 'insufficient_data',
-              lecture_vs_practice_warning:
-                '数据不足：暂无当日学习时长分布记录，无法评估听课/阅读与做题练习比例。',
-              untested_points: [],
-              repeated_error_alerts: [],
-              tomorrow_plan_draft: null,
-            },
-          });
-          return;
-        }
-
-        const caps = getLlmCapabilities();
-        if (!caps.geminiReady && !caps.customReady) {
-          res.status(503).json({
-            error: '尚未配置大模型 API Key（Gemini 或兼容模型），无法生成 AI 复盘诊断。',
-          });
-          return;
-        }
-
-        const deepStudyMin = Math.round(dc.activity_seconds.deep_study / 60);
-        const practiceMin = Math.round(dc.activity_seconds.practice / 60);
-        const reviewMin = Math.round(dc.activity_seconds.review / 60);
-        const mockExamMin = Math.round(dc.activity_seconds.mock_exam / 60);
-        const totalMin = Math.round(dc.total_seconds / 60);
-        const activeOutputMin = practiceMin + mockExamMin;
-
-        const completedAttemptPointSet = new Set<string>();
-        for (const a of dc.attempts_today) {
-          if (a.attempt_kind === 'attempt' && a.outcome === 'completed') {
-            const kp = String(a.knowledge_point || '').trim();
-            if (kp) completedAttemptPointSet.add(kp);
-          }
-        }
-        const confirmedPointSet = new Set<string>(
-          confirmedPoints.map((p) => p.knowledge_point)
-        );
-
-        const candidatePointsToday: Array<{
-          subject: string;
-          knowledge_point: string;
-          source: string;
-        }> = [];
-        const seenCandidate = new Set<string>();
-        const pushCandidate = (subject: unknown, kp: unknown, source: string) => {
-          const cleanKp = String(kp || '').trim();
-          if (!cleanKp) return;
-          const cleanSubj = normalizeSubjectName(String(subject || '')) || '综合备考';
-          const key = `${cleanSubj}::${cleanKp}`;
-          if (seenCandidate.has(key)) return;
-          seenCandidate.add(key);
-          candidatePointsToday.push({ subject: cleanSubj, knowledge_point: cleanKp, source });
-        };
-
-        for (const wq of dc.wrong_questions_today) {
-          const qObj = Array.isArray(wq.questions) ? wq.questions[0] : wq.questions;
-          pushCandidate(
-            wq.subject,
-            (qObj as { knowledge_point?: string } | null)?.knowledge_point,
-            '当日新增错题'
-          );
-        }
-        for (const wp of dc.weak_points_today) {
-          pushCandidate(wp.subject, wp.knowledge_point, '当日薄弱点');
-        }
-        for (const t of dc.tasks) {
-          pushCandidate(t.subject, t.title, '当日学习任务');
-        }
-
-        const untestedCandidates = candidatePointsToday.filter(
-          (item) =>
-            !completedAttemptPointSet.has(item.knowledge_point) &&
-            !confirmedPointSet.has(item.knowledge_point)
-        );
-
-        const tomorrowDate = addDaysToDateStr(targetDate, 1);
-        const factSummary = {
-          review_date: targetDate,
-          tomorrow_date: tomorrowDate,
-          duration_minutes: {
-            total: totalMin,
-            deep_study_lecture_reading: deepStudyMin,
-            practice: practiceMin,
-            review: reviewMin,
-            mock_exam: mockExamMin,
+            data_status_label: '数据不足',
+            overall_diagnosis:
+              '数据不足：该日期暂无任何有效学习计时、当日任务、错题/薄弱点新增、独立复习验收、知识点翻卡或闭卷回忆内容，系统不会编造复盘结论。请先完成一次学习计时、知识点翻卡或填写闭卷回忆内容后再试。',
+            lecture_vs_practice_status: 'insufficient_data',
+            lecture_vs_practice_warning:
+              '数据不足：暂无当日学习时长分布记录，无法评估听课/阅读与做题练习比例。',
+            untested_points: [],
+            repeated_error_alerts: [],
+            tomorrow_plan_draft: null,
           },
-          tasks: dc.tasks.map((t) => ({
-            subject: t.subject,
-            title: t.title,
-            task_type: t.task_type,
-            status: t.status,
-            planned_minutes: t.planned_minutes,
-            completed_minutes: t.completed_minutes,
-          })),
-          wrong_questions_today: dc.wrong_questions_today.map((w) => {
-            const qObj = Array.isArray(w.questions) ? w.questions[0] : w.questions;
-            return {
-              subject: w.subject,
-              knowledge_point:
-                (qObj as { knowledge_point?: string } | null)?.knowledge_point || '未标注知识点',
-              error_reason: w.error_reason,
-              score: w.score,
-              max_score: w.max_score,
-            };
-          }),
-          weak_points_today: dc.weak_points_today.map((wp) => ({
-            subject: wp.subject,
-            knowledge_point: wp.knowledge_point,
-            hit_count: wp.hit_count,
-            mastery_score: wp.mastery_score,
-          })),
-          repeated_weak_points: dc.repeated_weak_points.map((wp) => ({
-            subject: wp.subject,
-            knowledge_point: wp.knowledge_point,
-            hit_count: wp.hit_count,
-            mastery_score: wp.mastery_score,
-          })),
-          repeated_wrong_knowledge_points: dc.repeated_wrong_knowledge_points,
-          review_attempts_today: dc.attempts_today.map((a) => ({
-            subject: a.subject,
-            knowledge_point: a.knowledge_point,
-            practice_mode: a.practice_mode,
-            outcome: a.outcome,
-            rating: a.rating,
-            is_correct: a.is_correct,
-            objective_verified: a.objective_verified,
-          })),
-          untested_point_candidates: untestedCandidates,
-          user_confirmed_mastered_points: confirmedPoints,
-          due_review_schedules_count: dc.due_schedules_count,
-          user_closed_book_recall: cleanRecall || '（未填写）',
-          user_unresolved_or_repeated_blockers: cleanBlockers || '（未填写）',
-          user_tomorrow_focus_note: cleanTomorrowFocus || '（未填写）',
-        };
+        });
+        return;
+      }
 
-        const systemInstruction = `你是考研学习教练与复盘诊断助手。请严格基于用户当日真实学习数据生成结构化 JSON 复盘诊断与明日行动计划草稿。
+      const caps = getLlmCapabilities();
+      if (!caps.geminiReady && !caps.customReady) {
+        res.status(503).json({
+          error: '尚未配置大模型 API Key（Gemini 或兼容模型），无法生成 AI 复盘诊断。',
+        });
+        return;
+      }
+
+      const deepStudyMin = Math.round(dc.activity_seconds.deep_study / 60);
+      const practiceMin = Math.round(dc.activity_seconds.practice / 60);
+      const reviewMin = Math.round(dc.activity_seconds.review / 60);
+      const mockExamMin = Math.round(dc.activity_seconds.mock_exam / 60);
+      const totalMin = Math.round(dc.total_seconds / 60);
+      const activeOutputMin = practiceMin + mockExamMin;
+
+      const completedAttemptPointSet = new Set<string>();
+      for (const a of dc.attempts_today) {
+        if (a.attempt_kind === 'attempt' && a.outcome === 'completed') {
+          const kp = String(a.knowledge_point || '').trim();
+          if (kp) completedAttemptPointSet.add(kp);
+        }
+      }
+      const confirmedPointSet = new Set<string>(
+        confirmedPoints.map((p) => p.knowledge_point)
+      );
+
+      const candidatePointsToday: Array<{
+        subject: string;
+        knowledge_point: string;
+        source: string;
+      }> = [];
+      const seenCandidate = new Set<string>();
+      const pushCandidate = (subject: unknown, kp: unknown, source: string) => {
+        const cleanKp = String(kp || '').trim();
+        if (!cleanKp) return;
+        const cleanSubj = normalizeSubjectName(String(subject || '')) || '综合备考';
+        const key = `${cleanSubj}::${cleanKp}`;
+        if (seenCandidate.has(key)) return;
+        seenCandidate.add(key);
+        candidatePointsToday.push({ subject: cleanSubj, knowledge_point: cleanKp, source });
+      };
+
+      for (const wq of dc.wrong_questions_today) {
+        const qObj = Array.isArray(wq.questions) ? wq.questions[0] : wq.questions;
+        pushCandidate(
+          wq.subject,
+          (qObj as { knowledge_point?: string } | null)?.knowledge_point,
+          '当日新增错题'
+        );
+      }
+      for (const wp of dc.weak_points_today) {
+        pushCandidate(wp.subject, wp.knowledge_point, '当日薄弱点');
+      }
+      for (const t of dc.tasks) {
+        pushCandidate(t.subject, t.title, '当日学习任务');
+      }
+
+      const untestedCandidates = candidatePointsToday.filter(
+        (item) =>
+          !completedAttemptPointSet.has(item.knowledge_point) &&
+          !confirmedPointSet.has(item.knowledge_point)
+      );
+
+      const tomorrowDate = addDaysToDateStr(targetDate, 1);
+      const srsTomorrowRecommendedMin =
+        srsDueTomorrowCount > 0 ? computeSrsTaskMinutes(srsDueTomorrowCount) : 0;
+      const factSummary = {
+        review_date: targetDate,
+        tomorrow_date: tomorrowDate,
+        duration_minutes: {
+          total: totalMin,
+          deep_study_lecture_reading: deepStudyMin,
+          practice: practiceMin,
+          review: reviewMin,
+          mock_exam: mockExamMin,
+        },
+        srs_today: srsToday,
+        srs_tomorrow_due_cards: srsDueTomorrowCount,
+        srs_tomorrow_recommended_minutes: srsTomorrowRecommendedMin,
+        tasks: dc.tasks.map((t) => ({
+          subject: t.subject,
+          title: t.title,
+          task_type: t.task_type,
+          status: t.status,
+          planned_minutes: t.planned_minutes,
+          completed_minutes: t.completed_minutes,
+        })),
+        wrong_questions_today: dc.wrong_questions_today.map((w) => {
+          const qObj = Array.isArray(w.questions) ? w.questions[0] : w.questions;
+          return {
+            subject: w.subject,
+            knowledge_point:
+              (qObj as { knowledge_point?: string } | null)?.knowledge_point || '未标注知识点',
+            error_reason: w.error_reason,
+            score: w.score,
+            max_score: w.max_score,
+          };
+        }),
+        weak_points_today: dc.weak_points_today.map((wp) => ({
+          subject: wp.subject,
+          knowledge_point: wp.knowledge_point,
+          hit_count: wp.hit_count,
+          mastery_score: wp.mastery_score,
+        })),
+        repeated_weak_points: dc.repeated_weak_points.map((wp) => ({
+          subject: wp.subject,
+          knowledge_point: wp.knowledge_point,
+          hit_count: wp.hit_count,
+          mastery_score: wp.mastery_score,
+        })),
+        repeated_wrong_knowledge_points: dc.repeated_wrong_knowledge_points,
+        review_attempts_today: dc.attempts_today.map((a) => ({
+          subject: a.subject,
+          knowledge_point: a.knowledge_point,
+          practice_mode: a.practice_mode,
+          outcome: a.outcome,
+          rating: a.rating,
+          is_correct: a.is_correct,
+          objective_verified: a.objective_verified,
+        })),
+        untested_point_candidates: untestedCandidates,
+        user_confirmed_mastered_points: confirmedPoints,
+        due_review_schedules_count: dc.due_schedules_count,
+        user_closed_book_recall: cleanRecall || '（未填写）',
+        user_unresolved_or_repeated_blockers: cleanBlockers || '（未填写）',
+        user_tomorrow_focus_note: cleanTomorrowFocus || '（未填写）',
+      };
+
+      const srsPromptSection = buildDailyReviewSrsPromptSection(
+        srsToday,
+        srsDueTomorrowCount
+      );
+
+      const systemInstruction = `你是考研学习教练与复盘诊断助手。请严格基于用户当日真实学习数据生成结构化 JSON 复盘诊断与明日行动计划草稿。
 
 严格准则（必须遵守）：
 1. 严禁编造任何未出现在输入数据中的时长、分数、错题、知识点或任务名称；若某项数据为空或仅填写了闭卷回忆，必须在诊断中如实写明缺失项或"数据不足"，不可凭空补充细节。
-2. 严禁将听课或阅读时长等同于"已掌握知识点"。只有用户主动确认（user_confirmed_mastered_points）或独立做对验收题才算验证通过。
+2. 严禁将听课或阅读时长等同于"已掌握知识点"。只有用户主动确认（user_confirmed_mastered_points）或独立做对验收题才算验证通过；但「知识点 SRS 翻卡主动回忆」（srs_today）属于主动提取输出型学习，应纳入输出型学习评价（同时关注遗忘次数与顽固卡命中）。
 3. 必须重点核查四件事：
-   (a) 听课/阅读时长（deep_study_lecture_reading）是否显著高于做题/模考练习时长（practice + mock_exam）；
+   (a) 听课/阅读时长（deep_study_lecture_reading）是否显著高于做题/模考练习时长（practice + mock_exam）与翻卡主动回忆（srs_today）；
    (b) 当日涉及的知识点中，是否有未经过独立做题/复习验收的知识点（参考 untested_point_candidates 与 review_attempts_today）；
-   (c) 是否存在同类错题或薄弱点重复出错（参考 repeated_weak_points 与 repeated_wrong_knowledge_points）；
-   (d) 给出明日（${tomorrowDate}）按优先级排序的可执行任务草稿（3~5 项具体任务，task_type 只能为 study、review、practice、mock_exam、summary 之一）。
+   (c) 是否存在同类错题、薄弱点重复出错或顽固记忆卡命中（参考 repeated_weak_points、repeated_wrong_knowledge_points 与 srs_today.leechHitCount）；
+   (d) 给出明日（${tomorrowDate}）按优先级排序的可执行任务草稿（3~5 项具体任务，task_type 只能为 study、review、practice、mock_exam、summary 之一）；若明日存在到期 SRS 记忆卡（srs_tomorrow_due_cards > 0），需结合到期卡量安排合理的知识点翻卡复习时间块（task_type="review"）。
 4. 只返回合法 JSON 对象，字段结构必须严格符合：
 {
   "overall_diagnosis": "2~4句客观诊断",
   "lecture_vs_practice_status": "balanced | lecture_heavy | practice_heavy | insufficient_data",
-  "lecture_vs_practice_warning": "针对听课阅读与做题比例的明确提示",
+  "lecture_vs_practice_warning": "针对听课阅读与做题/翻卡输出比例的明确提示",
   "untested_points": [
     { "subject": "科目", "knowledge_point": "知识点", "reason": "未检测原因" }
   ],
@@ -1825,157 +1895,187 @@ export function registerStudyRoutes(
   }
 }`;
 
-        const prompt = `以下是 ${targetDate} 的真实学习聚合数据（JSON）：
+      const prompt = `以下是 ${targetDate} 的真实学习聚合数据（JSON）：
 ${JSON.stringify(factSummary, null, 2)}
 
 服务端客观比对提示：
 - 总计时 ${totalMin} 分钟，其中听课/阅读 ${deepStudyMin} 分钟，做题/模考 ${activeOutputMin} 分钟，复盘回忆 ${reviewMin} 分钟。
+${srsPromptSection}
 - 若存在重复错题或未检验知识点，请在对应字段与明日草稿优先级中优先安排复习与做题检验。
 请生成严格符合要求的 JSON 复盘分析与明日计划草稿。`;
 
-        const llmRes = await generateJson<{
-          overall_diagnosis?: string;
-          lecture_vs_practice_status?: string;
-          lecture_vs_practice_warning?: string;
-          untested_points?: Array<{
+      const llmRes = await generateJson<{
+        overall_diagnosis?: string;
+        lecture_vs_practice_status?: string;
+        lecture_vs_practice_warning?: string;
+        untested_points?: Array<{
+          subject?: string;
+          knowledge_point?: string;
+          reason?: string;
+        }>;
+        repeated_error_alerts?: Array<{
+          subject?: string;
+          knowledge_point?: string;
+          repeat_count?: number;
+          suggestion?: string;
+        }>;
+        tomorrow_plan_draft?: {
+          title?: string;
+          goal_summary?: string;
+          target_minutes?: number;
+          tasks?: Array<{
             subject?: string;
-            knowledge_point?: string;
-            reason?: string;
-          }>;
-          repeated_error_alerts?: Array<{
-            subject?: string;
-            knowledge_point?: string;
-            repeat_count?: number;
-            suggestion?: string;
-          }>;
-          tomorrow_plan_draft?: {
             title?: string;
-            goal_summary?: string;
-            target_minutes?: number;
-            tasks?: Array<{
-              subject?: string;
-              title?: string;
-              task_type?: string;
-              planned_minutes?: number;
-              priority?: number;
-              notes?: string;
-            }>;
-          } | null;
-        }>({
-          systemInstruction,
-          prompt,
-          provider: provider || 'auto',
-        });
+            task_type?: string;
+            planned_minutes?: number;
+            priority?: number;
+            notes?: string;
+          }>;
+        } | null;
+      }>({
+        systemInstruction,
+        prompt,
+        provider: provider || 'auto',
+      });
 
-        const raw = llmRes.data || {};
-        const validRatioStatus =
-          raw.lecture_vs_practice_status === 'balanced' ||
-          raw.lecture_vs_practice_status === 'lecture_heavy' ||
-          raw.lecture_vs_practice_status === 'practice_heavy' ||
-          raw.lecture_vs_practice_status === 'insufficient_data'
-            ? raw.lecture_vs_practice_status
-            : totalMin === 0
-            ? 'insufficient_data'
-            : deepStudyMin >= 30 && deepStudyMin > activeOutputMin * 1.8
-            ? 'lecture_heavy'
-            : 'balanced';
+      const raw = llmRes.data || {};
+      const validRatioStatus =
+        raw.lecture_vs_practice_status === 'balanced' ||
+        raw.lecture_vs_practice_status === 'lecture_heavy' ||
+        raw.lecture_vs_practice_status === 'practice_heavy' ||
+        raw.lecture_vs_practice_status === 'insufficient_data'
+          ? raw.lecture_vs_practice_status
+          : totalMin === 0 && !hasSrsReviewsToday
+          ? 'insufficient_data'
+          : deepStudyMin >= 30 && deepStudyMin > activeOutputMin * 1.8
+          ? 'lecture_heavy'
+          : 'balanced';
 
-        const normalizedUntested = Array.isArray(raw.untested_points)
-          ? raw.untested_points
-              .map((u) => ({
-                subject: normalizeSubjectName(u?.subject) || '综合备考',
-                knowledge_point: String(u?.knowledge_point || '').trim().slice(0, 160),
-                reason: String(u?.reason || '当日尚无独立做题或复述验收记录').trim().slice(0, 240),
-              }))
-              .filter((u) => u.knowledge_point.length > 0)
-              .slice(0, 10)
-          : [];
+      const normalizedUntested = Array.isArray(raw.untested_points)
+        ? raw.untested_points
+            .map((u) => ({
+              subject: normalizeSubjectName(u?.subject) || '综合备考',
+              knowledge_point: String(u?.knowledge_point || '').trim().slice(0, 160),
+              reason: String(u?.reason || '当日尚无独立做题或复述验收记录').trim().slice(0, 240),
+            }))
+            .filter((u) => u.knowledge_point.length > 0)
+            .slice(0, 10)
+        : [];
 
-        const normalizedRepeated = Array.isArray(raw.repeated_error_alerts)
-          ? raw.repeated_error_alerts
-              .map((r) => ({
-                subject: normalizeSubjectName(r?.subject) || '综合备考',
-                knowledge_point: String(r?.knowledge_point || '').trim().slice(0, 160),
-                repeat_count: Math.max(2, Math.round(Number(r?.repeat_count) || 2)),
-                suggestion: String(r?.suggestion || '').trim().slice(0, 300),
-              }))
-              .filter((r) => r.knowledge_point.length > 0)
-              .slice(0, 10)
-          : [];
+      const normalizedRepeated = Array.isArray(raw.repeated_error_alerts)
+        ? raw.repeated_error_alerts
+            .map((r) => ({
+              subject: normalizeSubjectName(r?.subject) || '综合备考',
+              knowledge_point: String(r?.knowledge_point || '').trim().slice(0, 160),
+              repeat_count: Math.max(2, Math.round(Number(r?.repeat_count) || 2)),
+              suggestion: String(r?.suggestion || '').trim().slice(0, 300),
+            }))
+            .filter((r) => r.knowledge_point.length > 0)
+            .slice(0, 10)
+        : [];
 
-        const rawDraft = raw.tomorrow_plan_draft;
-        const normalizedTasks = Array.isArray(rawDraft?.tasks)
-          ? rawDraft.tasks
-              .map((t, idx) => {
-                const tTitle = String(t?.title || '').trim().slice(0, 200);
-                if (!tTitle) return null;
-                const validType =
-                  t?.task_type === 'review' ||
-                  t?.task_type === 'practice' ||
-                  t?.task_type === 'mock_exam' ||
-                  t?.task_type === 'summary'
-                    ? t.task_type
-                    : 'study';
-                return {
-                  subject: normalizeSubjectName(t?.subject) || '综合备考',
-                  title: tTitle,
-                  task_type: validType,
-                  planned_minutes: Math.min(
-                    360,
-                    Math.max(10, Math.round(Number(t?.planned_minutes) || 45))
-                  ),
-                  priority: Math.min(5, Math.max(1, Math.round(Number(t?.priority) || idx + 1))),
-                  notes: String(t?.notes || '').trim().slice(0, 400),
-                };
-              })
-              .filter((x): x is NonNullable<typeof x> => Boolean(x))
-              .slice(0, 8)
-          : [];
-
-        const totalDraftMin = normalizedTasks.reduce((s, t) => s + t.planned_minutes, 0);
-        const normalizedDraft =
-          normalizedTasks.length > 0
-            ? {
-                plan_date: tomorrowDate,
-                title: String(rawDraft?.title || `${tomorrowDate} 复盘改进计划`)
-                  .trim()
-                  .slice(0, 120),
-                goal_summary: String(
-                  rawDraft?.goal_summary || cleanTomorrowFocus || '优先解决重复错题与未检验知识点'
-                )
-                  .trim()
-                  .slice(0, 500),
-                target_minutes: Math.min(
-                  960,
-                  Math.max(30, Math.round(Number(rawDraft?.target_minutes) || totalDraftMin || 240))
+      const rawDraft = raw.tomorrow_plan_draft;
+      const normalizedTasks = Array.isArray(rawDraft?.tasks)
+        ? rawDraft.tasks
+            .map((t, idx) => {
+              const tTitle = String(t?.title || '').trim().slice(0, 200);
+              if (!tTitle) return null;
+              const validType =
+                t?.task_type === 'review' ||
+                t?.task_type === 'practice' ||
+                t?.task_type === 'mock_exam' ||
+                t?.task_type === 'summary'
+                  ? t.task_type
+                  : 'study';
+              return {
+                subject: normalizeSubjectName(t?.subject) || '综合备考',
+                title: tTitle,
+                task_type: validType,
+                planned_minutes: Math.min(
+                  360,
+                  Math.max(10, Math.round(Number(t?.planned_minutes) || 45))
                 ),
-                tasks: normalizedTasks,
-              }
-            : null;
+                priority: Math.min(5, Math.max(1, Math.round(Number(t?.priority) || idx + 1))),
+                notes: String(t?.notes || '').trim().slice(0, 400),
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => Boolean(x))
+            .slice(0, 8)
+        : [];
 
-        res.json({
+      const totalDraftMin = normalizedTasks.reduce((s, t) => s + t.planned_minutes, 0);
+      const normalizedDraft =
+        normalizedTasks.length > 0
+          ? {
+              plan_date: tomorrowDate,
+              title: String(rawDraft?.title || `${tomorrowDate} 复盘改进计划`)
+                .trim()
+                .slice(0, 120),
+              goal_summary: String(
+                rawDraft?.goal_summary || cleanTomorrowFocus || '优先解决重复错题与未检验知识点'
+              )
+                .trim()
+                .slice(0, 500),
+              target_minutes: Math.min(
+                960,
+                Math.max(30, Math.round(Number(rawDraft?.target_minutes) || totalDraftMin || 240))
+              ),
+              tasks: normalizedTasks,
+            }
+          : null;
+
+      res.json({
+        sufficient_data: true,
+        usedProvider: llmRes.usedProvider,
+        srs_today: srsToday,
+        analysis: {
           sufficient_data: true,
-          usedProvider: llmRes.usedProvider,
-          analysis: {
-            sufficient_data: true,
-            data_status_label: '已基于当日真实记录分析',
-            overall_diagnosis:
-              String(raw.overall_diagnosis || '').trim() ||
-              '已完成当日学习记录分析，请结合下方建议调整明日重点。',
-            lecture_vs_practice_status: validRatioStatus,
-            lecture_vs_practice_warning:
-              String(raw.lecture_vs_practice_warning || '').trim() ||
-              (totalMin === 0
-                ? '今日暂无学习计时数据，无法比较听课与做题占比。'
-                : `今日听课/阅读 ${deepStudyMin} 分钟，做题/模考 ${activeOutputMin} 分钟。`),
-            untested_points: normalizedUntested,
-            repeated_error_alerts: normalizedRepeated,
-            tomorrow_plan_draft: normalizedDraft,
-          },
-        });
-      } catch (err) {
-        handleStudyError(res, err, '生成 AI 每日复盘分析失败');
-      }
+          data_status_label: '已基于当日真实记录分析',
+          overall_diagnosis:
+            String(raw.overall_diagnosis || '').trim() ||
+            '已完成当日学习记录分析，请结合下方建议调整明日重点。',
+          lecture_vs_practice_status: validRatioStatus,
+          lecture_vs_practice_warning:
+            String(raw.lecture_vs_practice_warning || '').trim() ||
+            (totalMin === 0 && !hasSrsReviewsToday
+              ? '今日暂无学习计时数据，无法比较听课与做题占比。'
+              : `今日听课/阅读 ${deepStudyMin} 分钟，做题/模考 ${activeOutputMin} 分钟${
+                  hasSrsReviewsToday ? `，SRS 翻卡主动回忆 ${srsToday!.reviewedCount} 次` : ''
+                }。`),
+          untested_points: normalizedUntested,
+          repeated_error_alerts: normalizedRepeated,
+          tomorrow_plan_draft: normalizedDraft,
+        },
+      });
+    } catch (err) {
+      handleStudyError(res, err, '生成 AI 每日复盘分析失败');
+    }
+  }
+
+  app.post(
+    '/api/study/daily-reviews/:date/ai-analyze',
+    requireAuth,
+    aiRateLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const targetDate = String(req.params.date || '').trim();
+      await handleDailyReviewAiAnalyze(req, res, targetDate);
+    }
+  );
+
+  app.post(
+    '/api/study/daily-reviews/ai-draft',
+    requireAuth,
+    aiRateLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const bodyDate =
+        typeof (req.body as { date?: unknown } | undefined)?.date === 'string'
+          ? String((req.body as { date: string }).date).trim()
+          : typeof (req.body as { review_date?: unknown } | undefined)?.review_date === 'string'
+          ? String((req.body as { review_date: string }).review_date).trim()
+          : '';
+      const queryDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+      const targetDate = bodyDate || queryDate || getChinaTodayDate();
+      await handleDailyReviewAiAnalyze(req, res, targetDate);
     }
   );
 

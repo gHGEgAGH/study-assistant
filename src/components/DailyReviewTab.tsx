@@ -9,7 +9,9 @@ import {
   ChevronRight,
   Clock,
   FileWarning,
+  Flame,
   History,
+  Layers,
   ListChecks,
   Loader2,
   Plus,
@@ -947,6 +949,38 @@ export const DailyReviewTab: React.FC<DailyReviewTabProps> = ({
                     </p>
                   )}
                 </div>
+
+                {/* SRS 知识点翻卡主动回忆汇总（表缺失或接口未返回时静默隐藏） */}
+                {dayContext?.srs_today && (
+                  <div className="academic-subtle rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                        <Layers className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+                        知识点 SRS 翻卡主动回忆
+                      </span>
+                      <span className="text-[var(--text-secondary)] tabular-nums">
+                        当日已翻 <strong className="text-[var(--text-primary)]">{dayContext.srs_today.reviewedCount}</strong> 次
+                        {dayContext.srs_today.reviewedCount > 0 && (
+                          <>
+                            （记得 {dayContext.srs_today.goodCount} / 模糊 {dayContext.srs_today.hardCount} / 忘了 {dayContext.srs_today.againCount} · 约 {dayContext.srs_today.totalDurationMin} 分钟）
+                          </>
+                        )}
+                      </span>
+                      {dayContext.srs_today.leechHitCount > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-500/10 text-rose-700 dark:text-rose-300 font-medium tabular-nums">
+                          <Flame className="w-3 h-3" />
+                          命中顽固卡 {dayContext.srs_today.leechHitCount} 次
+                        </span>
+                      )}
+                    </div>
+                    {typeof dayContext.srs_due_tomorrow_count === 'number' &&
+                      dayContext.srs_due_tomorrow_count > 0 && (
+                        <span className="text-[11px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+                          明日到期记忆卡约 {dayContext.srs_due_tomorrow_count} 张
+                        </span>
+                      )}
+                  </div>
+                )}
 
                 {/* Snapshot of Tasks + Wrong Questions + Repeated Weak Points */}
                 {dayContext &&

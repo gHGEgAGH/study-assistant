@@ -389,6 +389,8 @@ export default function App() {
   const [examView, setExamView] = useState<ExamSubView>(initialNav.view);
   const [studyView, setStudyView] = useState<StudySubView>(initialNav.studyView);
   const [knowledgeSubTab, setKnowledgeSubTab] = useState<'review' | 'deck'>('review');
+  const [knowledgeDeckOnlyLeech, setKnowledgeDeckOnlyLeech] = useState<boolean>(false);
+  const [knowledgeDeckLeechSeq, setKnowledgeDeckLeechSeq] = useState<number>(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [studyToast, setStudyToast] = useState<StudyToastMessage | null>(null);
   const studyToastTimerRef = useRef<number | null>(null);
@@ -2842,6 +2844,10 @@ export default function App() {
                       subjects={subjects}
                       studySession={studySession}
                       onOpenTodayReviewPlaceholder={() => setStudyView('today_review')}
+                      onOpenKnowledgeReview={() => {
+                        setStudyView('knowledge');
+                        setKnowledgeSubTab('review');
+                      }}
                       onNotify={pushStudyToast}
                       onSchemaMissing={() => {
                         setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));
@@ -2893,7 +2899,10 @@ export default function App() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setKnowledgeSubTab('deck')}
+                            onClick={() => {
+                              setKnowledgeDeckOnlyLeech(false);
+                              setKnowledgeSubTab('deck');
+                            }}
                             className={`min-h-[34px] px-3.5 py-1 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
                               knowledgeSubTab === 'deck'
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs font-semibold'
@@ -2924,6 +2933,8 @@ export default function App() {
                           subjects={subjects}
                           materials={materials}
                           srsReady={config?.srsReady ?? false}
+                          initialOnlyLeech={knowledgeDeckOnlyLeech}
+                          leechJumpSeq={knowledgeDeckLeechSeq}
                           onNotify={pushStudyToast}
                           onSchemaMissing={() => {
                             setConfig((prev) => (prev ? { ...prev, srsReady: false } : prev));
@@ -2945,6 +2956,16 @@ export default function App() {
                       onGoToReviewQueue={() => setStudyView('today_review')}
                       onGoToWrongBook={() => setActiveTab('wrong')}
                       onGoToAdvisor={() => setActiveTab('advisor')}
+                      onGoToKnowledgeReview={() => {
+                        setStudyView('knowledge');
+                        setKnowledgeSubTab('review');
+                      }}
+                      onGoToKnowledgeDeckLeech={() => {
+                        setKnowledgeDeckOnlyLeech(true);
+                        setKnowledgeDeckLeechSeq((n) => n + 1);
+                        setStudyView('knowledge');
+                        setKnowledgeSubTab('deck');
+                      }}
                       onNotify={pushStudyToast}
                       onSchemaMissing={() => {
                         setConfig((prev) => (prev ? { ...prev, studyCenterReady: false } : prev));

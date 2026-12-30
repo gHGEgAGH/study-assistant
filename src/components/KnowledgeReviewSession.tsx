@@ -31,6 +31,8 @@ import {
   submitSrsReviewsBatch,
   type SrsQueueMixMode,
 } from '../lib/srsApi';
+import { logManualStudySession } from '../lib/studyApi';
+import { computeSrsSessionLogMinutes, pickDominantSrsSubject } from '../lib/srsPhase3';
 import {
   cacheSrsQueueSnapshot,
   getPendingOfflineReviewCount,
@@ -134,10 +136,16 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
     hard: 0,
     good: 0,
   });
+  const [sessionSubjectCounts, setSessionSubjectCounts] = useState<Record<string, number>>({});
+  const [loggingDuration, setLoggingDuration] = useState<boolean>(false);
+  const [sessionDurationLogged, setSessionDurationLogged] = useState<boolean>(false);
+  const [loggedMinutesSnapshot, setLoggedMinutesSnapshot] = useState<number>(0);
+  const [pendingLeavePrompt, setPendingLeavePrompt] = useState<boolean>(false);
 
   // 单张卡片展示时间与幂等提交 ID（失败重试复用同一 clientReviewId）
   const cardShownAtRef = useRef<number>(Date.now());
   const pendingReviewIdRef = useRef<string>('');
+  const logDurationLockRef = useRef<boolean>(false);
 
   const currentCard: KnowledgeCard | null = queueCards[0] ?? null;
 
@@ -168,6 +176,11 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
           setSessionReviewed(0);
           setSessionDurationMs(0);
           setSessionRatings({ again: 0, hard: 0, good: 0 });
+          setSessionSubjectCounts({});
+          setSessionDurationLogged(false);
+          setLoggedMinutesSnapshot(0);
+          setPendingLeavePrompt(false);
+          logDurationLockRef.current = false;
         }
         return true;
       };
@@ -229,6 +242,11 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
           setSessionReviewed(0);
           setSessionDurationMs(0);
           setSessionRatings({ again: 0, hard: 0, good: 0 });
+          setSessionSubjectCounts({});
+          setSessionDurationLogged(false);
+          setLoggedMinutesSnapshot(0);
+          setPendingLeavePrompt(false);
+          logDurationLockRef.current = false;
         }
         if (userId) {
           void cacheSrsQueueSnapshot(userId, res.cards || [], res.counts);
@@ -321,10 +339,19 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
       const isOfflineNow =
         offlineMode || !token || (typeof navigator !== 'undefined' && !navigator.onLine);
 
-      const advanceLocalQueueUi = (prevState: KnowledgeCard['srs_state']) => {
+      const advanceLocalQueueUi = (
+        prevState: KnowledgeCard['srs_state'],
+        cardSubject: string
+      ) => {
         setSessionReviewed((n) => n + 1);
         setSessionDurationMs((ms) => ms + durationMs);
         setSessionRatings((prev) => ({ ...prev, [rating]: prev[rating] + 1 }));
+        if (cardSubject) {
+          setSessionSubjectCounts((prev) => ({
+            ...prev,
+            [cardSubject]: (prev[cardSubject] || 0) + 1,
+          }));
+        }
         setQueueCards((prev) => prev.slice(1));
         setCounts((prev) => {
           if (!prev) return prev;
@@ -359,7 +386,7 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
         const pending = await getPendingOfflineReviewCount(userId);
         setPendingOfflineCount(pending);
         setOfflineMode(true);
-        advanceLocalQueueUi(currentCard.srs_state);
+        advanceLocalQueueUi(currentCard.srs_state, currentCard.subject);
         return true;
       };
 
@@ -379,7 +406,7 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
         if (userId && res?.card) {
           void cacheSrsQueueSnapshot(userId, [res.card]);
         }
-        advanceLocalQueueUi(currentCard.srs_state);
+        advanceLocalQueueUi(currentCard.srs_state, currentCard.subject);
       } catch (err) {
         if (isSrsSchemaMissingError(err)) {
           onSchemaMissing?.();
@@ -475,6 +502,96 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
     const nextExtra = Math.min(50, extraNew + 10);
     setExtraNew(nextExtra);
     void loadQueue({ resetSession: false, extraNewOverride: nextExtra });
+  };
+
+  const dominantSubject = useMemo(
+    () =>
+      pickDominantSrsSubject(
+        sessionSubjectCounts,
+        subjectFilter !== '全部' ? subjectFilter : enabledSubjectNames[0] || '综合备考'
+      ),
+    [sessionSubjectCounts, subjectFilter, enabledSubjectNames]
+  );
+
+  const sessionLogMinutes = useMemo(
+    () => computeSrsSessionLogMinutes(sessionDurationMs),
+    [sessionDurationMs]
+  );
+
+  const canLogDurationMidSession =
+    Boolean(currentCard) &&
+    sessionReviewed > 0 &&
+    sessionDurationMs >= 60_000 &&
+    !sessionDurationLogged;
+
+  const handleLogSessionDuration = useCallback(async (): Promise<boolean> => {
+    if (
+      logDurationLockRef.current ||
+      sessionDurationLogged ||
+      loggingDuration ||
+      sessionReviewed <= 0
+    ) {
+      return false;
+    }
+    if (offlineMode || !token) {
+      onNotify?.('error', '当前处于离线状态，暂不支持写入学习时长，请联网后重试。');
+      return false;
+    }
+
+    logDurationLockRef.current = true;
+    setLoggingDuration(true);
+    try {
+      const minutes = computeSrsSessionLogMinutes(sessionDurationMs);
+      const res = await logManualStudySession(token, {
+        subject: dominantSubject,
+        activity_type: 'review',
+        title: '知识点 SRS 翻卡复习',
+        duration_minutes: minutes,
+        note: `本轮翻卡 ${sessionReviewed} 张（记得 ${sessionRatings.good} / 模糊 ${sessionRatings.hard} / 忘了 ${sessionRatings.again}）`,
+      });
+      setSessionDurationLogged(true);
+      setLoggedMinutesSnapshot(minutes);
+      setPendingLeavePrompt(false);
+      onNotify?.(
+        'success',
+        res.duplicatePrevented
+          ? `已避免重复提交，保留最近一条 ${minutes} 分钟翻卡复习记录。`
+          : `已将本轮 ${minutes} 分钟（${dominantSubject}）计入今日复盘学习时长！`
+      );
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '计入今日学习时长失败，请重试';
+      onNotify?.('error', msg);
+      return false;
+    } finally {
+      logDurationLockRef.current = false;
+      setLoggingDuration(false);
+    }
+  }, [
+    sessionDurationLogged,
+    loggingDuration,
+    sessionReviewed,
+    offlineMode,
+    token,
+    sessionDurationMs,
+    dominantSubject,
+    sessionRatings,
+    onNotify,
+  ]);
+
+  const handleRequestGoDeck = () => {
+    if (!onGoDeck) return;
+    if (
+      sessionReviewed > 0 &&
+      sessionDurationMs >= 60_000 &&
+      !sessionDurationLogged &&
+      !offlineMode &&
+      Boolean(token)
+    ) {
+      setPendingLeavePrompt(true);
+      return;
+    }
+    onGoDeck();
   };
 
   // SRS 数据表未初始化提示卡（离线模式下使用本地缓存直接放行）
@@ -618,6 +735,63 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
         </div>
       </section>
 
+      {/* 离开前 / 累计 ≥ 60 秒学习时长一键计入提示条（不逐卡写入 study_sessions） */}
+      {(canLogDurationMidSession || pendingLeavePrompt) && (
+        <section className="academic-card rounded-2xl px-4 py-3 border-[var(--accent)]/35 bg-[var(--accent-soft)]/30 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 text-xs">
+          <div className="flex items-center gap-2 min-w-0 text-[var(--text-primary)]">
+            <Clock3 className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+            <span>
+              {pendingLeavePrompt
+                ? `本轮已累计翻卡 ${sessionLogMinutes} 分钟（${sessionReviewed} 张 · 主导科目 ${dominantSubject}），离开前是否计入今日复盘学习时长？`
+                : `本轮已累计翻卡 ${sessionLogMinutes} 分钟（${sessionReviewed} 张 · ${dominantSubject}），结束或离开时可一键计入今日复盘学习时长。`}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={loggingDuration || sessionDurationLogged || offlineMode}
+              onClick={async () => {
+                const ok = await handleLogSessionDuration();
+                if (ok && pendingLeavePrompt && onGoDeck) {
+                  onGoDeck();
+                }
+              }}
+              className="min-h-[34px] px-3 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+            >
+              {loggingDuration ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Clock3 className="w-3.5 h-3.5" />
+              )}
+              {pendingLeavePrompt
+                ? `计入 ${sessionLogMinutes} 分钟并离开`
+                : `将本轮 ${sessionLogMinutes} 分钟计入今日复盘学习时长`}
+            </button>
+            {pendingLeavePrompt && onGoDeck && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingLeavePrompt(false);
+                    onGoDeck();
+                  }}
+                  className="min-h-[34px] px-2.5 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                >
+                  直接离开
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingLeavePrompt(false)}
+                  className="min-h-[34px] px-2 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                >
+                  取消
+                </button>
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* 主体：加载态 / 错误态 / 完成态 / 空态 / 翻卡态 */}
       {loading ? (
         <section className="academic-card rounded-2xl p-12 flex flex-col items-center justify-center gap-3 text-xs text-[var(--text-muted)]">
@@ -696,6 +870,40 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
             </div>
           </div>
 
+          {/* 一键将本轮翻卡时长计入今日复盘学习时长（整轮一次性补录，防重复提交） */}
+          <div className="p-4 rounded-xl academic-subtle border border-[var(--border-subtle)] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-left">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                <Clock3 className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+                同步本轮翻卡至今日复盘学习时长
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                主导科目：{dominantSubject} · 类型：复盘/回忆 · 折算 {sessionLogMinutes} 分钟
+                {offlineMode ? '（离线模式暂不可补录）' : ''}
+              </p>
+            </div>
+            {sessionDurationLogged ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 text-xs font-semibold whitespace-nowrap shrink-0">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                已计入今日时长（{loggedMinutesSnapshot || sessionLogMinutes} 分钟）
+              </span>
+            ) : (
+              <button
+                type="button"
+                disabled={loggingDuration || offlineMode || !token}
+                onClick={() => void handleLogSessionDuration()}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-white text-[var(--accent-text)] text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50 shrink-0"
+              >
+                {loggingDuration ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Clock3 className="w-3.5 h-3.5" />
+                )}
+                将本轮 {sessionLogMinutes} 分钟计入今日复盘学习时长
+              </button>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
             <button
               type="button"
@@ -718,7 +926,7 @@ export const KnowledgeReviewSession: React.FC<KnowledgeReviewSessionProps> = ({
             {onGoDeck && (
               <button
                 type="button"
-                onClick={onGoDeck}
+                onClick={handleRequestGoDeck}
                 className="min-h-[40px] px-4 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors"
               >
                 <Layers className="w-3.5 h-3.5" />

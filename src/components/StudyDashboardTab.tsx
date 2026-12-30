@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Flame,
   Layers,
   Loader2,
   Pause,
@@ -16,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Target,
   Trash2,
   TrendingUp,
@@ -34,6 +36,8 @@ import {
   updateStudyPlan,
   updateStudyTask,
 } from '../lib/studyApi';
+import { fetchSrsQueue, fetchSrsStats } from '../lib/srsApi';
+import { computeSrsTaskMinutes, formatSrsDailyTaskTitle } from '../lib/srsPhase3';
 import {
   computeElapsedSeconds,
   useNowMs,
@@ -59,6 +63,7 @@ interface StudyDashboardTabProps {
   subjects: SubjectConfig[];
   studySession: ReturnType<typeof useStudySession>;
   onOpenTodayReviewPlaceholder?: () => void;
+  onOpenKnowledgeReview?: () => void;
   onNotify?: (type: 'success' | 'error', message: string) => void;
   onSchemaMissing?: () => void;
 }
@@ -171,6 +176,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   subjects,
   studySession,
   onOpenTodayReviewPlaceholder,
+  onOpenKnowledgeReview,
   onNotify,
   onSchemaMissing,
 }) => {
@@ -210,6 +216,16 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
   const [overdueTasks, setOverdueTasks] = useState<OverdueTaskEntry[]>([]);
   const [overdueExpanded, setOverdueExpanded] = useState<boolean>(true);
   const [overdueBusyIds, setOverdueBusyIds] = useState<Record<string, boolean>>({});
+  const [srsSummary, setSrsSummary] = useState<{
+    dueCount: number;
+    newCount: number;
+    reviewedToday: number;
+    leechCount: number;
+    totalInQueue: number;
+  } | null>(null);
+  const [addingSrsTask, setAddingSrsTask] = useState(false);
+  const [srsTaskAddedToday, setSrsTaskAddedToday] = useState(false);
+  const srsTaskLockRef = useRef(false);
 
   // Timer / Manual log mode
   const [timerPanelMode, setTimerPanelMode] = useState<'timer' | 'manual'>('timer');
@@ -278,7 +294,7 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     setLoadingData(true);
     setDataError('');
     try {
-      const [plansRes, sessionsRes, schedRes, analyticsRes, goalRes, overduePlansRes] =
+      const [plansRes, sessionsRes, schedRes, analyticsRes, goalRes, overduePlansRes, srsQueueRes, srsStatsRes] =
         await Promise.all([
           fetchStudyPlans(token, { date: selectedDate }),
           fetchStudySessions(token, { date: selectedDate, limit: 100 }),
@@ -290,6 +306,8 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
                 plans: [] as StudyPlanRecord[],
               }))
             : Promise.resolve({ plans: [] as StudyPlanRecord[] }),
+          fetchSrsQueue(token).catch(() => null),
+          fetchSrsStats(token).catch(() => null),
         ]);
 
       // 防止快速切换日期时旧请求回写覆盖新日期状态
@@ -315,6 +333,36 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
       setSelectedSessions(sessionsRes.sessions || []);
       setDueSchedules(schedRes.schedules || []);
       setAnalytics(analyticsRes);
+
+      if (srsQueueRes || srsStatsRes) {
+        const dueCount = srsQueueRes
+          ? (srsQueueRes.counts.due_learning || 0) + (srsQueueRes.counts.due_review || 0)
+          : srsStatsRes?.dueToday ?? 0;
+        const newCount = srsQueueRes?.counts.due_new ?? 0;
+        const reviewedToday = srsQueueRes?.counts.reviewed_today ?? 0;
+        const leechCount = srsStatsRes?.leechCards ?? 0;
+        const totalInQueue = srsQueueRes?.counts.total_in_queue ?? dueCount + newCount;
+        setSrsSummary({
+          dueCount,
+          newCount,
+          reviewedToday,
+          leechCount,
+          totalInQueue,
+        });
+      } else {
+        setSrsSummary(null);
+      }
+
+      if (isTodaySelected && plan?.tasks) {
+        setSrsTaskAddedToday(
+          plan.tasks.some(
+            (t) =>
+              t.task_type === 'review' &&
+              typeof t.title === 'string' &&
+              t.title.startsWith('知识点翻卡复习')
+          )
+        );
+      }
 
       // 仅在「今天」视图汇总往日未完成（pending / in_progress）的逾期任务
       if (isTodaySelected) {
@@ -794,6 +842,89 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
     }
   };
 
+  const handleAddSrsTaskToTodayPlan = async () => {
+    if (!srsSummary || srsTaskLockRef.current || addingSrsTask) return;
+    const cardCount = Math.max(
+      1,
+      srsSummary.totalInQueue > 0
+        ? srsSummary.totalInQueue
+        : srsSummary.dueCount + srsSummary.newCount
+    );
+    const title = formatSrsDailyTaskTitle(cardCount);
+    const plannedMinutes = computeSrsTaskMinutes(cardCount);
+
+    srsTaskLockRef.current = true;
+    setAddingSrsTask(true);
+    try {
+      let todayPlan: StudyPlanRecord | null =
+        isTodaySelected && selectedPlan && selectedPlan.plan_date === todayDate
+          ? selectedPlan
+          : null;
+
+      if (!todayPlan) {
+        const todayPlansRes = await fetchStudyPlans(token, { date: todayDate });
+        todayPlan = todayPlansRes.plans?.[0] || null;
+      }
+
+      const existingSrsTask = todayPlan?.tasks?.find(
+        (t) =>
+          t.task_type === 'review' &&
+          typeof t.title === 'string' &&
+          t.title.startsWith('知识点翻卡复习')
+      );
+      if (existingSrsTask) {
+        setSrsTaskAddedToday(true);
+        onNotify?.('success', `今日计划中已存在任务「${existingSrsTask.title}」，无需重复添加。`);
+        return;
+      }
+
+      if (todayPlan) {
+        const res = await createStudyTask(token, todayPlan.id, {
+          subject: '综合备考',
+          title,
+          task_type: 'review',
+          planned_minutes: plannedMinutes,
+          sort_order: (todayPlan.tasks || []).length,
+          notes: `待复习 ${srsSummary.dueCount} 张 / 新卡 ${srsSummary.newCount} 张 / 顽固卡 ${srsSummary.leechCount} 张`,
+        });
+        if (isTodaySelected) {
+          setSelectedPlan((prev) =>
+            prev ? { ...prev, tasks: [...(prev.tasks || []), res.task] } : prev
+          );
+        }
+      } else {
+        const res = await saveStudyPlan(token, {
+          plan_date: todayDate,
+          title: `${todayDate} 学习计划`,
+          target_minutes: defaultTargetMinutesRef.current,
+          source: 'manual',
+          tasks: [
+            {
+              subject: '综合备考',
+              title,
+              task_type: 'review',
+              planned_minutes: plannedMinutes,
+              sort_order: 0,
+              notes: `待复习 ${srsSummary.dueCount} 张 / 新卡 ${srsSummary.newCount} 张 / 顽固卡 ${srsSummary.leechCount} 张`,
+            },
+          ],
+        });
+        if (isTodaySelected) {
+          setSelectedPlan(res.plan);
+        }
+      }
+
+      setSrsTaskAddedToday(true);
+      onNotify?.('success', `已加入今日任务：「${title}」（预计 ${plannedMinutes} 分钟）`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '加入今日任务失败';
+      onNotify?.('error', msg);
+    } finally {
+      srsTaskLockRef.current = false;
+      setAddingSrsTask(false);
+    }
+  };
+
   const handleDeleteSessionRecord = async (sess: StudySessionRecord) => {
     if (sessionDeleteBusyId) return;
     setSessionDeleteBusyId(sess.id);
@@ -890,6 +1021,84 @@ export const StudyDashboardTab: React.FC<StudyDashboardTabProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Compact Today SRS Flashcard Status Strip (Silently omitted when SRS tables unavailable) */}
+      {srsSummary && (
+        <section
+          aria-label="今日知识点翻卡状态"
+          className="academic-card rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+        >
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs min-w-0">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)] whitespace-nowrap">
+              <Layers className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+              今日知识点翻卡
+            </span>
+            <div className="flex flex-wrap items-center gap-2 tabular-nums">
+              <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-medium">
+                待复习 <strong>{srsSummary.dueCount}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium">
+                新卡 <strong>{srsSummary.newCount}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-[var(--bg-subtle)] text-[var(--text-secondary)] font-medium">
+                今日已翻 <strong className="text-[var(--text-primary)]">{srsSummary.reviewedToday}</strong>
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-medium ${
+                  srsSummary.leechCount > 0
+                    ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    : 'bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                }`}
+              >
+                <Flame className="w-3 h-3" />
+                顽固卡 <strong>{srsSummary.leechCount}</strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={
+                addingSrsTask ||
+                srsTaskAddedToday ||
+                srsSummary.dueCount + srsSummary.newCount === 0
+              }
+              onClick={() => void handleAddSrsTaskToTodayPlan()}
+              title={
+                srsSummary.dueCount + srsSummary.newCount === 0
+                  ? '今日暂无待翻卡片'
+                  : `向今日学习计划插入「${formatSrsDailyTaskTitle(
+                      srsSummary.totalInQueue || srsSummary.dueCount + srsSummary.newCount
+                    )}」（约 ${computeSrsTaskMinutes(
+                      srsSummary.totalInQueue || srsSummary.dueCount + srsSummary.newCount
+                    )} 分钟）`
+              }
+              className="min-h-[34px] px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
+            >
+              {addingSrsTask ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : srsTaskAddedToday ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <Plus className="w-3.5 h-3.5 text-[var(--accent-text)]" />
+              )}
+              {srsTaskAddedToday ? '已加入今日任务' : '一键加入今日任务'}
+            </button>
+
+            {onOpenKnowledgeReview && (
+              <button
+                type="button"
+                onClick={onOpenKnowledgeReview}
+                className="min-h-[34px] px-3.5 py-1.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                开始翻卡
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {dataError && (
         <div className="academic-card rounded-2xl p-3.5 border-red-300 dark:border-red-800/70 flex flex-wrap items-center justify-between gap-3 text-xs text-red-700 dark:text-red-300">

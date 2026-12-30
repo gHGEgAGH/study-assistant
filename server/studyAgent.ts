@@ -19,6 +19,13 @@ import {
   toChinaIsoDate,
   type SchedulerAttemptInput,
 } from './reviewScheduler.ts';
+import {
+  buildAnalyticsAiReportSrsSection,
+  computeSrsAnalyticsOverview,
+  type SrsOverviewCardRowInput,
+  type SrsOverviewReviewRowInput,
+} from '../src/lib/srsPhase3.ts';
+import type { SrsAnalyticsOverview } from '../src/types.ts';
 
 export interface ExamGoalConfig {
   exam_year: number;
@@ -195,6 +202,7 @@ export interface DeterministicStudyAnalytics {
     summaryNote: string;
   };
   goalConfig: ExamGoalConfig | null;
+  srsOverview: SrsAnalyticsOverview | null;
 }
 
 export interface StudyQualityAiReport {
@@ -426,6 +434,7 @@ export function computeDeterministicStudyAnalytics(params: {
   weakPoints: AnalyticsWeakPointInput[];
   repracticeExamsCount?: number;
   goalConfig?: ExamGoalConfig | null;
+  srsOverview?: SrsAnalyticsOverview | null;
 }): DeterministicStudyAnalytics {
   const today = params.today || getChinaTodayDate();
   const days = Math.min(90, Math.max(7, Math.round(Number(params.days) || 14)));
@@ -1061,6 +1070,7 @@ export function computeDeterministicStudyAnalytics(params: {
         : '部分维度观测样本不足（详见各维度缺失数据说明），系统不会对缺失维度虚构掌握度。',
     },
     goalConfig: params.goalConfig || null,
+    srsOverview: params.srsOverview ?? null,
   };
 }
 
@@ -1130,6 +1140,57 @@ async function fetchPaginatedRows<T>(
   return results;
 }
 
+async function safeFetchUserSrsOverview(
+  admin: ReturnType<typeof getAdminSupabase>,
+  userId: string,
+  today: string
+): Promise<SrsAnalyticsOverview | null> {
+  try {
+    const since30d = addDaysIsoDate(today, -29);
+    const [cardsData, reviews30d] = await Promise.all([
+      fetchPaginatedRows<SrsOverviewCardRowInput>(
+        async (from, to) => {
+          const res = await admin
+            .from('knowledge_cards')
+            .select(
+              'id, subject, sub_module, chapter, front, card_status, srs_state, is_leech, interval_days, reps, lapses, due_date, due_at'
+            )
+            .eq('user_id', userId)
+            .neq('card_status', 'archived')
+            .order('id', { ascending: true })
+            .range(from, to);
+          return { data: res.data as SrsOverviewCardRowInput[] | null, error: res.error };
+        },
+        { maxPages: 5 }
+      ),
+      fetchPaginatedRows<SrsOverviewReviewRowInput>(
+        async (from, to) => {
+          const res = await admin
+            .from('knowledge_card_reviews')
+            .select('rating, study_date, subject, duration_ms')
+            .eq('user_id', userId)
+            .gte('study_date', since30d)
+            .order('study_date', { ascending: false })
+            .order('id', { ascending: true })
+            .range(from, to);
+          return { data: res.data as SrsOverviewReviewRowInput[] | null, error: res.error };
+        },
+        { maxPages: 5 }
+      ),
+    ]);
+
+    return computeSrsAnalyticsOverview({
+      cards: cardsData,
+      reviews30d,
+      todayYmd: today,
+      nowMs: Date.now(),
+      normalizeSubject: (s) => normalizeSubjectName(s) || s.trim() || '综合备考',
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function buildUserDeterministicAnalytics(params: {
   userId: string;
   days?: number;
@@ -1167,6 +1228,7 @@ export async function buildUserDeterministicAnalytics(params: {
     weakRes,
     repracticeExamsRes,
     goalConfig,
+    srsOverview,
   ] = await Promise.all([
     fetchPaginatedRows<AnalyticsSessionInput>(async (from, to) => {
       const res = await admin
@@ -1237,6 +1299,7 @@ export async function buildUserDeterministicAnalytics(params: {
       .eq('user_id', userId)
       .eq('mode', '错题重练'),
     params.goalConfig !== undefined ? Promise.resolve(params.goalConfig) : loadUserExamGoalConfig(userId),
+    safeFetchUserSrsOverview(admin, userId, today),
   ]);
 
   if (dailyRevRes.error) throw dailyRevRes.error;
@@ -1294,6 +1357,7 @@ export async function buildUserDeterministicAnalytics(params: {
     weakPoints: (weakRes.data || []) as AnalyticsWeakPointInput[],
     repracticeExamsCount: repracticeExamsRes.count || 0,
     goalConfig,
+    srsOverview,
   });
 }
 
@@ -1315,7 +1379,12 @@ export async function generateStudyQualityAiReport(params: {
 
   const tomorrowDate = addDaysIsoDate(analytics.today, 1);
 
-  if (!analytics.dataSufficiency.hasAnyData) {
+  const hasSrsData = Boolean(
+    analytics.srsOverview &&
+      (analytics.srsOverview.totalActive > 0 || analytics.srsOverview.reviews7d > 0)
+  );
+
+  if (!analytics.dataSufficiency.hasAnyData && !hasSrsData) {
     return {
       sufficient_data: false,
       usedProvider: 'rule_guard',
@@ -1368,7 +1437,10 @@ export async function generateStudyQualityAiReport(params: {
     overdue_count: analytics.overdueCount,
     repeated_error_alerts: analytics.repeatedErrorAlerts.slice(0, 10),
     trend_7d_summary: analytics.trend7d,
+    srs_overview: analytics.srsOverview,
   };
+
+  const srsAiPromptSection = buildAnalyticsAiReportSrsSection(analytics.srsOverview);
 
   const systemInstruction = `你是 Stepwise 考研学习中心的轻量统一编排助手（涵盖三个逻辑角色：Learning Analyst 学习分析师、Review Scheduler 复习调度顾问、Study Planner 规划助手）。
 请严格基于后端确定性计算出的真实统计 JSON 生成结构化学习质量报告。
@@ -1378,7 +1450,8 @@ export async function generateStudyQualityAiReport(params: {
 2. 任何 sufficientData === false 的三维指标（理解度/应用度/稳定度），必须在结论中明确标出“数据不足”并引用 missingDataNotes，绝不推测或脑补其水平。
 3. 严禁修改任何掌握度数字或复习调度日期（due_date）；Review Scheduler 角色只能根据 repeated_error_alerts 与 due_today_count/overdue_count 提出优先复习建议与练习模式建议。
 4. Study Planner 角色输出的是“未确认的明日/下一周期任务草稿（unconfirmed_plan_draft）”，必须明确注明需由用户亲自点击确认才会写入学习计划，不得替用户直接生效。
-5. 每条主要归因必须附带可核对的数据依据（例如具体分钟数、比例、重复次数）。
+5. 每条主要归因必须附带可核对的数据依据（例如具体分钟数、比例、重复次数、SRS 记忆保持率或顽固卡数）。
+6. 若输入包含 srs_overview，Learning Analyst 必须综合评估「做题输出 + 知识点记忆保持率」，指出例如「做题少但记忆保持率高」或「顽固卡堆积 / 到期卡积压」等具体现象。
 
 仅返回合法 JSON，结构如下：
 {
@@ -1428,7 +1501,7 @@ export async function generateStudyQualityAiReport(params: {
       factPayload,
       null,
       2
-    )}`,
+    )}\n\n${srsAiPromptSection}`,
     provider: params.provider || 'auto',
   });
 

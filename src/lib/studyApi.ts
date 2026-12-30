@@ -18,6 +18,7 @@ import type {
   ReviewScheduleRecord,
   ReviewScheduleStatus,
   ReviewSourceType,
+  SrsDailySummary,
   StudyAnalyticsResponse,
   StudyPlanRecord,
   StudyPlanSource,
@@ -277,11 +278,13 @@ export async function fetchDailyReview(
   review: DailyReviewRecord | null;
   liveStats: DailyReviewLiveStats;
   dayContext: DailyReviewDayContext;
+  srs_today?: SrsDailySummary | null;
 }> {
   return apiFetch<{
     review: DailyReviewRecord | null;
     liveStats: DailyReviewLiveStats;
     dayContext: DailyReviewDayContext;
+    srs_today?: SrsDailySummary | null;
   }>(`/api/study/daily-reviews?date=${encodeURIComponent(date)}`, token);
 }
 

@@ -75,6 +75,8 @@ export interface KnowledgeDeckTabProps {
   subjects: SubjectConfig[];
   materials?: StudyMaterial[];
   srsReady: boolean;
+  initialOnlyLeech?: boolean;
+  leechJumpSeq?: number;
   onNotify?: (type: 'success' | 'error', message: string) => void;
   onSchemaMissing?: () => void;
   onGoReview?: () => void;
@@ -272,6 +274,8 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
   subjects,
   materials = [],
   srsReady,
+  initialOnlyLeech = false,
+  leechJumpSeq = 0,
   onNotify,
   onSchemaMissing,
   onGoReview,
@@ -294,8 +298,22 @@ export const KnowledgeDeckTab: React.FC<KnowledgeDeckTabProps> = ({
   const [searchInput, setSearchInput] = useState<string>('');
   const [debouncedQuery, setDebouncedQuery] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<DeckStatusFilter>('all');
-  const [onlyLeech, setOnlyLeech] = useState<boolean>(false);
+  const [onlyLeech, setOnlyLeech] = useState<boolean>(initialOnlyLeech);
   const [page, setPage] = useState<number>(1);
+
+  // 从学习分析「顽固卡 Top 5」跳入时，自动激活顽固卡筛选并重置其他限制条件
+  useEffect(() => {
+    if (leechJumpSeq > 0 && initialOnlyLeech) {
+      setOnlyLeech(true);
+      setSelectedSubject('');
+      setSelectedSubModule('');
+      setSelectedChapter('');
+      setStatusFilter('all');
+      setSearchInput('');
+      setDebouncedQuery('');
+      setPage(1);
+    }
+  }, [leechJumpSeq, initialOnlyLeech]);
 
   // 数据状态
   const [loadingList, setLoadingList] = useState<boolean>(true);
