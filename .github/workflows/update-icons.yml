@@ -1,0 +1,64 @@
+name: Update app icons
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'public/icon.svg'
+      - '.github/workflows/update-icons.yml'
+permissions:
+  contents: write
+jobs:
+  icons:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pillow
+      - name: Generate icon sizes from public/icon.svg
+        run: |
+          python3 - <<'PY'
+          import base64, io, os, re
+          from PIL import Image
+          svg = open('public/icon.svg').read()
+          m = re.search(r'data:image/png;base64,([A-Za-z0-9+/=]+)', svg)
+          src = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert('RGB')
+          def save(im, size, path, fmt=None):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              im.resize((size, size), Image.LANCZOS).save(path, format=fmt)
+              print(path, size)
+          # maskable / adaptive foreground: shrink into safe zone on navy sampled from corner
+          bg = src.getpixel((4, 4))
+          def padded(ratio=0.8):
+              canvas = Image.new('RGB', src.size, bg)
+              inner = int(src.size[0] * ratio)
+              canvas.paste(src.resize((inner, inner), Image.LANCZOS),
+                           ((src.size[0]-inner)//2, (src.size[1]-inner)//2))
+              return canvas
+          maskable = padded()
+          save(src, 192, 'public/pwa-192x192.png')
+          save(src, 512, 'public/pwa-512x512.png')
+          save(maskable, 512, 'public/pwa-maskable-512x512.png')
+          save(src, 180, 'public/apple-touch-icon.png')
+          for s in (48, 72, 96, 128, 192, 256, 512):
+              save(src, s, f'native-shell/capacitor/icons/icon-{s}.webp', 'WEBP')
+          save(src, 512, 'native-shell/capacitor/assets/icon-only.png')
+          save(maskable, 512, 'native-shell/capacitor/assets/icon-foreground.png')
+          save(src, 512, 'native-shell/capacitor/assets/splash.png')
+          densities = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+          for name, s in densities.items():
+              base = f'native-shell/capacitor/android/app/src/main/res/mipmap-{name}'
+              save(src, s, f'{base}/ic_launcher.png')
+              save(src, s, f'{base}/ic_launcher_round.png')
+              save(maskable, int(s * 2.25), f'{base}/ic_launcher_foreground.png')
+          PY
+      - name: Commit generated icons
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add public native-shell/capacitor/icons native-shell/capacitor/assets native-shell/capacitor/android/app/src/main/res
+          if git diff --cached --quiet; then echo 'No icon changes'; exit 0; fi
+          git commit -m 'chore: regenerate app icon sizes from icon.svg'
+          git push
