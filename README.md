@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`dd093d2` · 2026-12-30 · 创建 update-icons.yml
+- **最新提交**：`2896ae2` · 2026-12-30 · chore: trigger icon regeneration
 - **代码规模**：`src/` + `server/` 业务代码 68 个文件 / 67,706 行；单测 6 个文件 / 41 个 `test()` 块
 - **后端路由**：97 条（`server.ts` + `server/*.ts`）
 - **前端组件**：28 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 5 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `2896ae2` 2026-12-30 chore: trigger icon regeneration
+  - `c04c553` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `dd093d2` 2026-12-30 创建 update-icons.yml
   - `eb49dea` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `4dcac93` 2026-12-30 feat: update Stepwise app icon
   - `23aeab3` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `1a358c5` 2026-12-29 feat(stepwise): Batch 2 — 整张答题卡识别批改（方案 C 两段式混合架构）
-  - `d7ca2c9` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
