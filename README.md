@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`c7e4915` · 2026-12-31 · feat(stepwise): native shell 切到自建服务器 stepwise.182.92.8.199.nip.io (v1.4/versionCode 5, cleartext+allowMixedContent)
-- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,864 行；单测 11 个文件 / 72 个 `test()` 块
+- **最新提交**：`56b5636` · 2026-12-31 · chore(stepwise): 设置页删掉 PWA 图标与 Render 保活说明两个冗余区块
+- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,704 行；单测 11 个文件 / 72 个 `test()` 块
 - **后端路由**：114 条（`server.ts` + `server/*.ts`）
 - **前端组件**：35 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 7 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `56b5636` 2026-12-31 chore(stepwise): 设置页删掉 PWA 图标与 Render 保活说明两个冗余区块
+  - `8a17015` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `c7e4915` 2026-12-31 feat(stepwise): native shell 切到自建服务器 stepwise.182.92.8.199.nip.io (v1.4/versionCode 5, cleartext+allowMixedContent)
   - `bc4345e` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `c79827f` 2026-12-31 feat(stepwise): 壁纸配置云端同步，换 APK 版本/设备不丢失
   - `23b91c0` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `23ed5e9` 2026-12-31 fix(stepwise): 补齐其余错题查询的外键指定
-  - `708d015` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
