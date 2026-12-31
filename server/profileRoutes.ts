@@ -372,4 +372,69 @@ export function registerProfileRoutes(
       res.status(404).end();
     }
   });
+
+  // 6. 壁纸配置云端同步（存 storage，避免换 APK 版本/清缓存丢失本地壁纸）
+  const wallpaperConfigPath = (uid: string) => `${uid}/wallpaper/config.json`;
+  const wallpaperImagePath = (uid: string) => `${uid}/wallpaper/image.webp`;
+
+  app.get('/api/profile/wallpaper', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const admin = getAdminSupabase();
+      const { data, error } = await admin.storage
+        .from(AVATAR_BUCKET)
+        .download(wallpaperConfigPath(req.authUser!.id));
+      if (error || !data) { res.json({ config: null }); return; }
+      const config = JSON.parse(await data.text());
+      res.json({ config });
+    } catch { res.json({ config: null }); }
+  });
+
+  app.put('/api/profile/wallpaper', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const userId = req.authUser!.id;
+      const admin = getAdminSupabase();
+      const config = { ...((req.body || {}).config || {}) } as Record<string, unknown>;
+      const dataUrl = typeof config.customDataUrl === 'string' ? config.customDataUrl : '';
+      if (dataUrl.startsWith('data:')) {
+        const base64 = dataUrl.split(',')[1] || '';
+        if (base64.length > 4 * 1024 * 1024) {
+          res.status(400).json({ error: '壁纸图片过大。' }); return;
+        }
+        const { error: upErr } = await admin.storage
+          .from(AVATAR_BUCKET)
+          .upload(wallpaperImagePath(userId), Buffer.from(base64, 'base64'), {
+            contentType: 'image/webp', upsert: true,
+          });
+        if (upErr) throw new Error(upErr.message);
+        config.customDataUrl = `/api/profile/wallpaper-asset/${userId}?v=${Date.now()}`;
+      }
+      const { error } = await admin.storage
+        .from(AVATAR_BUCKET)
+        .upload(wallpaperConfigPath(userId), Buffer.from(JSON.stringify(config)), {
+          contentType: 'application/json', upsert: true,
+        });
+      if (error) throw new Error(error.message);
+      res.json({ config });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : '保存壁纸失败' });
+    }
+  });
+
+  app.get('/api/profile/wallpaper-asset/:userId', async (req, res) => {
+    try {
+      const { userId } = req.params;
+      if (!UUID_REGEX.test(userId)) { res.status(404).end(); return; }
+      const admin = getAdminSupabase();
+      const { data, error } = await admin.storage
+        .from(AVATAR_BUCKET)
+        .download(wallpaperImagePath(userId));
+      if (error || !data) { res.status(404).end(); return; }
+      const buf = Buffer.from(await data.arrayBuffer());
+      if (!buf.length) { res.status(404).end(); return; }
+      res.setHeader('Content-Type', detectImageContentType(buf, data.type));
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch { res.status(404).end(); }
+  });
 }

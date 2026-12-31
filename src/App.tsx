@@ -554,11 +554,26 @@ export default function App() {
     applyWallpaperStateToDocument(wallpaper);
   }, [wallpaper]);
 
+  const wallpaperTokenRef = useRef('');
+  const wallpaperSyncTimerRef = useRef<number | null>(null);
+  const syncWallpaperToCloud = useCallback((next: WallpaperConfig) => {
+    const tk = wallpaperTokenRef.current;
+    if (!tk) return;
+    if (wallpaperSyncTimerRef.current) window.clearTimeout(wallpaperSyncTimerRef.current);
+    wallpaperSyncTimerRef.current = window.setTimeout(() => {
+      apiFetch('/api/profile/wallpaper', tk, {
+        method: 'PUT',
+        body: JSON.stringify({ config: next }),
+      }).catch(() => {});
+    }, 800);
+  }, []);
+
   const handleWallpaperChange = useCallback((next: WallpaperConfig) => {
     setWallpaper(next);
-    saveWallpaperConfig(next);
+    try { saveWallpaperConfig(next); } catch { /* 云端为准，本地超额忽略 */ }
     applyWallpaperStateToDocument(next);
-  }, []);
+    syncWallpaperToCloud(next);
+  }, [syncWallpaperToCloud]);
 
   useEffect(() => {
     applyPwaIconToDocument(pwaIconState);
@@ -683,6 +698,27 @@ export default function App() {
   }, [supabase]);
 
   const token = session?.access_token || '';
+  wallpaperTokenRef.current = token;
+
+  // 登录后拉取云端壁纸（换 APK 版本/设备不丢失）；云端为空且本地有壁纸则上传迁移
+  useEffect(() => {
+    if (!token) return;
+    let cancelled = false;
+    apiFetch<{ config: WallpaperConfig | null }>('/api/profile/wallpaper', token)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.config) {
+          setWallpaper(res.config);
+          try { saveWallpaperConfig(res.config); } catch { /* ignore */ }
+          applyWallpaperStateToDocument(res.config);
+        } else {
+          const local = getStoredWallpaper();
+          if (local.mode !== 'none') syncWallpaperToCloud(local);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [token, syncWallpaperToCloud]);
 
   // 登录后携带鉴权 token 刷新一次配置，获取已脱敏保护的完整模型显示名称
   useEffect(() => {
