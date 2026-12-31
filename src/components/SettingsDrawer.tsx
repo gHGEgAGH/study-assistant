@@ -1317,7 +1317,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               </div>
             )}
           </section>
-
+        </div>
 
         {/* Footer: Account & Sign Out */}
         <div className="px-5 pt-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2.5 shrink-0">
