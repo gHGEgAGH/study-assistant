@@ -303,7 +303,7 @@ export async function safeEnqueueReviewSchedule(params: {
 }
 
 const REVIEW_SCHEDULE_SELECT =
-  '*, wrong_questions(id, subject, unit_tag, error_reason, mastery_status, questions(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)';
+  '*, wrong_questions(id, subject, unit_tag, error_reason, mastery_status, questions!wrong_questions_question_id_fkey(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)';
 
 /**
  * 确定性重算一条复习调度记录并持久化到 review_schedule 表（供复习提交与串讲验收共用）
@@ -1454,7 +1454,7 @@ export function registerStudyRoutes(
       admin
         .from('wrong_questions')
         .select(
-          'id, subject, unit_tag, score, max_score, error_reason, mastery_status, created_at, questions(id, stem, q_type, knowledge_point)'
+          'id, subject, unit_tag, score, max_score, error_reason, mastery_status, created_at, questions!wrong_questions_question_id_fkey(id, stem, q_type, knowledge_point)'
         )
         .eq('user_id', userId)
         .gte('created_at', startIso)

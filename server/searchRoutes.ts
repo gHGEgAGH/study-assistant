@@ -329,7 +329,7 @@ export function registerSearchRoutes(app: Express): void {
           let directQuery = admin
             .from('wrong_questions')
             .select(
-              'id, question_id, subject, unit_tag, ai_feedback, error_reason, thought_process, mastery_status, score, max_score, created_at, questions(id, stem, knowledge_point, q_type)'
+              'id, question_id, subject, unit_tag, ai_feedback, error_reason, thought_process, mastery_status, score, max_score, created_at, questions!wrong_questions_question_id_fkey(id, stem, knowledge_point, q_type)'
             )
             .eq('user_id', userId)
             .or(buildPostgrestOrIlike(['ai_feedback', 'error_reason', 'unit_tag', 'thought_process'], q))
@@ -359,7 +359,7 @@ export function registerSearchRoutes(app: Express): void {
             let byQQuery = admin
               .from('wrong_questions')
               .select(
-                'id, question_id, subject, unit_tag, ai_feedback, error_reason, thought_process, mastery_status, score, max_score, created_at, questions(id, stem, knowledge_point, q_type)'
+                'id, question_id, subject, unit_tag, ai_feedback, error_reason, thought_process, mastery_status, score, max_score, created_at, questions!wrong_questions_question_id_fkey(id, stem, knowledge_point, q_type)'
               )
               .eq('user_id', userId)
               .in('question_id', matchedQIds)

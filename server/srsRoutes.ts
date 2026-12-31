@@ -1853,7 +1853,7 @@ export function registerSrsRoutes(app: Express, deps?: RegisterSrsRoutesDeps): v
       const { data: wqData, error: wqErr } = await admin
         .from('wrong_questions')
         .select(
-          'id, subject, unit_tag, error_reason, ai_feedback, thought_process, questions(id, q_type, knowledge_point, stem, answer, analysis)'
+          'id, subject, unit_tag, error_reason, ai_feedback, thought_process, questions!wrong_questions_question_id_fkey(id, q_type, knowledge_point, stem, answer, analysis)'
         )
         .eq('id', wrongId)
         .eq('user_id', userId)
