@@ -2493,7 +2493,7 @@ ${params.thoughtProcess}
         const admin = getAdminSupabase();
         const { data: row, error: findErr } = await admin
           .from('wrong_questions')
-          .select('*, questions(id, q_type, knowledge_point, stem, answer, analysis)')
+          .select('*, questions!wrong_questions_question_id_fkey(id, q_type, knowledge_point, stem, answer, analysis)')
           .eq('id', wrongId)
           .eq('user_id', req.authUser!.id)
           .single();
@@ -2592,7 +2592,7 @@ ${params.thoughtProcess}
     const admin = getAdminSupabase();
     const { data: rows, error } = await admin
       .from('wrong_questions')
-      .select('*, questions(knowledge_point, stem, q_type)')
+      .select('*, questions!wrong_questions_question_id_fkey(knowledge_point, stem, q_type)')
       .eq('user_id', params.userId)
       .in('id', params.wrongQuestionIds);
 
@@ -3200,7 +3200,7 @@ ${params.thoughtProcess}
       const normStem = cleanStem.replace(/\s+/g, '').toLowerCase();
       const { data: existingWrongs } = await admin
         .from('wrong_questions')
-        .select('id, error_reason, mastery_status, ai_feedback, questions(id, stem)')
+        .select('id, error_reason, mastery_status, ai_feedback, questions!wrong_questions_question_id_fkey(id, stem)')
         .eq('user_id', req.authUser!.id)
         .eq('subject', subj)
         .order('created_at', { ascending: false })
@@ -4448,7 +4448,7 @@ ${params.thoughtProcess}
         if (kpSet.size > 0) {
           const { data: wrongRows } = await admin
             .from('wrong_questions')
-            .select('id, unit_tag, mastery_status, questions(knowledge_point)')
+            .select('id, unit_tag, mastery_status, questions!wrong_questions_question_id_fkey(knowledge_point)')
             .eq('user_id', userId)
             .eq('subject', archive.subject);
 
@@ -5808,7 +5808,7 @@ ${params.thoughtProcess}
             const { data: rRow, error: rErr } = await admin
               .from('review_schedule')
               .select(
-                '*, wrong_questions(*, questions(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)'
+                '*, wrong_questions(*, questions!wrong_questions_question_id_fkey(id, q_type, stem, options_json, answer, analysis, knowledge_point, score_points)), weak_points(id, subject, sub_module, knowledge_point, hit_count, mastery_score, ai_summary)'
               )
               .eq('id', cleanContextId)
               .eq('user_id', userId)

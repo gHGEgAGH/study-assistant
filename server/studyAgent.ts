@@ -1313,7 +1313,7 @@ export async function buildUserDeterministicAnalytics(params: {
       .limit(30),
     admin
       .from('wrong_questions')
-      .select('id, subject, error_reason, thought_process, mastery_status, created_at, questions(knowledge_point)')
+      .select('id, subject, error_reason, thought_process, mastery_status, created_at, questions!wrong_questions_question_id_fkey(knowledge_point)')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
       .limit(300),
@@ -2051,7 +2051,7 @@ export async function buildUserSyllabusHeatmap(userId: string): Promise<Syllabus
       .limit(300),
     admin
       .from('wrong_questions')
-      .select('id, subject, unit_tag, mastery_status, created_at, questions(knowledge_point)')
+      .select('id, subject, unit_tag, mastery_status, created_at, questions!wrong_questions_question_id_fkey(knowledge_point)')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
       .limit(1000),

@@ -1480,7 +1480,7 @@ export function registerStudyRoutes(
         .limit(12),
       admin
         .from('wrong_questions')
-        .select('id, subject, error_reason, mastery_status, created_at, questions(knowledge_point)')
+        .select('id, subject, error_reason, mastery_status, created_at, questions!wrong_questions_question_id_fkey(knowledge_point)')
         .eq('user_id', userId)
         .order('created_at', { ascending: false })
         .limit(200),
