@@ -110,13 +110,13 @@
       <div class="logo">SW</div>
       <h1>Stepwise</h1>
       <div class="spinner" id="spinner"></div>
-      <p id="status">正在连接云端服务（若 Render 免费实例刚休眠，唤醒约需 30–50 秒）...</p>
+      <p id="status">正在连接服务器...</p>
       <button class="btn" id="retryBtn" type="button">重试连接工作台</button>
     </main>
 
     <script>
-      // Replace with your live Render HTTPS domain before syncing Capacitor
-      const REMOTE_URL = 'https://study-assistant-31g4.onrender.com';
+      // Live server URL (self-hosted, HTTP)
+      const REMOTE_URL = 'http://stepwise.182.92.8.199.nip.io';
       const statusEl = document.getElementById('status');
       const retryBtn = document.getElementById('retryBtn');
       const spinnerEl = document.getElementById('spinner');
@@ -137,7 +137,7 @@
         const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
         if (elapsedSec >= 6) {
           statusEl.textContent =
-            '正在唤醒云端服务（已等待 ' + elapsedSec + ' 秒，Render 免费版冷启动通常需 30–50 秒）...';
+            '正在连接服务器（已等待 ' + elapsedSec + ' 秒）...';
         }
 
         try {

@@ -4,9 +4,9 @@
   "webDir": "www",
   "server": {
     "androidScheme": "https",
-    "cleartext": false,
+    "cleartext": true,
     "allowNavigation": [
-      "study-assistant-31g4.onrender.com",
+      "stepwise.182.92.8.199.nip.io",
       "*.supabase.co"
     ]
   },
@@ -31,7 +31,7 @@
     }
   },
   "android": {
-    "allowMixedContent": false,
+    "allowMixedContent": true,
     "captureInput": true,
     "webContentsDebuggingEnabled": false
   },

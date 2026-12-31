@@ -73,13 +73,13 @@
     <main class="card">
       <h1>暂时无法连接云端工作台</h1>
       <p id="msg">
-        可能是当前设备未联网，或 Render 免费实例正在冷启动唤醒中（通常 30–50 秒）。请确认网络正常后点击下方按钮重新唤醒并进入。
+        可能是当前设备未联网，或服务器暂时不可用。请确认网络正常后点击下方按钮重试。
       </p>
-      <button id="reloadBtn" type="button">重新唤醒并进入 App</button>
+      <button id="reloadBtn" type="button">重试进入 App</button>
     </main>
 
     <script>
-      const REMOTE_URL = 'https://REPLACE_WITH_YOUR_RENDER_APP.onrender.com';
+      const REMOTE_URL = 'http://stepwise.182.92.8.199.nip.io';
       const btn = document.getElementById('reloadBtn');
       const msg = document.getElementById('msg');
 
@@ -96,7 +96,7 @@
           // Keep user on offline page if unreachable
         }
         btn.disabled = false;
-        btn.textContent = '重新唤醒并进入 App';
+        btn.textContent = '重试进入 App';
         msg.textContent = '云端服务仍在唤醒或网络未恢复，请稍候 10 秒再点一次重试。';
       });
     </script>
