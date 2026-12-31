@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`c29027e` · 2026-12-31 · feat(stepwise): Batch 6 — GAP-12 全局检索 + GAP-13 作文趋势/语料收藏 + GAP-14 倒计时阶段/.ics + GAP-11 政治入口
-- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,756 行；单测 11 个文件 / 72 个 `test()` 块
+- **最新提交**：`7887688` · 2026-12-31 · fix(stepwise): 昵称输入不被资料刷新清空，保存请求正常发出
+- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,763 行；单测 11 个文件 / 72 个 `test()` 块
 - **后端路由**：112 条（`server.ts` + `server/*.ts`）
 - **前端组件**：35 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 7 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `7887688` 2026-12-31 fix(stepwise): 昵称输入不被资料刷新清空，保存请求正常发出
+  - `574527e` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `c29027e` 2026-12-31 feat(stepwise): Batch 6 — GAP-12 全局检索 + GAP-13 作文趋势/语料收藏 + GAP-14 倒计时阶段/.ics + GAP-11 政治入口
   - `deae08a` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `78a372d` 2026-12-31 feat(stepwise): Batch 5 — GAP-08 考纲热力图 + GAP-06 真题打卡 + GAP-10 Streak/180天热力图/报告持久化
   - `d752db5` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `09338bc` 2026-12-31 feat(stepwise): 顶栏用户头像+用户名 / 个人资料（user_profiles + 头像上传裁剪）
-  - `cf2ca2a` 2026-12-30 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
