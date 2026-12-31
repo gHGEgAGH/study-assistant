@@ -234,9 +234,15 @@ export const UserMenu: React.FC<UserMenuProps> = ({
 
   useEffect(() => cleanupCropObjectUrl, [cleanupCropObjectUrl]);
 
-  // Reset modal form whenever opened
+  // Reset modal form only on the closed -> open transition.
+  // Do NOT depend on profile.display_name: a profile refresh while the modal
+  // is open (e.g. avatar upload completing) would wipe the typed nickname,
+  // making nameChanged false so the nickname PATCH never fires.
+  const wasEditModalOpenRef = useRef(false);
   useEffect(() => {
-    if (!editModalOpen) return;
+    const justOpened = editModalOpen && !wasEditModalOpenRef.current;
+    wasEditModalOpenRef.current = editModalOpen;
+    if (!justOpened) return;
     setDraftName(profile?.display_name || '');
     setPendingRemoveAvatar(false);
     setErrorMsg('');
@@ -244,7 +250,8 @@ export const UserMenu: React.FC<UserMenuProps> = ({
     setCropImg(null);
     setZoom(1);
     setOffset({ x: 0, y: 0 });
-  }, [editModalOpen, profile?.display_name, cleanupCropObjectUrl]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editModalOpen, cleanupCropObjectUrl]);
 
   // Popover click-outside & Esc
   useEffect(() => {
