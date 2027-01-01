@@ -13,18 +13,18 @@
 - **用户**：陆贞亮（个人项目：自用 + 作品集；他本人考研 11408）
 
 <!-- AUTO:PROJECT_MEMORY:START -->
-- **当前 HEAD**：`322961b`（2027-01-01）feat(stepwise): 启动屏统一竖版 loading.gif，壳页与 Web boot 屏视觉连续 (v1.5/versionCode 6)
-- **代码规模**：84 个文件 / 80,721 行（`src/`+`server/`，不含测试）；单测 11 个文件 / 72 个 `test()` 块
+- **当前 HEAD**：`16afcf0`（2027-01-01）fix(stepwise): Web 启动屏响应式，竖屏 cover 桌面 contain 不裁切
+- **代码规模**：84 个文件 / 80,719 行（`src/`+`server/`，不含测试）；单测 11 个文件 / 72 个 `test()` 块
 - **后端路由**：114 条；**前端组件**：35 个
 - **迁移文件**：`20261225_f05_recompute_schedule_state.sql`、`20261225_gap01_exam_submissions.sql`、`20261225_srs_phase1.sql`、`20261230_batch1_gap03_variant_writeback.sql`、`20261230_batch2_sheet_grader_source.sql`、`20261230_batch5_past_exam_logs_and_reports.sql`、`20261231_user_profiles.sql`
 - **单测命令**：`npx tsx --test server/batch5.test.ts server/batch6.test.ts server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts`
 - **最近提交**：
+  - `16afcf0` 2027-01-01 fix(stepwise): Web 启动屏响应式，竖屏 cover 桌面 contain 不裁切
+  - `a96759c` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `322961b` 2027-01-01 feat(stepwise): 启动屏统一竖版 loading.gif，壳页与 Web boot 屏视觉连续 (v1.5/versionCode 6)
   - `2c55996` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `ad1c3ee` 2026-12-31 fix(stepwise): 补回设置页误删的闭合标签
   - `135089f` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `56b5636` 2026-12-31 chore(stepwise): 设置页删掉 PWA 图标与 Render 保活说明两个冗余区块
-  - `8a17015` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成，请勿手改。
 <!-- AUTO:PROJECT_MEMORY:END -->
