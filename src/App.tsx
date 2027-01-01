@@ -81,7 +81,7 @@ import {
   decideWallpaperRecoveryAction,
   decideWallpaperRetry,
   getWallpaperUploadDebounceMs,
-  isWallpaperDataUrl,
+  needsWallpaperImageUpload,
   mergeSyncedWallpaperConfig,
   reconcileCloudWallpaper,
   transitionWallpaperSyncStatus,
@@ -572,6 +572,21 @@ export default function App() {
     applyWallpaperStateToDocument(wallpaper);
   }, [wallpaper]);
 
+  // 视口方向变化（旋转/窗口拉伸跨横竖）时重选对应方向的壁纸版本
+  const [, setWallpaperOrientationTick] = useState(0);
+  useEffect(() => {
+    let lastLandscape = window.innerWidth >= window.innerHeight;
+    const onResize = () => {
+      const landscape = window.innerWidth >= window.innerHeight;
+      if (landscape !== lastLandscape) {
+        lastLandscape = landscape;
+        setWallpaperOrientationTick((t) => t + 1);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   const wallpaperTokenRef = useRef('');
   const wallpaperDebounceTimerRef = useRef<number | null>(null);
   const wallpaperRetryTimerRef = useRef<number | null>(null);
@@ -872,7 +887,7 @@ export default function App() {
       status: wallpaperSyncStatusRef.current,
       hasPendingSync: wallpaperPendingSyncRef.current,
       hasLoadedCloud: wallpaperLoadedCloudRef.current,
-      hasUnsyncedDataUrl: isWallpaperDataUrl(wallpaperRef.current.customDataUrl),
+      hasUnsyncedDataUrl: needsWallpaperImageUpload(wallpaperRef.current),
       manualTrigger: true,
     });
     if (action === 'none') {
@@ -1042,7 +1057,7 @@ export default function App() {
         status: wallpaperSyncStatusRef.current,
         hasPendingSync: wallpaperPendingSyncRef.current,
         hasLoadedCloud: wallpaperLoadedCloudRef.current,
-        hasUnsyncedDataUrl: isWallpaperDataUrl(wallpaperRef.current.customDataUrl),
+        hasUnsyncedDataUrl: needsWallpaperImageUpload(wallpaperRef.current),
         manualTrigger: false,
       });
       if (action === 'none') return;

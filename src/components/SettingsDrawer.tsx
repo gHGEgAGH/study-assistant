@@ -52,7 +52,7 @@ import {
   UploadPreferences,
 } from '../lib/materialIngest';
 import {
-  compressWallpaperImage,
+  processWallpaperUpload,
   DEFAULT_WALLPAPER_CONFIG,
   WALLPAPER_PRESETS,
   WallpaperConfig,
@@ -428,11 +428,13 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     setWallpaperError('');
     setProcessingWallpaper(true);
     try {
-      const dataUrl = await compressWallpaperImage(file);
+      const processed = await processWallpaperUpload(file);
       onWallpaperChange({
         ...wallpaper,
         mode: 'custom',
-        customDataUrl: dataUrl,
+        customDataUrl: processed.customDataUrl,
+        customPortraitUrl: processed.customPortraitUrl,
+        customLandscapeUrl: processed.customLandscapeUrl,
       });
     } catch (err) {
       setWallpaperError(err instanceof Error ? err.message : '壁纸处理失败');

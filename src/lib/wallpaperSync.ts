@@ -40,9 +40,16 @@ export function isWallpaperAssetUrl(url: string | null | undefined): boolean {
 
 /** 判断当前配置是否仍包含需要上传图片的 data: URL */
 export function needsWallpaperImageUpload(
-  config: Pick<WallpaperConfig, 'customDataUrl'> | null | undefined
+  config:
+    | Pick<WallpaperConfig, 'customDataUrl' | 'customPortraitUrl' | 'customLandscapeUrl'>
+    | null
+    | undefined
 ): boolean {
-  return isWallpaperDataUrl(config?.customDataUrl);
+  return (
+    isWallpaperDataUrl(config?.customDataUrl) ||
+    isWallpaperDataUrl(config?.customPortraitUrl) ||
+    isWallpaperDataUrl(config?.customLandscapeUrl)
+  );
 }
 
 /** 判断配置是否启用了预设/自定义壁纸（或持有本地自定义壁纸数据） */
@@ -64,6 +71,8 @@ export function areWallpaperConfigsEqual(
     na.mode === nb.mode &&
     na.presetId === nb.presetId &&
     na.customDataUrl === nb.customDataUrl &&
+    na.customPortraitUrl === nb.customPortraitUrl &&
+    na.customLandscapeUrl === nb.customLandscapeUrl &&
     na.wallpaperOpacity === nb.wallpaperOpacity &&
     na.overlayOpacity === nb.overlayOpacity &&
     na.cardOpacity === nb.cardOpacity &&
@@ -83,19 +92,16 @@ export function hasWallpaperImageChanged(
   prev: WallpaperConfig | null | undefined,
   next: WallpaperConfig
 ): boolean {
-  const prevUrl = (prev?.customDataUrl || '').trim();
-  const nextUrl = (next.customDataUrl || '').trim();
-
-  if (prevUrl === nextUrl) {
-    return false;
+  const fields = ['customDataUrl', 'customPortraitUrl', 'customLandscapeUrl'] as const;
+  for (const field of fields) {
+    const prevUrl = (prev?.[field] || '').trim();
+    const nextUrl = (next[field] || '').trim();
+    if (prevUrl === nextUrl) continue;
+    // data: URL 经服务端保存后被替换为资产 URL，属于同一张图完成同步，不算图片变更
+    if (isWallpaperDataUrl(prevUrl) && isWallpaperAssetUrl(nextUrl)) continue;
+    return true;
   }
-
-  // data: URL 经服务端保存后被替换为资产 URL，属于同一张图完成同步，不算图片变更
-  if (isWallpaperDataUrl(prevUrl) && isWallpaperAssetUrl(nextUrl)) {
-    return false;
-  }
-
-  return true;
+  return false;
 }
 
 /** 计算配置变更后触发云端 PUT 的防抖时间：图片/模式/预设变化立即上传，滑块微调防抖 800ms */
@@ -250,7 +256,11 @@ export function mergeSyncedWallpaperConfig(
   const server = normalizeWallpaperConfig(serverConfig);
 
   // 上传途中用户更换了另一张图（或清空了图）：保留用户最新选择，等待下一轮上传
-  if (local.customDataUrl !== sent.customDataUrl) {
+  if (
+    local.customDataUrl !== sent.customDataUrl ||
+    local.customPortraitUrl !== sent.customPortraitUrl ||
+    local.customLandscapeUrl !== sent.customLandscapeUrl
+  ) {
     return {
       config: local,
       configChanged: false,
@@ -262,6 +272,8 @@ export function mergeSyncedWallpaperConfig(
   const merged: WallpaperConfig = {
     ...local,
     customDataUrl: server.customDataUrl,
+    customPortraitUrl: server.customPortraitUrl,
+    customLandscapeUrl: server.customLandscapeUrl,
   };
 
   const nonImageChangedDuringUpload =
@@ -350,7 +362,7 @@ export function reconcileCloudWallpaper(
     };
   }
 
-  if (input.localPendingSync || isWallpaperDataUrl(local.customDataUrl)) {
+  if (input.localPendingSync || needsWallpaperImageUpload(local)) {
     return {
       action: 'upload_local',
       config: local,

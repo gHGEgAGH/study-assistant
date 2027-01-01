@@ -408,3 +408,33 @@ test('配置归一化与本地待同步标记读写正常', () => {
     }
   }
 });
+
+test('双端比例适配：按视口方向选竖/横版，缺失时回退原图', async () => {
+  const { pickWallpaperUrlForOrientation } = await import('../src/lib/wallpaper.ts');
+  const cfg = makeConfig({
+    mode: 'custom',
+    customDataUrl: '/api/profile/wallpaper-asset/u?v=1',
+    customPortraitUrl: '/api/profile/wallpaper-asset/u?v=1&o=portrait',
+    customLandscapeUrl: '/api/profile/wallpaper-asset/u?v=1&o=landscape',
+  });
+  assert.equal(pickWallpaperUrlForOrientation(cfg, 'portrait'), cfg.customPortraitUrl);
+  assert.equal(pickWallpaperUrlForOrientation(cfg, 'landscape'), cfg.customLandscapeUrl);
+  const legacy = makeConfig({ mode: 'custom', customDataUrl: '/api/profile/wallpaper-asset/u?v=1' });
+  assert.equal(pickWallpaperUrlForOrientation(legacy, 'landscape'), legacy.customDataUrl);
+  assert.equal(pickWallpaperUrlForOrientation(legacy, 'portrait'), legacy.customDataUrl);
+});
+
+test('双端比例适配：任一方向 data URL 都需要上传，同步后资产 URL 不算图片变更', () => {
+  const cfg = makeConfig({
+    mode: 'custom',
+    customDataUrl: '/api/profile/wallpaper-asset/u?v=1',
+    customLandscapeUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+  });
+  assert.equal(needsWallpaperImageUpload(cfg), true);
+  const synced = makeConfig({
+    ...cfg,
+    customLandscapeUrl: '/api/profile/wallpaper-asset/u?v=2&o=landscape',
+  });
+  assert.equal(hasWallpaperImageChanged(cfg, synced), false);
+  assert.equal(areWallpaperConfigsEqual(cfg, synced), false);
+});

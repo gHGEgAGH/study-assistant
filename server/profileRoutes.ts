@@ -376,6 +376,11 @@ export function registerProfileRoutes(
   // 6. 壁纸配置云端同步（存 storage，避免换 APK 版本/清缓存丢失本地壁纸）
   const wallpaperConfigPath = (uid: string) => `${uid}/wallpaper/config.json`;
   const wallpaperImagePath = (uid: string) => `${uid}/wallpaper/image.webp`;
+  // 双端比例适配：竖版（APP）与横版（PC 网页）各存一份，image.webp 为旧版原图兼容
+  const wallpaperPortraitPath = (uid: string) => `${uid}/wallpaper/image-portrait.webp`;
+  const wallpaperLandscapePath = (uid: string) => `${uid}/wallpaper/image-landscape.webp`;
+  const wallpaperAssetUrl = (uid: string, orientation?: string) =>
+    `/api/profile/wallpaper-asset/${uid}?v=${Date.now()}${orientation ? `&o=${orientation}` : ''}`;
 
   app.get('/api/profile/wallpaper', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
@@ -383,19 +388,29 @@ export function registerProfileRoutes(
       const { data, error } = await admin.storage
         .from(AVATAR_BUCKET)
         .download(wallpaperConfigPath(req.authUser!.id));
+      const uid = req.authUser!.id;
+      // 列出壁纸目录，判断竖/横版对象是否存在（旧壁纸可能只有原图一份）
+      const { data: objects } = await admin.storage
+        .from(AVATAR_BUCKET)
+        .list(`${uid}/wallpaper`);
+      const names = new Set((objects || []).map((o) => o.name));
+      const hasPortrait = names.has('image-portrait.webp');
+      const hasLandscape = names.has('image-landscape.webp');
       if (error || !data) {
         // 兜底：config.json 缺失但壁纸图片已上传（旧版桶 MIME 限制曾拒绝 JSON）时，
         // 合成默认 custom 配置返回，避免 Web 端拉不到已上传的壁纸。
-        const uid = req.authUser!.id;
-        const { data: img } = await admin.storage
-          .from(AVATAR_BUCKET)
-          .download(wallpaperImagePath(uid));
-        if (img && img.size > 0) {
+        if (names.has('image.webp') || hasPortrait || hasLandscape) {
           res.json({
             config: {
               mode: 'custom',
               presetId: 'mist-blue',
               customDataUrl: `/api/profile/wallpaper-asset/${uid}?v=1`,
+              customPortraitUrl: hasPortrait
+                ? `/api/profile/wallpaper-asset/${uid}?v=1&o=portrait`
+                : '',
+              customLandscapeUrl: hasLandscape
+                ? `/api/profile/wallpaper-asset/${uid}?v=1&o=landscape`
+                : '',
               wallpaperOpacity: 0.78,
               overlayOpacity: 0.22,
               cardOpacity: 0.78,
@@ -410,6 +425,15 @@ export function registerProfileRoutes(
         return;
       }
       const config = JSON.parse(await data.text());
+      // 配置里缺方向版本但云端已有对应对象时补齐（兼容旧客户端写回的配置）
+      if (config && typeof config === 'object') {
+        if (!config.customPortraitUrl && hasPortrait) {
+          config.customPortraitUrl = `/api/profile/wallpaper-asset/${uid}?v=1&o=portrait`;
+        }
+        if (!config.customLandscapeUrl && hasLandscape) {
+          config.customLandscapeUrl = `/api/profile/wallpaper-asset/${uid}?v=1&o=landscape`;
+        }
+      }
       res.json({ config });
     } catch { res.json({ config: null }); }
   });
@@ -419,19 +443,25 @@ export function registerProfileRoutes(
       const userId = req.authUser!.id;
       const admin = getAdminSupabase();
       const config = { ...((req.body || {}).config || {}) } as Record<string, unknown>;
-      const dataUrl = typeof config.customDataUrl === 'string' ? config.customDataUrl : '';
-      if (dataUrl.startsWith('data:')) {
+      const imageFields: Array<[string, string, string | undefined]> = [
+        ['customDataUrl', wallpaperImagePath(userId), undefined],
+        ['customPortraitUrl', wallpaperPortraitPath(userId), 'portrait'],
+        ['customLandscapeUrl', wallpaperLandscapePath(userId), 'landscape'],
+      ];
+      for (const [field, objectPath, orientation] of imageFields) {
+        const dataUrl = typeof config[field] === 'string' ? (config[field] as string) : '';
+        if (!dataUrl.startsWith('data:')) continue;
         const base64 = dataUrl.split(',')[1] || '';
         if (base64.length > 4 * 1024 * 1024) {
           res.status(400).json({ error: '壁纸图片过大。' }); return;
         }
         const { error: upErr } = await admin.storage
           .from(AVATAR_BUCKET)
-          .upload(wallpaperImagePath(userId), Buffer.from(base64, 'base64'), {
+          .upload(objectPath, Buffer.from(base64, 'base64'), {
             contentType: 'image/webp', upsert: true,
           });
         if (upErr) throw new Error(upErr.message);
-        config.customDataUrl = `/api/profile/wallpaper-asset/${userId}?v=${Date.now()}`;
+        config[field] = wallpaperAssetUrl(userId, orientation);
       }
       const { error } = await admin.storage
         .from(AVATAR_BUCKET)
@@ -450,9 +480,22 @@ export function registerProfileRoutes(
       const { userId } = req.params;
       if (!UUID_REGEX.test(userId)) { res.status(404).end(); return; }
       const admin = getAdminSupabase();
-      const { data, error } = await admin.storage
+      const orientation = typeof req.query.o === 'string' ? req.query.o : '';
+      const objectPath =
+        orientation === 'portrait'
+          ? wallpaperPortraitPath(userId)
+          : orientation === 'landscape'
+            ? wallpaperLandscapePath(userId)
+            : wallpaperImagePath(userId);
+      let { data, error } = await admin.storage
         .from(AVATAR_BUCKET)
-        .download(wallpaperImagePath(userId));
+        .download(objectPath);
+      if ((error || !data) && objectPath !== wallpaperImagePath(userId)) {
+        // 方向版本缺失时回退原图，避免旧壁纸在另一端空白
+        ({ data, error } = await admin.storage
+          .from(AVATAR_BUCKET)
+          .download(wallpaperImagePath(userId)));
+      }
       if (error || !data) { res.status(404).end(); return; }
       const buf = Buffer.from(await data.arrayBuffer());
       if (!buf.length) { res.status(404).end(); return; }

@@ -2,6 +2,8 @@ export interface WallpaperConfig {
   mode: 'none' | 'preset' | 'custom';
   presetId: string;
   customDataUrl: string;
+  customPortraitUrl: string;
+  customLandscapeUrl: string;
   wallpaperOpacity: number;
   overlayOpacity: number;
   cardOpacity: number;
@@ -25,6 +27,8 @@ export const DEFAULT_WALLPAPER_CONFIG: WallpaperConfig = {
   mode: 'none',
   presetId: 'mist-blue',
   customDataUrl: '',
+  customPortraitUrl: '',
+  customLandscapeUrl: '',
   wallpaperOpacity: 0.78,
   overlayOpacity: 0.22,
   cardOpacity: 0.78,
@@ -77,6 +81,8 @@ export function normalizeWallpaperConfig(
     mode: parsed.mode === 'preset' || parsed.mode === 'custom' ? parsed.mode : 'none',
     presetId: typeof parsed.presetId === 'string' && parsed.presetId ? parsed.presetId : 'mist-blue',
     customDataUrl: typeof parsed.customDataUrl === 'string' ? parsed.customDataUrl : '',
+    customPortraitUrl: typeof parsed.customPortraitUrl === 'string' ? parsed.customPortraitUrl : '',
+    customLandscapeUrl: typeof parsed.customLandscapeUrl === 'string' ? parsed.customLandscapeUrl : '',
     wallpaperOpacity:
       typeof parsed.wallpaperOpacity === 'number' && Number.isFinite(parsed.wallpaperOpacity)
         ? Math.min(1, Math.max(0.2, parsed.wallpaperOpacity))
@@ -155,10 +161,31 @@ export function applyWallpaperStateToDocument(config: WallpaperConfig): void {
   root.style.setProperty('--wallpaper-subtle-alpha', subtleAlpha.toFixed(2));
 }
 
-export function resolveWallpaperBackground(config: WallpaperConfig): string | null {
+export type WallpaperOrientation = 'portrait' | 'landscape';
+
+/** 按当前视口方向选壁纸：竖屏（APP/手机网页）用竖版，横屏（PC 网页）用横版，缺失时回退原图 */
+export function pickWallpaperUrlForOrientation(
+  config: WallpaperConfig,
+  orientation?: WallpaperOrientation
+): string {
+  const isLandscape =
+    orientation === 'landscape' ||
+    (orientation === undefined &&
+      typeof window !== 'undefined' &&
+      window.innerWidth >= window.innerHeight);
+  const preferred = isLandscape ? config.customLandscapeUrl : config.customPortraitUrl;
+  const fallback = isLandscape ? config.customPortraitUrl : config.customLandscapeUrl;
+  return preferred || config.customDataUrl || fallback || '';
+}
+
+export function resolveWallpaperBackground(
+  config: WallpaperConfig,
+  orientation?: WallpaperOrientation
+): string | null {
   if (config.mode === 'none') return null;
   if (config.mode === 'custom') {
-    return config.customDataUrl ? `url("${config.customDataUrl}")` : null;
+    const url = pickWallpaperUrlForOrientation(config, orientation);
+    return url ? `url("${url}")` : null;
   }
   const preset = WALLPAPER_PRESETS.find((p) => p.id === config.presetId) || WALLPAPER_PRESETS[0];
   return preset.backgroundCss;
@@ -193,6 +220,89 @@ export async function compressWallpaperImage(file: File): Promise<string> {
 
     ctx.drawImage(img, 0, 0, width, height);
     return canvas.toDataURL('image/jpeg', 0.82);
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export interface ProcessedWallpaperUpload {
+  customDataUrl: string;
+  customPortraitUrl: string;
+  customLandscapeUrl: string;
+  sourceOrientation: WallpaperOrientation;
+}
+
+function drawAdaptedWallpaper(
+  img: HTMLImageElement,
+  targetW: number,
+  targetH: number
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('浏览器画布不可用，无法处理壁纸图片。');
+  // 背景：原图 cover 铺满 + 模糊压暗延展
+  const coverScale = Math.max(targetW / img.width, targetH / img.height) * 1.08;
+  const bw = img.width * coverScale;
+  const bh = img.height * coverScale;
+  try {
+    ctx.filter = 'blur(36px) brightness(0.82)';
+  } catch {
+    // 个别浏览器不支持 canvas filter 时退化为普通延展
+  }
+  ctx.drawImage(img, (targetW - bw) / 2, (targetH - bh) / 2, bw, bh);
+  try {
+    ctx.filter = 'none';
+  } catch {
+    // ignore
+  }
+  // 前景：原图完整 contain 居中，主体不裁切
+  const fitScale = Math.min(targetW / img.width, targetH / img.height);
+  const fw = img.width * fitScale;
+  const fh = img.height * fitScale;
+  ctx.drawImage(img, (targetW - fw) / 2, (targetH - fh) / 2, fw, fh);
+  return canvas.toDataURL('image/jpeg', 0.82);
+}
+
+/**
+ * 上传壁纸时自动适配双端比例：
+ * - 原图为竖版（APP 比例）：竖版用原图，横版自动生成 1600x900（模糊延展+完整居中）供 PC 网页端；
+ * - 原图为横版（网页比例）：横版用原图，竖版自动生成 900x1600 供 APP 端。
+ */
+export async function processWallpaperUpload(file: File): Promise<ProcessedWallpaperUpload> {
+  if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp)$/i.test(file.name)) {
+    throw new Error('请选择 PNG、JPG 或 WebP 格式的壁纸图片。');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('无法读取该壁纸图片，请更换图片格式重试。'));
+      el.src = objectUrl;
+    });
+    const maxSide = 1600;
+    const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('浏览器画布不可用，无法处理壁纸图片。');
+    ctx.drawImage(img, 0, 0, width, height);
+    const original = canvas.toDataURL('image/jpeg', 0.82);
+    const sourceOrientation: WallpaperOrientation =
+      img.height > img.width ? 'portrait' : 'landscape';
+    return {
+      customDataUrl: original,
+      customPortraitUrl:
+        sourceOrientation === 'portrait' ? original : drawAdaptedWallpaper(img, 900, 1600),
+      customLandscapeUrl:
+        sourceOrientation === 'landscape' ? original : drawAdaptedWallpaper(img, 1600, 900),
+      sourceOrientation,
+    };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
