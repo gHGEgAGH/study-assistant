@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`253906a` · 2027-01-01 · feat(stepwise): Web启动屏横屏PC横版图竖屏竖版图，APP端不动
-- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,721 行；单测 11 个文件 / 72 个 `test()` 块
+- **最新提交**：`4dc212a` · 2027-01-01 · feat(stepwise): 壁纸云同步可靠性——同步状态提示/失败自动重试与补传/不重复上传图片/拉取失败不覆盖本地
+- **代码规模**：`src/` + `server/` 业务代码 85 个文件 / 81,515 行；单测 12 个文件 / 79 个 `test()` 块
 - **后端路由**：114 条（`server.ts` + `server/*.ts`）
 - **前端组件**：35 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 7 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `4dc212a` 2027-01-01 feat(stepwise): 壁纸云同步可靠性——同步状态提示/失败自动重试与补传/不重复上传图片/拉取失败不覆盖本地
+  - `2989aec` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `253906a` 2027-01-01 feat(stepwise): Web启动屏横屏PC横版图竖屏竖版图，APP端不动
   - `d8538fe` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `5049f1b` 2027-01-01 fix(stepwise): Web端去掉启动加载动画，只留纯背景；APP端不动
   - `a36db60` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `16afcf0` 2027-01-01 fix(stepwise): Web 启动屏响应式，竖屏 cover 桌面 contain 不裁切
-  - `a96759c` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
@@ -107,7 +107,7 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
 ```
 
 <!-- AUTO:README-TESTS:START -->
-- **当前单测**：11 个文件 / 72 个 `test()` 块
+- **当前单测**：12 个文件 / 79 个 `test()` 块
   - `server/batch5.test.ts`：7 个
   - `server/batch6.test.ts`：7 个
   - `server/examPostProcess.test.ts`：9 个
@@ -119,7 +119,8 @@ npx tsx --test server/*.test.ts   # 全部单测（bash；PowerShell 不支持�
   - `server/studyAgent.test.ts`：6 个
   - `server/userProfile.test.ts`：5 个
   - `server/variantWriteback.test.ts`：5 个
-- **一键命令**：`npx tsx --test server/batch5.test.ts server/batch6.test.ts server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts`
+  - `server/wallpaperSync.test.ts`：7 个
+- **一键命令**：`npx tsx --test server/batch5.test.ts server/batch6.test.ts server/examPostProcess.test.ts server/reviewScheduler.test.ts server/sheetGrader.test.ts server/srsPhase2.test.ts server/srsPhase3.test.ts server/srsScheduler.test.ts server/studyAgent.test.ts server/userProfile.test.ts server/variantWriteback.test.ts server/wallpaperSync.test.ts`
 <!-- AUTO:README-TESTS:END -->
 
 > 不要用 `node --test` 直接跑 `studyAgent.test.ts`（supabase-js 类型导入会报 SyntaxError），要用 `tsx --test`。
