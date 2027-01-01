@@ -69,10 +69,24 @@ import {
 import {
   applyWallpaperStateToDocument,
   getStoredWallpaper,
+  getWallpaperPendingSync,
+  normalizeWallpaperConfig,
   resolveWallpaperBackground,
   saveWallpaperConfig,
+  setWallpaperPendingSync,
   WallpaperConfig,
 } from './lib/wallpaper';
+import {
+  areWallpaperConfigsEqual,
+  decideWallpaperRecoveryAction,
+  decideWallpaperRetry,
+  getWallpaperUploadDebounceMs,
+  isWallpaperDataUrl,
+  mergeSyncedWallpaperConfig,
+  reconcileCloudWallpaper,
+  transitionWallpaperSyncStatus,
+  type WallpaperSyncStatus,
+} from './lib/wallpaperSync';
 import { AuthGate } from './components/AuthGate';
 import type {
   GlobalUploadState,
@@ -383,6 +397,10 @@ export default function App() {
   const initialNav = useMemo(getInitialNavState, []);
   const [theme, setTheme] = useState<ThemeMode>(() => getStoredTheme());
   const [wallpaper, setWallpaper] = useState<WallpaperConfig>(() => getStoredWallpaper());
+  const wallpaperRef = useRef<WallpaperConfig>(wallpaper);
+  wallpaperRef.current = wallpaper;
+  const [wallpaperSyncStatus, setWallpaperSyncStatus] = useState<WallpaperSyncStatus>('local_only');
+  const wallpaperSyncStatusRef = useRef<WallpaperSyncStatus>('local_only');
   const [config, setConfig] = useState<PublicConfig | null>(null);
   const [supabase, setSupabase] = useState<SupabaseClient | null>(null);
   const [session, setSession] = useState<Session | null>(null);
@@ -555,25 +573,319 @@ export default function App() {
   }, [wallpaper]);
 
   const wallpaperTokenRef = useRef('');
-  const wallpaperSyncTimerRef = useRef<number | null>(null);
-  const syncWallpaperToCloud = useCallback((next: WallpaperConfig) => {
-    const tk = wallpaperTokenRef.current;
-    if (!tk) return;
-    if (wallpaperSyncTimerRef.current) window.clearTimeout(wallpaperSyncTimerRef.current);
-    wallpaperSyncTimerRef.current = window.setTimeout(() => {
-      apiFetch('/api/profile/wallpaper', tk, {
-        method: 'PUT',
-        body: JSON.stringify({ config: next }),
-      }).catch(() => {});
-    }, 800);
+  const wallpaperDebounceTimerRef = useRef<number | null>(null);
+  const wallpaperRetryTimerRef = useRef<number | null>(null);
+  const wallpaperInFlightRef = useRef(false);
+  const wallpaperPullInFlightRef = useRef(false);
+  const wallpaperQueuedRef = useRef(false);
+  const wallpaperPendingSyncRef = useRef<boolean>(getWallpaperPendingSync());
+  const wallpaperLoadedCloudRef = useRef(false);
+  const wallpaperSyncEpochRef = useRef(0);
+
+  const clearWallpaperTimers = useCallback(() => {
+    if (wallpaperDebounceTimerRef.current !== null) {
+      window.clearTimeout(wallpaperDebounceTimerRef.current);
+      wallpaperDebounceTimerRef.current = null;
+    }
+    if (wallpaperRetryTimerRef.current !== null) {
+      window.clearTimeout(wallpaperRetryTimerRef.current);
+      wallpaperRetryTimerRef.current = null;
+    }
   }, []);
 
-  const handleWallpaperChange = useCallback((next: WallpaperConfig) => {
-    setWallpaper(next);
-    try { saveWallpaperConfig(next); } catch { /* 云端为准，本地超额忽略 */ }
-    applyWallpaperStateToDocument(next);
-    syncWallpaperToCloud(next);
-  }, [syncWallpaperToCloud]);
+  const updateWallpaperSyncStatus = useCallback((next: WallpaperSyncStatus) => {
+    wallpaperSyncStatusRef.current = next;
+    setWallpaperSyncStatus(next);
+  }, []);
+
+  const updateWallpaperPendingFlag = useCallback((pending: boolean) => {
+    wallpaperPendingSyncRef.current = pending;
+    setWallpaperPendingSync(pending);
+  }, []);
+
+  // 执行壁纸 PUT 上传：成功后回写服务端资产 URL，失败自动按 2s/5s 重试 2 次，保留本地壁纸不丢
+  const uploadWallpaperNow = useCallback(
+    async (attempt = 1) => {
+      const tk = wallpaperTokenRef.current;
+      if (!tk) {
+        clearWallpaperTimers();
+        wallpaperInFlightRef.current = false;
+        wallpaperQueuedRef.current = false;
+        updateWallpaperSyncStatus('local_only');
+        return;
+      }
+
+      if (wallpaperInFlightRef.current) {
+        wallpaperQueuedRef.current = true;
+        return;
+      }
+
+      clearWallpaperTimers();
+      wallpaperInFlightRef.current = true;
+      wallpaperQueuedRef.current = false;
+
+      const epoch = wallpaperSyncEpochRef.current;
+      const sentConfig = wallpaperRef.current;
+      updateWallpaperSyncStatus(
+        transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+          type: 'SYNC_START',
+          authenticated: true,
+        })
+      );
+
+      try {
+        const res = await apiFetch<{ config?: Partial<WallpaperConfig> | null }>(
+          '/api/profile/wallpaper',
+          tk,
+          {
+            method: 'PUT',
+            body: JSON.stringify({ config: sentConfig }),
+          }
+        );
+
+        if (epoch !== wallpaperSyncEpochRef.current || !wallpaperTokenRef.current) {
+          wallpaperInFlightRef.current = false;
+          if (!wallpaperTokenRef.current) updateWallpaperSyncStatus('local_only');
+          return;
+        }
+
+        // 将服务端返回的资产 URL 写回 React state 和 localStorage，后续滑块调整不再重传 data: 图片
+        const merged = mergeSyncedWallpaperConfig(
+          wallpaperRef.current,
+          sentConfig,
+          res?.config
+        );
+        if (merged.configChanged) {
+          wallpaperRef.current = merged.config;
+          setWallpaper(merged.config);
+          try {
+            saveWallpaperConfig(merged.config);
+          } catch {
+            /* 本地存储超额时保持内存态并继续使用云端资产 URL */
+          }
+          applyWallpaperStateToDocument(merged.config);
+        }
+
+        wallpaperLoadedCloudRef.current = true;
+        wallpaperInFlightRef.current = false;
+
+        if (wallpaperQueuedRef.current || merged.hasRemainingLocalChanges) {
+          wallpaperQueuedRef.current = false;
+          updateWallpaperPendingFlag(true);
+          const delayMs = getWallpaperUploadDebounceMs(sentConfig, merged.config);
+          if (delayMs === 0) {
+            void uploadWallpaperNow(1);
+          } else {
+            wallpaperDebounceTimerRef.current = window.setTimeout(() => {
+              wallpaperDebounceTimerRef.current = null;
+              void uploadWallpaperNow(1);
+            }, delayMs);
+          }
+          return;
+        }
+
+        updateWallpaperPendingFlag(false);
+        updateWallpaperSyncStatus(
+          transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+            type: 'SYNC_SUCCESS',
+          })
+        );
+      } catch {
+        if (epoch !== wallpaperSyncEpochRef.current || !wallpaperTokenRef.current) {
+          wallpaperInFlightRef.current = false;
+          if (!wallpaperTokenRef.current) updateWallpaperSyncStatus('local_only');
+          return;
+        }
+
+        wallpaperInFlightRef.current = false;
+        updateWallpaperPendingFlag(true);
+
+        const retryDecision = decideWallpaperRetry(attempt);
+        updateWallpaperSyncStatus(
+          transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+            type: 'SYNC_ATTEMPT_FAILED',
+            authenticated: true,
+            failedAttempts: attempt,
+          })
+        );
+
+        if (retryDecision.shouldRetry && retryDecision.delayMs !== null) {
+          wallpaperRetryTimerRef.current = window.setTimeout(() => {
+            wallpaperRetryTimerRef.current = null;
+            void uploadWallpaperNow(retryDecision.nextAttempt);
+          }, retryDecision.delayMs);
+        }
+      }
+    },
+    [clearWallpaperTimers, updateWallpaperPendingFlag, updateWallpaperSyncStatus]
+  );
+
+  // 调度壁纸云端同步：图片/模式/预设变化立即上传，滑块参数微调 800ms 防抖
+  const scheduleWallpaperUpload = useCallback(
+    (next: WallpaperConfig, prev: WallpaperConfig | null, immediate = false) => {
+      const tk = wallpaperTokenRef.current;
+      updateWallpaperPendingFlag(true);
+
+      if (!tk) {
+        clearWallpaperTimers();
+        updateWallpaperSyncStatus(
+          transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+            type: 'LOCAL_CHANGE',
+            authenticated: false,
+          })
+        );
+        return;
+      }
+
+      updateWallpaperSyncStatus(
+        transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+          type: 'LOCAL_CHANGE',
+          authenticated: true,
+        })
+      );
+      clearWallpaperTimers();
+
+      if (wallpaperInFlightRef.current) {
+        wallpaperQueuedRef.current = true;
+        return;
+      }
+
+      const delayMs = getWallpaperUploadDebounceMs(prev, next, immediate);
+      if (delayMs === 0) {
+        void uploadWallpaperNow(1);
+      } else {
+        wallpaperDebounceTimerRef.current = window.setTimeout(() => {
+          wallpaperDebounceTimerRef.current = null;
+          void uploadWallpaperNow(1);
+        }, delayMs);
+      }
+    },
+    [clearWallpaperTimers, updateWallpaperPendingFlag, updateWallpaperSyncStatus, uploadWallpaperNow]
+  );
+
+  // 拉取云端壁纸并与本地对账：GET 失败或云端为空绝不覆盖本地，必要时自动补传
+  const pullAndReconcileWallpaper = useCallback(
+    async (tk: string) => {
+      if (!tk) {
+        clearWallpaperTimers();
+        wallpaperLoadedCloudRef.current = false;
+        updateWallpaperSyncStatus('local_only');
+        return;
+      }
+      if (wallpaperPullInFlightRef.current) return;
+
+      const epoch = wallpaperSyncEpochRef.current;
+      wallpaperPullInFlightRef.current = true;
+      updateWallpaperSyncStatus(
+        transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+          type: 'AUTH_CHANGED',
+          authenticated: true,
+        })
+      );
+
+      try {
+        const res = await apiFetch<{ config?: Partial<WallpaperConfig> | null }>(
+          '/api/profile/wallpaper',
+          tk
+        );
+        if (epoch !== wallpaperSyncEpochRef.current || wallpaperTokenRef.current !== tk) {
+          return;
+        }
+
+        wallpaperLoadedCloudRef.current = true;
+        const localConfig = wallpaperRef.current;
+        const localPending = wallpaperPendingSyncRef.current || getWallpaperPendingSync();
+        const decision = reconcileCloudWallpaper({
+          localConfig,
+          cloudConfig: res?.config ?? null,
+          localPendingSync: localPending,
+        });
+
+        if (decision.action === 'apply_cloud') {
+          if (!areWallpaperConfigsEqual(localConfig, decision.config)) {
+            wallpaperRef.current = decision.config;
+            setWallpaper(decision.config);
+            try {
+              saveWallpaperConfig(decision.config);
+            } catch {
+              /* 忽略本地配额错误 */
+            }
+            applyWallpaperStateToDocument(decision.config);
+          }
+          updateWallpaperPendingFlag(false);
+          updateWallpaperSyncStatus('synced');
+        } else if (decision.action === 'upload_local') {
+          updateWallpaperPendingFlag(true);
+          void uploadWallpaperNow(1);
+        } else {
+          updateWallpaperPendingFlag(false);
+          updateWallpaperSyncStatus('synced');
+        }
+      } catch {
+        if (epoch !== wallpaperSyncEpochRef.current || wallpaperTokenRef.current !== tk) {
+          return;
+        }
+        // GET 失败时保持本地壁纸不动，仅把状态置为失败以便重试或联网后恢复
+        updateWallpaperSyncStatus(
+          transitionWallpaperSyncStatus(wallpaperSyncStatusRef.current, {
+            type: 'PULL_FAILED',
+            authenticated: true,
+          })
+        );
+      } finally {
+        wallpaperPullInFlightRef.current = false;
+      }
+    },
+    [clearWallpaperTimers, updateWallpaperPendingFlag, updateWallpaperSyncStatus, uploadWallpaperNow]
+  );
+
+  const handleWallpaperChange = useCallback(
+    (rawNext: WallpaperConfig) => {
+      const prev = wallpaperRef.current;
+      const next = normalizeWallpaperConfig(rawNext);
+      wallpaperRef.current = next;
+      setWallpaper(next);
+      try {
+        saveWallpaperConfig(next);
+      } catch {
+        /* 云端为准，本地超额忽略 */
+      }
+      applyWallpaperStateToDocument(next);
+
+      if (
+        areWallpaperConfigsEqual(prev, next) &&
+        wallpaperSyncStatusRef.current === 'synced' &&
+        !wallpaperPendingSyncRef.current
+      ) {
+        return;
+      }
+      scheduleWallpaperUpload(next, prev);
+    },
+    [scheduleWallpaperUpload]
+  );
+
+  // 点击设置抽屉中的“同步失败，点击重试”时立即补传或重新拉取
+  const handleRetryWallpaperSync = useCallback(() => {
+    const tk = wallpaperTokenRef.current;
+    const action = decideWallpaperRecoveryAction({
+      authenticated: Boolean(tk),
+      status: wallpaperSyncStatusRef.current,
+      hasPendingSync: wallpaperPendingSyncRef.current,
+      hasLoadedCloud: wallpaperLoadedCloudRef.current,
+      hasUnsyncedDataUrl: isWallpaperDataUrl(wallpaperRef.current.customDataUrl),
+      manualTrigger: true,
+    });
+    if (action === 'none') {
+      if (!tk) updateWallpaperSyncStatus('local_only');
+      return;
+    }
+    clearWallpaperTimers();
+    if (action === 'reconcile') {
+      void pullAndReconcileWallpaper(tk);
+    } else {
+      void uploadWallpaperNow(1);
+    }
+  }, [clearWallpaperTimers, pullAndReconcileWallpaper, updateWallpaperSyncStatus, uploadWallpaperNow]);
 
   useEffect(() => {
     applyPwaIconToDocument(pwaIconState);
@@ -700,25 +1012,51 @@ export default function App() {
   const token = session?.access_token || '';
   wallpaperTokenRef.current = token;
 
-  // 登录后拉取云端壁纸（换 APK 版本/设备不丢失）；云端为空且本地有壁纸则上传迁移
+  // 登录后拉取云端壁纸并对账；登出时切回“仅保存在本机（未登录）”并清理定时器
   useEffect(() => {
-    if (!token) return;
-    let cancelled = false;
-    apiFetch<{ config: WallpaperConfig | null }>('/api/profile/wallpaper', token)
-      .then((res) => {
-        if (cancelled) return;
-        if (res?.config) {
-          setWallpaper(res.config);
-          try { saveWallpaperConfig(res.config); } catch { /* ignore */ }
-          applyWallpaperStateToDocument(res.config);
-        } else {
-          const local = getStoredWallpaper();
-          if (local.mode !== 'none') syncWallpaperToCloud(local);
-        }
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [token, syncWallpaperToCloud]);
+    wallpaperSyncEpochRef.current += 1;
+    clearWallpaperTimers();
+    wallpaperInFlightRef.current = false;
+    wallpaperPullInFlightRef.current = false;
+    wallpaperQueuedRef.current = false;
+    wallpaperLoadedCloudRef.current = false;
+
+    if (!token) {
+      updateWallpaperSyncStatus('local_only');
+      return;
+    }
+
+    void pullAndReconcileWallpaper(token);
+    return () => {
+      wallpaperSyncEpochRef.current += 1;
+      clearWallpaperTimers();
+    };
+  }, [token, clearWallpaperTimers, pullAndReconcileWallpaper, updateWallpaperSyncStatus]);
+
+  // 监听网络恢复（online 事件），若存在未同步/失败的壁纸则自动补传或重新拉取对账
+  useEffect(() => {
+    const onWallpaperOnline = () => {
+      const tk = wallpaperTokenRef.current;
+      const action = decideWallpaperRecoveryAction({
+        authenticated: Boolean(tk),
+        status: wallpaperSyncStatusRef.current,
+        hasPendingSync: wallpaperPendingSyncRef.current,
+        hasLoadedCloud: wallpaperLoadedCloudRef.current,
+        hasUnsyncedDataUrl: isWallpaperDataUrl(wallpaperRef.current.customDataUrl),
+        manualTrigger: false,
+      });
+      if (action === 'none') return;
+      if (wallpaperInFlightRef.current || wallpaperPullInFlightRef.current) return;
+      clearWallpaperTimers();
+      if (action === 'reconcile') {
+        void pullAndReconcileWallpaper(tk);
+      } else {
+        void uploadWallpaperNow(1);
+      }
+    };
+    window.addEventListener('online', onWallpaperOnline);
+    return () => window.removeEventListener('online', onWallpaperOnline);
+  }, [clearWallpaperTimers, pullAndReconcileWallpaper, uploadWallpaperNow]);
 
   // 登录后携带鉴权 token 刷新一次配置，获取已脱敏保护的完整模型显示名称
   useEffect(() => {
@@ -3301,6 +3639,8 @@ export default function App() {
             onThemeChange={setTheme}
             wallpaper={wallpaper}
             onWallpaperChange={handleWallpaperChange}
+            wallpaperSyncStatus={wallpaperSyncStatus}
+            onRetryWallpaperSync={handleRetryWallpaperSync}
             iconState={pwaIconState}
             onIconStateChange={setPwaIconState}
             subjects={subjects}

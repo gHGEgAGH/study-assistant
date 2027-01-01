@@ -19,6 +19,7 @@ export interface WallpaperPreset {
 }
 
 const WALLPAPER_STORAGE_KEY = 'day_in_day_out_wallpaper_v1';
+const WALLPAPER_PENDING_SYNC_KEY = 'day_in_day_out_wallpaper_pending_sync_v1';
 
 export const DEFAULT_WALLPAPER_CONFIG: WallpaperConfig = {
   mode: 'none',
@@ -67,36 +68,69 @@ export const WALLPAPER_PRESETS: WallpaperPreset[] = [
   },
 ];
 
+/** 将部分或原始壁纸配置归一化并限制在合法取值范围内 */
+export function normalizeWallpaperConfig(
+  parsed?: Partial<WallpaperConfig> | null
+): WallpaperConfig {
+  if (!parsed || typeof parsed !== 'object') return DEFAULT_WALLPAPER_CONFIG;
+  return {
+    mode: parsed.mode === 'preset' || parsed.mode === 'custom' ? parsed.mode : 'none',
+    presetId: typeof parsed.presetId === 'string' && parsed.presetId ? parsed.presetId : 'mist-blue',
+    customDataUrl: typeof parsed.customDataUrl === 'string' ? parsed.customDataUrl : '',
+    wallpaperOpacity:
+      typeof parsed.wallpaperOpacity === 'number' && Number.isFinite(parsed.wallpaperOpacity)
+        ? Math.min(1, Math.max(0.2, parsed.wallpaperOpacity))
+        : DEFAULT_WALLPAPER_CONFIG.wallpaperOpacity,
+    overlayOpacity:
+      typeof parsed.overlayOpacity === 'number' && Number.isFinite(parsed.overlayOpacity)
+        ? Math.min(0.85, Math.max(0, parsed.overlayOpacity))
+        : DEFAULT_WALLPAPER_CONFIG.overlayOpacity,
+    cardOpacity:
+      typeof parsed.cardOpacity === 'number' && Number.isFinite(parsed.cardOpacity)
+        ? Math.min(0.98, Math.max(0.45, parsed.cardOpacity))
+        : DEFAULT_WALLPAPER_CONFIG.cardOpacity,
+    blurPx:
+      typeof parsed.blurPx === 'number' && Number.isFinite(parsed.blurPx)
+        ? Math.min(16, Math.max(0, parsed.blurPx))
+        : DEFAULT_WALLPAPER_CONFIG.blurPx,
+    fitMode: parsed.fitMode === 'contain' ? 'contain' : 'cover',
+    highContrastCards: parsed.highContrastCards !== false,
+  };
+}
+
 export function getStoredWallpaper(): WallpaperConfig {
   try {
+    if (typeof localStorage === 'undefined') return DEFAULT_WALLPAPER_CONFIG;
     const raw = localStorage.getItem(WALLPAPER_STORAGE_KEY);
     if (!raw) return DEFAULT_WALLPAPER_CONFIG;
     const parsed = JSON.parse(raw) as Partial<WallpaperConfig>;
-    return {
-      mode: parsed.mode === 'preset' || parsed.mode === 'custom' ? parsed.mode : 'none',
-      presetId: parsed.presetId || 'mist-blue',
-      customDataUrl: typeof parsed.customDataUrl === 'string' ? parsed.customDataUrl : '',
-      wallpaperOpacity:
-        typeof parsed.wallpaperOpacity === 'number'
-          ? Math.min(1, Math.max(0.2, parsed.wallpaperOpacity))
-          : DEFAULT_WALLPAPER_CONFIG.wallpaperOpacity,
-      overlayOpacity:
-        typeof parsed.overlayOpacity === 'number'
-          ? Math.min(0.85, Math.max(0, parsed.overlayOpacity))
-          : DEFAULT_WALLPAPER_CONFIG.overlayOpacity,
-      cardOpacity:
-        typeof parsed.cardOpacity === 'number'
-          ? Math.min(0.98, Math.max(0.45, parsed.cardOpacity))
-          : DEFAULT_WALLPAPER_CONFIG.cardOpacity,
-      blurPx:
-        typeof parsed.blurPx === 'number'
-          ? Math.min(16, Math.max(0, parsed.blurPx))
-          : DEFAULT_WALLPAPER_CONFIG.blurPx,
-      fitMode: parsed.fitMode === 'contain' ? 'contain' : 'cover',
-      highContrastCards: parsed.highContrastCards !== false,
-    };
+    return normalizeWallpaperConfig(parsed);
   } catch {
     return DEFAULT_WALLPAPER_CONFIG;
+  }
+}
+
+/** 读取本地是否存在尚未同步到云端的壁纸变更标记 */
+export function getWallpaperPendingSync(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    return localStorage.getItem(WALLPAPER_PENDING_SYNC_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** 写入或清除本地壁纸待同步标记 */
+export function setWallpaperPendingSync(pending: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (pending) {
+      localStorage.setItem(WALLPAPER_PENDING_SYNC_KEY, '1');
+    } else {
+      localStorage.removeItem(WALLPAPER_PENDING_SYNC_KEY);
+    }
+  } catch {
+    // 忽略本地存储异常
   }
 }
 

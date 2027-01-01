@@ -6,6 +6,8 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
+  CloudOff,
   Copy,
   Database,
   Download,
@@ -56,6 +58,10 @@ import {
   WallpaperConfig,
 } from '../lib/wallpaper';
 import {
+  getWallpaperSyncStatusLabel,
+  type WallpaperSyncStatus,
+} from '../lib/wallpaperSync';
+import {
   addPoliticsSubject,
   CATEGORY_LABELS,
   clonePresetSubjects,
@@ -80,6 +86,8 @@ interface SettingsDrawerProps {
   onThemeChange: (mode: ThemeMode) => void;
   wallpaper: WallpaperConfig;
   onWallpaperChange: (next: WallpaperConfig) => void;
+  wallpaperSyncStatus?: WallpaperSyncStatus;
+  onRetryWallpaperSync?: () => void;
   iconState: PwaIconState;
   onIconStateChange: (next: PwaIconState) => void;
   subjects: SubjectConfig[];
@@ -114,6 +122,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onThemeChange,
   wallpaper,
   onWallpaperChange,
+  wallpaperSyncStatus,
+  onRetryWallpaperSync,
   iconState,
   onIconStateChange,
   subjects,
@@ -134,6 +144,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   const [uploadPrefs, setUploadPrefs] = useState<UploadPreferences>(() => getUploadPreferences());
   const [wallpaperError, setWallpaperError] = useState('');
   const [processingWallpaper, setProcessingWallpaper] = useState(false);
+  const effectiveWallpaperSyncStatus: WallpaperSyncStatus =
+    wallpaperSyncStatus ?? (token ? 'synced' : 'local_only');
+  const wallpaperSyncLabel = getWallpaperSyncStatusLabel(effectiveWallpaperSyncStatus);
 
   // Subject & Major Configuration state
   const [savingSubjects, setSavingSubjects] = useState(false);
@@ -953,6 +966,44 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 >
                   恢复纯色底
                 </button>
+              )}
+            </div>
+
+            {/* 壁纸云端同步状态行：失败时点击可直接重试 */}
+            <div aria-live="polite" className="text-[11px]">
+              {effectiveWallpaperSyncStatus === 'error' ? (
+                <button
+                  type="button"
+                  onClick={() => onRetryWallpaperSync?.()}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-red-500/30 bg-red-500/10 hover:bg-red-500/15 text-red-600 dark:text-red-400 font-medium inline-flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{wallpaperSyncLabel}</span>
+                  </span>
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                </button>
+              ) : (
+                <div
+                  className={`px-2.5 py-1.5 rounded-lg border inline-flex items-center gap-1.5 w-full ${
+                    effectiveWallpaperSyncStatus === 'synced'
+                      ? 'border-emerald-500/25 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'
+                      : effectiveWallpaperSyncStatus === 'syncing'
+                      ? 'border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 text-[var(--accent-text)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  {effectiveWallpaperSyncStatus === 'synced' && (
+                    <Cloud className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  {effectiveWallpaperSyncStatus === 'syncing' && (
+                    <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                  )}
+                  {effectiveWallpaperSyncStatus === 'local_only' && (
+                    <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{wallpaperSyncLabel}</span>
+                </div>
               )}
             </div>
 
