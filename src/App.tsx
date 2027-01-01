@@ -2299,15 +2299,30 @@ export default function App() {
   const wallpaperBg = resolveWallpaperBackground(wallpaper);
 
   if (booting || !config) {
-    // Web 端启动屏：纯背景色空白屏（与 App 壳页同底色 #f6f8fc，避免白闪），不显示加载动画；APP 壳页动画不受影响
+    // Web 端启动屏：横屏/桌面用 PC 横版图，竖屏手机网页用竖版图；APP 壳页动画不受影响
     return (
       <div
         style={{
           width: "100vw",
           height: "100dvh",
           background: "#f6f8fc",
+          overflow: "hidden",
         }}
-      />
+      >
+        <style>{".stepwise-boot-img{display:block;width:100vw;height:100dvh;object-fit:cover;user-select:none;pointer-events:none}.stepwise-boot-portrait{display:none}@media (orientation:portrait){.stepwise-boot-landscape{display:none}.stepwise-boot-portrait{display:block}}"}</style>
+        <img
+          className="stepwise-boot-img stepwise-boot-landscape"
+          src="/loading-pc.gif"
+          alt="正在连接云端工作台"
+          draggable={false}
+        />
+        <img
+          className="stepwise-boot-img stepwise-boot-portrait"
+          src="/loading.gif"
+          alt="正在连接云端工作台"
+          draggable={false}
+        />
+      </div>
     );
   }
 
