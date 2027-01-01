@@ -383,7 +383,32 @@ export function registerProfileRoutes(
       const { data, error } = await admin.storage
         .from(AVATAR_BUCKET)
         .download(wallpaperConfigPath(req.authUser!.id));
-      if (error || !data) { res.json({ config: null }); return; }
+      if (error || !data) {
+        // 兜底：config.json 缺失但壁纸图片已上传（旧版桶 MIME 限制曾拒绝 JSON）时，
+        // 合成默认 custom 配置返回，避免 Web 端拉不到已上传的壁纸。
+        const uid = req.authUser!.id;
+        const { data: img } = await admin.storage
+          .from(AVATAR_BUCKET)
+          .download(wallpaperImagePath(uid));
+        if (img && img.size > 0) {
+          res.json({
+            config: {
+              mode: 'custom',
+              presetId: 'mist-blue',
+              customDataUrl: `/api/profile/wallpaper-asset/${uid}?v=1`,
+              wallpaperOpacity: 0.78,
+              overlayOpacity: 0.22,
+              cardOpacity: 0.78,
+              blurPx: 2,
+              fitMode: 'cover',
+              highContrastCards: true,
+            },
+          });
+          return;
+        }
+        res.json({ config: null });
+        return;
+      }
       const config = JSON.parse(await data.text());
       res.json({ config });
     } catch { res.json({ config: null }); }
