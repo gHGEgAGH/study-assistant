@@ -2299,12 +2299,29 @@ export default function App() {
   const wallpaperBg = resolveWallpaperBackground(wallpaper);
 
   if (booting || !config) {
+    // 启动屏：与 App 壳页共用同一张竖版循环动画（1080x1920），同底色 #f6f8fc 全屏 cover，壳页→Web 端视觉连续
     return (
-      <div className="min-h-screen bg-[var(--bg-canvas)] flex items-center justify-center">
-        <div className="flex items-center gap-2.5 text-sm text-[var(--text-secondary)]">
-          <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)]" />
-          正在连接云端工作台...
-        </div>
+      <div
+        style={{
+          width: "100vw",
+          height: "100dvh",
+          background: "#f6f8fc",
+          overflow: "hidden",
+        }}
+      >
+        <img
+          src="/loading.gif"
+          alt="正在连接云端工作台"
+          draggable={false}
+          style={{
+            display: "block",
+            width: "100vw",
+            height: "100dvh",
+            objectFit: "cover",
+            userSelect: "none",
+            pointerEvents: "none",
+          }}
+        />
       </div>
     );
   }

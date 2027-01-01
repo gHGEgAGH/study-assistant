@@ -9,140 +9,105 @@
     <title>Stepwise</title>
     <style>
       :root {
-        --bg: #faf9f6;
-        --card: #ffffff;
-        --text: #111827;
-        --muted: #6b7280;
-        --accent: #4f46e5;
-        --border: #e5e7eb;
+        --bg: #f6f8fc;
+        --text: #475569;
+        --accent: #3b5bdb;
       }
-      @media (prefers-color-scheme: dark) {
-        :root {
-          --bg: #0f141e;
-          --card: #171f2e;
-          --text: #f1f5f9;
-          --muted: #94a3b8;
-          --accent: #6366f1;
-          --border: #273449;
-        }
-      }
-      * {
-        box-sizing: border-box;
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: var(--bg);
       }
       body {
-        margin: 0;
-        min-height: 100vh;
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 24px;
+        overflow: hidden;
         font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
-        background: var(--bg);
-        color: var(--text);
       }
-      .shell-card {
-        width: 100%;
-        max-width: 380px;
-        background: var(--card);
-        border: 1px solid var(--border);
-        border-radius: 20px;
-        padding: 28px 24px;
-        text-align: center;
-        box-shadow: 0 12px 30px -12px rgba(15, 23, 42, 0.16);
+      /* 循环播放的竖版启动动画（1080x1920，底色 #f6f8fc 与页面一致，全屏 cover） */
+      .loader {
+        display: block;
+        width: 100vw;
+        height: 100dvh;
+        object-fit: cover;
+        user-select: none;
+        -webkit-user-drag: none;
+        pointer-events: none;
       }
-      .logo {
-        width: 64px;
-        height: 64px;
-        border-radius: 16px;
-        margin: 0 auto 16px;
-        background: var(--accent);
-        color: #fff;
-        display: flex;
+      .overlay {
+        position: fixed;
+        inset: 0;
+        display: none;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
-        font-weight: 800;
-        font-size: 20px;
-        letter-spacing: -0.5px;
+        gap: 16px;
+        padding: 24px;
+        text-align: center;
+        background: rgba(246, 248, 252, 0.9);
       }
-      h1 {
-        margin: 0 0 8px;
-        font-size: 18px;
+      .overlay.visible {
+        display: flex;
       }
-      p {
-        margin: 0 0 18px;
-        font-size: 13px;
+      .overlay p {
+        margin: 0;
+        font-size: 14px;
         line-height: 1.6;
-        color: var(--muted);
-      }
-      .spinner {
-        width: 28px;
-        height: 28px;
-        margin: 0 auto 14px;
-        border: 3px solid var(--border);
-        border-top-color: var(--accent);
-        border-radius: 50%;
-        animation: spin 0.85s linear infinite;
+        color: var(--text);
       }
       .btn {
         display: none;
-        width: 100%;
+        min-width: 180px;
         min-height: 44px;
+        padding: 0 18px;
         border: none;
         border-radius: 12px;
         background: var(--accent);
         color: #fff;
         font-size: 14px;
         font-weight: 600;
-        cursor: pointer;
       }
       .btn.visible {
         display: block;
       }
-      @keyframes spin {
-        to {
-          transform: rotate(360deg);
-        }
-      }
     </style>
   </head>
   <body>
-    <main class="shell-card">
-      <div class="logo">SW</div>
-      <h1>Stepwise</h1>
-      <div class="spinner" id="spinner"></div>
-      <p id="status">正在连接服务器...</p>
+    <img class="loader" src="loading.gif" alt="正在加载云端工作台" />
+
+    <div class="overlay" id="overlay">
+      <p id="status"></p>
       <button class="btn" id="retryBtn" type="button">重试连接工作台</button>
-    </main>
+    </div>
 
     <script>
-      // Live server URL (self-hosted, HTTP)
+      // 自建服务器地址（HTTP）
       const REMOTE_URL = 'http://stepwise.182.92.8.199.nip.io';
+      const PROBE_TIMEOUT_MS = 8000; // 单次探活超时
+      const GIVE_UP_MS = 25000; // 超过该时长仍未连上则提示重试
       const statusEl = document.getElementById('status');
       const retryBtn = document.getElementById('retryBtn');
-      const spinnerEl = document.getElementById('spinner');
+      const overlayEl = document.getElementById('overlay');
       let startedAt = Date.now();
       let timer = null;
 
+      function showOverlay(text, showBtn) {
+        statusEl.textContent = text;
+        overlayEl.classList.add('visible');
+        retryBtn.classList.toggle('visible', !!showBtn);
+      }
+
       async function probeAndEnter() {
         if (!navigator.onLine) {
-          spinnerEl.style.display = 'none';
-          statusEl.textContent = '当前设备似乎已断网，请检查 Wi-Fi 或移动数据后点击重试。';
-          retryBtn.classList.add('visible');
+          showOverlay('当前设备似乎已断网，请检查 Wi-Fi 或移动数据后点击重试。', true);
           return;
-        }
-
-        spinnerEl.style.display = 'block';
-        retryBtn.classList.remove('visible');
-
-        const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
-        if (elapsedSec >= 6) {
-          statusEl.textContent =
-            '正在连接服务器（已等待 ' + elapsedSec + ' 秒）...';
         }
 
         try {
           const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 12000);
+          const t = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT_MS);
           const res = await fetch(REMOTE_URL + '/healthz', {
             method: 'GET',
             cache: 'no-store',
@@ -150,32 +115,37 @@
           });
           clearTimeout(t);
           if (res.ok) {
+            // 直接进入工作台；导航完成前循环动画仍在播放，衔接自然
             window.location.replace(REMOTE_URL);
             return;
           }
         } catch (err) {
-          // Cold-start wake-up still in progress; retry up to 65 seconds
+          // 网络抖动/服务未就绪，稍后重试
         }
 
-        if (Date.now() - startedAt < 65000) {
-          timer = setTimeout(probeAndEnter, 2500);
+        if (Date.now() - startedAt < GIVE_UP_MS) {
+          timer = setTimeout(probeAndEnter, 1000);
         } else {
-          spinnerEl.style.display = 'none';
-          statusEl.textContent = '连接超时，可能是服务器尚未唤醒或网络受限，请点击下方按钮重试。';
-          retryBtn.classList.add('visible');
+          showOverlay('连接超时，可能是服务器尚未唤醒或网络受限，请点击下方按钮重试。', true);
         }
       }
 
       retryBtn.addEventListener('click', () => {
         clearTimeout(timer);
+        overlayEl.classList.remove('visible');
+        retryBtn.classList.remove('visible');
         startedAt = Date.now();
         probeAndEnter();
       });
 
       window.addEventListener('online', () => {
-        clearTimeout(timer);
-        startedAt = Date.now();
-        probeAndEnter();
+        if (overlayEl.classList.contains('visible')) {
+          clearTimeout(timer);
+          overlayEl.classList.remove('visible');
+          retryBtn.classList.remove('visible');
+          startedAt = Date.now();
+          probeAndEnter();
+        }
       });
 
       probeAndEnter();

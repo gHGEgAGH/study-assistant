@@ -12,12 +12,12 @@
   },
   "plugins": {
     "SplashScreen": {
-      "launchShowDuration": 1800,
+      "launchShowDuration": 400,
       "launchAutoHide": true,
-      "backgroundColor": "#FAF9F6",
+      "backgroundColor": "#F6F8FC",
       "androidSplashResourceName": "splash",
       "androidScaleType": "CENTER_CROP",
-      "showSpinner": true,
+      "showSpinner": false,
       "androidSpinnerStyle": "small",
       "iosSpinnerStyle": "small",
       "spinnerColor": "#4F46E5",
