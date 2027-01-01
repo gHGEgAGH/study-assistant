@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`4dc212a` · 2027-01-01 · feat(stepwise): 壁纸云同步可靠性——同步状态提示/失败自动重试与补传/不重复上传图片/拉取失败不覆盖本地
+- **最新提交**：`463ff75` · 2027-01-01 · chore(stepwise): 补推 Web PC 横版启动加载图 public/loading-pc.gif (1920x1080, lulu 来信)
 - **代码规模**：`src/` + `server/` 业务代码 85 个文件 / 81,515 行；单测 12 个文件 / 79 个 `test()` 块
 - **后端路由**：114 条（`server.ts` + `server/*.ts`）
 - **前端组件**：35 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 7 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `463ff75` 2027-01-01 chore(stepwise): 补推 Web PC 横版启动加载图 public/loading-pc.gif (1920x1080, lulu 来信)
   - `4dc212a` 2027-01-01 feat(stepwise): 壁纸云同步可靠性——同步状态提示/失败自动重试与补传/不重复上传图片/拉取失败不覆盖本地
   - `2989aec` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `253906a` 2027-01-01 feat(stepwise): Web启动屏横屏PC横版图竖屏竖版图，APP端不动
   - `d8538fe` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `5049f1b` 2027-01-01 fix(stepwise): Web端去掉启动加载动画，只留纯背景；APP端不动
-  - `a36db60` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
