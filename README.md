@@ -8,19 +8,19 @@
 ## 仓库快照
 
 <!-- AUTO:README:START -->
-- **最新提交**：`16afcf0` · 2027-01-01 · fix(stepwise): Web 启动屏响应式，竖屏 cover 桌面 contain 不裁切
-- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,719 行；单测 11 个文件 / 72 个 `test()` 块
+- **最新提交**：`5049f1b` · 2027-01-01 · fix(stepwise): Web端去掉启动加载动画，只留纯背景；APP端不动
+- **代码规模**：`src/` + `server/` 业务代码 84 个文件 / 80,706 行；单测 11 个文件 / 72 个 `test()` 块
 - **后端路由**：114 条（`server.ts` + `server/*.ts`）
 - **前端组件**：35 个（`src/components/*.tsx`）
 - **数据迁移**：`supabase_migrations/` 共 7 个文件
 - **关键依赖**：react ^19.0.1 · vite ^8.3.0 · express ^4.21.2 · typescript ^7.0.2 · @supabase/supabase-js ^2.120.0 · mermaid ^11 · @google/genai ^3.8.0 · katex ^0.19.1
 - **最近提交**：
+  - `5049f1b` 2027-01-01 fix(stepwise): Web端去掉启动加载动画，只留纯背景；APP端不动
+  - `a36db60` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `16afcf0` 2027-01-01 fix(stepwise): Web 启动屏响应式，竖屏 cover 桌面 contain 不裁切
   - `a96759c` 2027-01-01 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
   - `322961b` 2027-01-01 feat(stepwise): 启动屏统一竖版 loading.gif，壳页与 Web boot 屏视觉连续 (v1.5/versionCode 6)
   - `2c55996` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
-  - `ad1c3ee` 2026-12-31 fix(stepwise): 补回设置页误删的闭合标签
-  - `135089f` 2026-12-31 docs: auto-sync README & PROJECT_MEMORY [skip ci] [skip render]
 
 > 本区块由 `scripts/sync_project_docs.mjs` 自动生成（GitHub Actions 每次 push 后自动跑），请勿手改。
 <!-- AUTO:README:END -->
