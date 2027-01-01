@@ -2299,7 +2299,8 @@ export default function App() {
   const wallpaperBg = resolveWallpaperBackground(wallpaper);
 
   if (booting || !config) {
-    // 启动屏：与 App 壳页共用同一张竖版循环动画（1080x1920），同底色 #f6f8fc 全屏 cover，壳页→Web 端视觉连续
+    // 启动屏：与 App 壳页共用同一张竖版循环动画（1080x1920），同底色 #f6f8fc，壳页→Web 端视觉连续
+    // 响应式：手机竖屏全屏 cover；桌面/横屏 contain 居中限高，避免竖图被裁切
     return (
       <div
         style={{
@@ -2307,20 +2308,17 @@ export default function App() {
           height: "100dvh",
           background: "#f6f8fc",
           overflow: "hidden",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
         }}
       >
+        <style>{".stepwise-boot-img{display:block;height:100dvh;width:auto;max-width:100vw;object-fit:contain;user-select:none;pointer-events:none}@media (orientation:portrait){.stepwise-boot-img{width:100vw;height:100dvh;object-fit:cover}}"}</style>
         <img
+          className="stepwise-boot-img"
           src="/loading.gif"
           alt="正在连接云端工作台"
           draggable={false}
-          style={{
-            display: "block",
-            width: "100vw",
-            height: "100dvh",
-            objectFit: "cover",
-            userSelect: "none",
-            pointerEvents: "none",
-          }}
         />
       </div>
     );
